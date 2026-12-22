@@ -1,0 +1,3597 @@
+//! Application state, layout and all panels: menu bar, toolbar, sidebar with refs, the commit
+//! graph, the commit details / diff pane, modals, toasts and the background git job runner.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+};
+
+use crate::format;
+use crate::graph_view::{self, fit_text, GraphAction, ResetKind};
+use crate::repo::{self, CommitDetails, RepoSession, UNCOMMITTED};
+use crate::theme;
+
+/* ============================================================================================
+ * Git operations
+ * ========================================================================================== */
+
+/// A single write / network operation executed on a worker thread.
+enum Op {
+    CheckoutBranch(String),
+    CheckoutCommit(String),
+    CheckoutRemote { remote_branch: String, local: String },
+    CreateBranch { name: String, at: String, checkout: bool },
+    CreateTag { name: String, at: String },
+    DeleteBranch(String),
+    DeleteTag(String),
+    Merge(String),
+    CherryPick(String),
+    Revert(String),
+    Reset { hash: String, kind: ResetKind },
+    StashPush,
+    StashApply(String),
+    StashPop(String),
+    StashDrop(String),
+    Fetch,
+    Pull,
+    Push { branch: String, has_upstream: bool, remote: String },
+    Stage(String),
+    Unstage(String),
+    Discard { path: String, untracked: bool },
+    StageAll,
+    UnstageAll,
+    Commit { message: String, amend: bool },
+}
+
+fn execute_op(root: &Path, op: Op) -> Result<String, String> {
+    let git = repo::git;
+    match op {
+        Op::CheckoutBranch(name) => {
+            git(root, &["checkout", name.as_str()])?;
+            Ok(format!("已切换到分支 {name}"))
+        }
+        Op::CheckoutCommit(hash) => {
+            git(root, &["checkout", "--detach", hash.as_str()])?;
+            Ok(format!("已检出提交 {}（分离 HEAD）", format::short_hash(&hash)))
+        }
+        Op::CheckoutRemote { remote_branch, local } => {
+            git(
+                root,
+                &["checkout", "-b", local.as_str(), "--track", remote_branch.as_str()],
+            )?;
+            Ok(format!("已基于 {remote_branch} 创建并检出本地分支 {local}"))
+        }
+        Op::CreateBranch { name, at, checkout } => {
+            if checkout {
+                if at.is_empty() {
+                    git(root, &["checkout", "-b", name.as_str()])?;
+                } else {
+                    git(root, &["checkout", "-b", name.as_str(), at.as_str()])?;
+                }
+                Ok(format!("已创建并检出分支 {name}"))
+            } else {
+                if at.is_empty() {
+                    git(root, &["branch", name.as_str()])?;
+                } else {
+                    git(root, &["branch", name.as_str(), at.as_str()])?;
+                }
+                Ok(format!("已创建分支 {name}"))
+            }
+        }
+        Op::CreateTag { name, at } => {
+            if at.is_empty() {
+                git(root, &["tag", name.as_str()])?;
+            } else {
+                git(root, &["tag", name.as_str(), at.as_str()])?;
+            }
+            Ok(format!("已创建标签 {name}"))
+        }
+        Op::DeleteBranch(name) => {
+            git(root, &["branch", "-D", name.as_str()])?;
+            Ok(format!("已删除分支 {name}"))
+        }
+        Op::DeleteTag(name) => {
+            git(root, &["tag", "-d", name.as_str()])?;
+            Ok(format!("已删除标签 {name}"))
+        }
+        Op::Merge(target) => {
+            git(root, &["merge", target.as_str()]).map_err(|e| format!("合并未能完成：{e}"))?;
+            Ok("合并完成".to_string())
+        }
+        Op::CherryPick(hash) => {
+            git(root, &["cherry-pick", hash.as_str()])
+                .map_err(|e| format!("cherry-pick 未能完成（可能存在冲突）：{e}"))?;
+            Ok(format!("已拣选提交 {}", format::short_hash(&hash)))
+        }
+        Op::Revert(hash) => {
+            git(root, &["revert", "--no-edit", hash.as_str()])
+                .map_err(|e| format!("revert 未能完成（可能存在冲突）：{e}"))?;
+            Ok(format!("已回退提交 {}", format::short_hash(&hash)))
+        }
+        Op::Reset { hash, kind } => {
+            let flag = match kind {
+                ResetKind::Soft => "--soft",
+                ResetKind::Mixed => "--mixed",
+                ResetKind::Hard => "--hard",
+            };
+            git(root, &["reset", flag, hash.as_str()])?;
+            Ok(format!("已重置到提交 {}", format::short_hash(&hash)))
+        }
+        Op::StashPush => {
+            let out = git(
+                root,
+                &["stash", "push", "-u", "-m", "Git Graph Studio 暂存"],
+            )?;
+            if out.contains("No local changes") {
+                Ok("没有需要暂存的更改".to_string())
+            } else {
+                Ok("已把当前更改存入暂存区".to_string())
+            }
+        }
+        Op::StashApply(selector) => {
+            git(root, &["stash", "apply", selector.as_str()])
+                .map_err(|e| format!("应用暂存 {selector} 失败（可能存在冲突）：{e}"))?;
+            Ok(format!("已应用 {selector}"))
+        }
+        Op::StashPop(selector) => {
+            git(root, &["stash", "pop", selector.as_str()])
+                .map_err(|e| format!("弹出暂存 {selector} 失败（可能存在冲突）：{e}"))?;
+            Ok(format!("已弹出 {selector}"))
+        }
+        Op::StashDrop(selector) => {
+            git(root, &["stash", "drop", selector.as_str()])?;
+            Ok(format!("已删除暂存 {selector}"))
+        }
+        Op::Fetch => {
+            git(root, &["fetch", "--all", "--prune"])?;
+            Ok("已获取远程更新".to_string())
+        }
+        Op::Pull => {
+            git(root, &["pull"]).map_err(|e| format!("拉取失败：{e}"))?;
+            Ok("拉取完成".to_string())
+        }
+        Op::Push { branch, has_upstream, remote } => {
+            if has_upstream {
+                git(root, &["push"]).map_err(|e| format!("推送失败：{e}"))?;
+            } else if remote.is_empty() {
+                return Err("这个仓库没有配置远程（remote），无法推送".to_string());
+            } else {
+                git(root, &["push", "-u", remote.as_str(), branch.as_str()]).map_err(|e| {
+                    format!("推送失败（已尝试推送并设置 {remote}/{branch}）：{e}")
+                })?;
+            }
+            Ok("推送完成".to_string())
+        }
+        Op::Stage(path) => {
+            git(root, &["add", "--", path.as_str()])?;
+            Ok(format!("已暂存 {path}"))
+        }
+        Op::Unstage(path) => {
+            if git(root, &["reset", "-q", "HEAD", "--", path.as_str()]).is_err() {
+                git(root, &["rm", "--cached", "-q", "--", path.as_str()])?;
+            }
+            Ok(format!("已取消暂存 {path}"))
+        }
+        Op::Discard { path, untracked } => {
+            if untracked {
+                let full = root.join(&path);
+                if full.is_dir() {
+                    std::fs::remove_dir_all(&full).map_err(|e| format!("删除目录失败：{e}"))?;
+                } else if full.exists() {
+                    std::fs::remove_file(&full).map_err(|e| format!("删除文件失败：{e}"))?;
+                }
+                Ok(format!("已删除未跟踪的 {path}"))
+            } else {
+                git(root, &["checkout", "--", path.as_str()])?;
+                Ok(format!("已放弃对 {path} 的更改"))
+            }
+        }
+        Op::StageAll => {
+            git(root, &["add", "-A"])?;
+            Ok("已暂存全部更改".to_string())
+        }
+        Op::UnstageAll => {
+            if git(root, &["reset", "-q", "HEAD", "--", "."]).is_err() {
+                let _ = git(root, &["rm", "-r", "--cached", "-q", "--", "."]);
+            }
+            Ok("已取消暂存全部更改".to_string())
+        }
+        Op::Commit { message, amend } => {
+            let message = message.trim().to_string();
+            if message.is_empty() {
+                return Err("提交信息不能为空".to_string());
+            }
+            let mut args: Vec<&str> = vec!["commit", "-m", message.as_str()];
+            if amend {
+                args.push("--amend");
+            }
+            git(root, &args).map_err(|e| {
+                if e.contains("nothing to commit") || e.contains("nothing added to commit") {
+                    "没有已暂存的更改可以提交（先暂存文件）".to_string()
+                } else {
+                    format!("提交失败：{e}")
+                }
+            })?;
+            let subject = message.lines().next().unwrap_or("").to_string();
+            let subject: String = subject.chars().take(48).collect();
+            Ok(format!("已提交：{subject}"))
+        }
+    }
+}
+
+/* ============================================================================================
+ * Supporting UI state
+ * ========================================================================================== */
+
+struct Job {
+    label: String,
+    rx: Receiver<Result<String, String>>,
+    select_head: bool,
+    clear_message: bool,
+}
+
+struct Toast {
+    text: String,
+    error: bool,
+    at: Instant,
+}
+
+enum InputKind {
+    Branch,
+    Tag,
+}
+
+enum Modal {
+    Input {
+        title: String,
+        hint: String,
+        value: String,
+        at: String,
+        kind: InputKind,
+        error: String,
+        checkout: bool,
+    },
+    Confirm {
+        title: String,
+        message: String,
+        confirm: String,
+        danger: bool,
+        op: Op,
+        label: String,
+    },
+}
+
+enum BarAction {
+    OpenDialog,
+    Refresh,
+    Checkout(String),
+    Fetch,
+    Pull,
+    Push,
+    ToggleFirstParent,
+    ToggleRemotes,
+    ToggleTags,
+    ToggleDetails,
+    NewBranchAtHead,
+    NewTagAtHead,
+}
+
+enum SideAction {
+    Select(String),
+    CheckoutBranch(String),
+    CheckoutRemote(String),
+    DeleteBranch(String),
+    DeleteTag(String),
+    Merge(String),
+    NewBranchAt(String),
+    NewTagAt(String),
+    StageAll,
+    UnstageAll,
+    StashPush,
+    StashApply(String),
+    StashPop(String),
+    StashDrop(String),
+}
+
+enum DetailAction {
+    Submit,
+    StageAll,
+    UnstageAll,
+    Stage(String),
+    Unstage(String),
+    Discard { path: String, untracked: bool },
+    SelectCommit(String),
+    SelectFile(usize),
+    OpenFile(usize),
+    CopyHash,
+}
+
+/// How the right-hand pane presents changed files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffMode {
+    /// Every file's diff rendered one after another in a single scroll view.
+    All,
+    /// The classic file list on top plus the selected file's diff below.
+    Single,
+}
+
+/// One file's parsed diff inside the combined ("全部文件") view.
+struct FileDiffSection {
+    /// Index into `CommitDetails::file_changes`.
+    index: usize,
+    change: repo::FileChange,
+    lines: Vec<DiffLine>,
+    note: Option<String>,
+}
+
+/// Pre-flattened row list so the combined view can be virtualised with `show_rows`.
+enum AllRow {
+    Header(usize),
+    Line { section: usize, line: usize },
+    Note(usize),
+    Truncated(usize),
+}
+
+struct AllDiff {
+    sections: Vec<FileDiffSection>,
+    rows: Vec<AllRow>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffKind {
+    Add,
+    Del,
+    Hunk,
+    Meta,
+    Context,
+}
+
+struct DiffLine {
+    kind: DiffKind,
+    old_no: Option<u32>,
+    new_no: Option<u32>,
+    text: String,
+}
+
+const MAX_DIFF_LINES: usize = 6000;
+
+fn parse_hunk_header(line: &str) -> (u32, u32) {
+    // "@@ -12,5 +14,7 @@ optional context"
+    let mut old_start = 1u32;
+    let mut new_start = 1u32;
+    for token in line.split_whitespace() {
+        if let Some(rest) = token.strip_prefix('-') {
+            old_start = rest
+                .split(',')
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(1);
+        } else if let Some(rest) = token.strip_prefix('+') {
+            new_start = rest
+                .split(',')
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(1);
+        }
+    }
+    (old_start, new_start)
+}
+
+fn parse_diff(text: &str) -> Vec<DiffLine> {
+    let mut lines: Vec<DiffLine> = Vec::new();
+    let mut old_no = 0u32;
+    let mut new_no = 0u32;
+    let mut in_hunk = false;
+    let mut truncated = false;
+    for raw in text.lines() {
+        if lines.len() >= MAX_DIFF_LINES {
+            truncated = true;
+            break;
+        }
+        let cleaned: String = raw
+            .replace('\t', "    ")
+            .chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .take(1200)
+            .collect();
+        if cleaned.starts_with("@@") {
+            let (o, n) = parse_hunk_header(&cleaned);
+            old_no = o;
+            new_no = n;
+            in_hunk = true;
+            lines.push(DiffLine {
+                kind: DiffKind::Hunk,
+                old_no: None,
+                new_no: None,
+                text: cleaned,
+            });
+            continue;
+        }
+        if !in_hunk {
+            if cleaned.trim().is_empty() && lines.is_empty() {
+                continue;
+            }
+            lines.push(DiffLine {
+                kind: DiffKind::Meta,
+                old_no: None,
+                new_no: None,
+                text: cleaned,
+            });
+            continue;
+        }
+        if let Some(rest) = cleaned.strip_prefix('+') {
+            lines.push(DiffLine {
+                kind: DiffKind::Add,
+                old_no: None,
+                new_no: Some(new_no),
+                text: rest.to_string(),
+            });
+            new_no += 1;
+        } else if let Some(rest) = cleaned.strip_prefix('-') {
+            lines.push(DiffLine {
+                kind: DiffKind::Del,
+                old_no: Some(old_no),
+                new_no: None,
+                text: rest.to_string(),
+            });
+            old_no += 1;
+        } else if cleaned.starts_with('\\') {
+            lines.push(DiffLine {
+                kind: DiffKind::Meta,
+                old_no: None,
+                new_no: None,
+                text: cleaned,
+            });
+        } else {
+            let content = cleaned.strip_prefix(' ').unwrap_or(&cleaned).to_string();
+            lines.push(DiffLine {
+                kind: DiffKind::Context,
+                old_no: Some(old_no),
+                new_no: Some(new_no),
+                text: content,
+            });
+            old_no += 1;
+            new_no += 1;
+        }
+    }
+    if truncated {
+        lines.push(DiffLine {
+            kind: DiffKind::Meta,
+            old_no: None,
+            new_no: None,
+            text: format!("… （差异过长，仅显示前 {MAX_DIFF_LINES} 行）"),
+        });
+    }
+    lines
+}
+
+/* ============================================================================================
+ * Persistent config (recent repositories)
+ * ========================================================================================== */
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Config {
+    #[serde(default)]
+    recent: Vec<String>,
+    #[serde(default = "default_true")]
+    show_details: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn config_path() -> Option<PathBuf> {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            return Some(PathBuf::from(appdata).join("git-graph-studio").join("config.json"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home).join(".config/git-graph-studio/config.json"));
+        }
+    }
+    None
+}
+
+/* ============================================================================================
+ * The application
+ * ========================================================================================== */
+
+pub struct GitGraphApp {
+    session: Option<RepoSession>,
+    selected: Option<String>,
+    rows: Vec<usize>,
+    filter: String,
+    focus_search: bool,
+    scroll_to_row: Option<usize>,
+    details: Option<CommitDetails>,
+    details_key: Option<String>,
+    selected_file: Option<usize>,
+    diff_cache: Option<(String, Vec<DiffLine>)>,
+    all_diff_cache: Option<(String, AllDiff)>,
+    diff_mode: DiffMode,
+    show_details: bool,
+    reload_counter: u64,
+    commit_message: String,
+    amend: bool,
+    modal: Option<Modal>,
+    toast: Option<Toast>,
+    busy: Option<Job>,
+    recent: Vec<String>,
+    about: bool,
+    load_more: bool,
+}
+
+impl GitGraphApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
+        theme::apply_theme(&cc.egui_ctx);
+        let config = config_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| serde_json::from_str::<Config>(&text).ok());
+        let recent = config.as_ref().map(|c| c.recent.clone()).unwrap_or_default();
+        let show_details = config.as_ref().map(|c| c.show_details).unwrap_or(true);
+        let mut app = GitGraphApp {
+            session: None,
+            selected: None,
+            rows: Vec::new(),
+            filter: String::new(),
+            focus_search: false,
+            scroll_to_row: None,
+            details: None,
+            details_key: None,
+            selected_file: None,
+            diff_cache: None,
+            all_diff_cache: None,
+            diff_mode: DiffMode::All,
+            show_details,
+            reload_counter: 0,
+            commit_message: String::new(),
+            amend: false,
+            modal: None,
+            toast: None,
+            busy: None,
+            recent,
+            about: false,
+            load_more: false,
+        };
+        // Command line argument > current directory.
+        let start = std::env::args()
+            .skip(1)
+            .find(|a| !a.starts_with('-'))
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        if let Some(path) = start {
+            app.open_repo(&path, &cc.egui_ctx, false);
+        }
+        app
+    }
+
+    /* ---------- state helpers ---------- */
+
+    fn set_toast(&mut self, text: String, error: bool) {
+        self.toast = Some(Toast {
+            text,
+            error,
+            at: Instant::now(),
+        });
+    }
+
+    fn save_config(&self) {
+        let Some(path) = config_path() else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let config = Config {
+            recent: self.recent.clone(),
+            show_details: self.show_details,
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&config) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    fn push_recent(&mut self, path: &str) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_string());
+        self.recent.truncate(8);
+        self.save_config();
+    }
+
+    fn open_repo_dialog(&mut self, ctx: &egui::Context) {
+        let picked = rfd::FileDialog::new()
+            .set_title("选择 Git 仓库文件夹")
+            .pick_folder();
+        if let Some(folder) = picked {
+            self.open_repo(&folder, ctx, true);
+        }
+        ctx.request_repaint();
+    }
+
+    fn open_repo(&mut self, path: &Path, ctx: &egui::Context, announce: bool) {
+        match RepoSession::open(path) {
+            Ok(session) => {
+                let name = session.name();
+                let root = session.root.clone();
+                self.session = Some(session);
+                self.selected = None;
+                self.filter.clear();
+                self.rows.clear();
+                self.scroll_to_row = None;
+                self.details = None;
+                self.details_key = None;
+                self.selected_file = None;
+                self.diff_cache = None;
+                self.all_diff_cache = None;
+                self.commit_message.clear();
+                self.amend = false;
+                self.modal = None;
+                self.reload_counter += 1;
+                self.reload_repo();
+                self.push_recent(&root.to_string_lossy());
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                    "{name} — Git Graph Studio"
+                )));
+                if announce {
+                    self.set_toast(format!("已打开仓库 {name}"), false);
+                }
+            }
+            Err(err) => {
+                if announce {
+                    self.set_toast(format!("无法打开仓库：{err}"), true);
+                }
+            }
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
+        let Some(session) = &self.session else {
+            self.rows.clear();
+            return;
+        };
+        let needle = self.filter.trim().to_lowercase();
+        if needle.is_empty() {
+            self.rows = (0..session.commits.len()).collect();
+            return;
+        }
+        self.rows = session
+            .commits
+            .iter()
+            .enumerate()
+            .filter(|(_, commit)| {
+                commit.hash.to_lowercase().contains(&needle)
+                    || commit.message.to_lowercase().contains(&needle)
+                    || commit.author.to_lowercase().contains(&needle)
+                    || commit.heads.iter().any(|h| h.to_lowercase().contains(&needle))
+                    || commit.tags.iter().any(|t| t.to_lowercase().contains(&needle))
+                    || commit
+                        .remotes
+                        .iter()
+                        .any(|r| r.name.to_lowercase().contains(&needle))
+            })
+            .map(|(index, _)| index)
+            .collect();
+    }
+
+    fn refresh_details(&mut self) {
+        if self.session.is_none() {
+            self.details = None;
+            self.details_key = None;
+            return;
+        }
+        let Some(hash) = self.selected.clone() else {
+            self.details = None;
+            self.details_key = None;
+            return;
+        };
+        let key = format!("{hash}#{}", self.reload_counter);
+        if self.details_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        let loaded = self
+            .session
+            .as_ref()
+            .and_then(|session| session.commit_details(&hash).ok());
+        if loaded.is_none() {
+            self.set_toast(
+                format!("读取提交 {} 的详情失败", format::short_hash(&hash)),
+                true,
+            );
+        }
+        let keep = self.selected_file;
+        self.selected_file = match &loaded {
+            Some(details) => match keep {
+                Some(index) if index < details.file_changes.len() => Some(index),
+                _ => (!details.file_changes.is_empty()).then_some(0),
+            },
+            None => None,
+        };
+        self.details = loaded;
+        self.details_key = Some(key);
+        self.diff_cache = None;
+        self.all_diff_cache = None;
+    }
+
+    fn reload_repo(&mut self) {
+        let result = match &mut self.session {
+            Some(session) => session.reload(),
+            None => return,
+        };
+        if let Err(err) = result {
+            self.set_toast(format!("刷新失败：{err}"), true);
+        }
+        self.reload_counter += 1;
+        self.rebuild_rows();
+        let still_valid = match (&self.selected, &self.session) {
+            (Some(hash), Some(session)) => session.commits.iter().any(|c| &c.hash == hash),
+            _ => false,
+        };
+        if !still_valid {
+            let first = self
+                .rows
+                .first()
+                .copied()
+                .and_then(|index| self.session.as_ref()?.commits.get(index))
+                .map(|commit| commit.hash.clone());
+            self.selected = first;
+            self.selected_file = None;
+            self.details_key = None;
+        }
+        self.refresh_details();
+    }
+
+    fn load_more_commits(&mut self) {
+        let result = match &mut self.session {
+            Some(session) => session.load_more(),
+            None => return,
+        };
+        if let Err(err) = result {
+            self.set_toast(format!("加载更多提交失败：{err}"), true);
+        }
+        self.reload_counter += 1;
+        self.rebuild_rows();
+        self.refresh_details();
+    }
+
+    fn row_of(&self, hash: &str) -> Option<usize> {
+        let session = self.session.as_ref()?;
+        self.rows.iter().position(|&index| {
+            session
+                .commits
+                .get(index)
+                .map(|commit| commit.hash.as_str())
+                == Some(hash)
+        })
+    }
+
+    fn select_commit(&mut self, hash: &str, scroll: bool) {
+        self.selected = Some(hash.to_string());
+        self.selected_file = None;
+        self.details_key = None;
+        // Selecting a commit / branch / uncommitted row opens the right-hand file drawer
+        // (it can still be collapsed manually to give the graph the whole window).
+        self.show_details = true;
+        let mut row = self.row_of(hash);
+        if row.is_none() && !self.filter.trim().is_empty() {
+            self.filter.clear();
+            self.rebuild_rows();
+            row = self.row_of(hash);
+        }
+        if scroll {
+            self.scroll_to_row = row;
+        }
+        self.refresh_details();
+    }
+
+    /* ---------- background job ---------- */
+
+    fn start_op(&mut self, op: Op, label: &str, ctx: &egui::Context) {
+        if self.busy.is_some() {
+            self.set_toast("有操作正在执行，请稍候再试".to_string(), true);
+            return;
+        }
+        let Some(session) = &self.session else { return };
+        let root = session.root.clone();
+        let select_head = matches!(
+            &op,
+            Op::CheckoutBranch(_)
+                | Op::CheckoutCommit(_)
+                | Op::CheckoutRemote { .. }
+                | Op::CreateBranch { checkout: true, .. }
+                | Op::Reset { .. }
+        );
+        let clear_message = matches!(&op, Op::Commit { .. });
+        let (tx, rx) = channel::<Result<String, String>>();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = execute_op(&root, op);
+            let _ = tx.send(result);
+            repaint_ctx.request_repaint();
+        });
+        self.busy = Some(Job {
+            label: label.to_string(),
+            rx,
+            select_head,
+            clear_message,
+        });
+    }
+
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.busy else { return };
+        match job.rx.try_recv() {
+            Ok(result) => {
+                let label = job.label.clone();
+                let select_head = job.select_head;
+                let clear_message = job.clear_message;
+                self.busy = None;
+                match result {
+                    Ok(message) => {
+                        if clear_message {
+                            self.commit_message.clear();
+                            self.amend = false;
+                        }
+                        self.set_toast(message, false);
+                        if select_head {
+                            self.selected = None;
+                            self.details_key = None;
+                        }
+                        self.reload_repo();
+                    }
+                    Err(err) => {
+                        self.set_toast(format!("{label}失败：{err}"), true);
+                        // Reload anyway: a conflicted merge / cherry-pick leaves a half-done state
+                        // that the user should see in the working tree list.
+                        self.reload_repo();
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.busy = None;
+            }
+        }
+    }
+
+    fn ensure_diff(&mut self) {
+        let key = {
+            let Some(details) = &self.details else { return };
+            let Some(index) = self.selected_file else { return };
+            if details.file_changes.get(index).is_none() {
+                return;
+            }
+            format!("{}:{}:{}", details.hash, self.reload_counter, index)
+        };
+        if self
+            .diff_cache
+            .as_ref()
+            .map(|(cached, _)| cached == &key)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let text = {
+            let (Some(session), Some(details)) = (&self.session, &self.details) else {
+                return;
+            };
+            let Some(change) = details.file_changes.get(self.selected_file.unwrap_or(0)) else {
+                return;
+            };
+            session.file_diff(details, change)
+        };
+        self.diff_cache = Some((key, parse_diff(&text)));
+    }
+
+    /// Builds the combined diff for every changed file of the selected commit / working tree.
+    fn ensure_all_diff(&mut self) {
+        let key = match &self.details {
+            Some(details) => format!("{}:{}", details.hash, self.reload_counter),
+            None => return,
+        };
+        if self
+            .all_diff_cache
+            .as_ref()
+            .map(|(cached, _)| cached == &key)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(details) = self.details.clone() else { return };
+        let Some(session) = self.session.as_ref() else { return };
+        let diff = build_all_diff(session, &details);
+        self.all_diff_cache = Some((key, diff));
+    }
+
+    /* ---------- action dispatch ---------- */
+
+    fn apply_bar_action(&mut self, action: BarAction, ctx: &egui::Context) {
+        match action {
+            BarAction::OpenDialog => self.open_repo_dialog(ctx),
+            BarAction::Refresh => self.reload_repo(),
+            BarAction::Checkout(name) => {
+                self.start_op(Op::CheckoutBranch(name), "检出分支", ctx)
+            }
+            BarAction::Fetch => self.start_op(Op::Fetch, "获取远程更新", ctx),
+            BarAction::Pull => self.start_op(Op::Pull, "拉取", ctx),
+            BarAction::Push => {
+                let Some(session) = &self.session else { return };
+                let Some(branch) = session.branch_head.clone() else {
+                    self.set_toast("当前处于分离 HEAD 状态，无法推送；请先切换到一个分支".to_string(), true);
+                    return;
+                };
+                let has_upstream = session.upstream.is_some();
+                let remote = match session.upstream.as_deref() {
+                    Some(upstream) => upstream.split('/').next().unwrap_or("").to_string(),
+                    None => session.remotes.first().cloned().unwrap_or_default(),
+                };
+                self.start_op(Op::Push { branch, has_upstream, remote }, "推送", ctx);
+            }
+            BarAction::ToggleFirstParent => {
+                if let Some(session) = &mut self.session {
+                    session.first_parent_only = !session.first_parent_only;
+                }
+                self.reload_repo();
+            }
+            BarAction::ToggleRemotes => {
+                if let Some(session) = &mut self.session {
+                    session.show_remote_branches = !session.show_remote_branches;
+                }
+                self.reload_repo();
+            }
+            BarAction::ToggleTags => {
+                if let Some(session) = &mut self.session {
+                    session.show_tags = !session.show_tags;
+                }
+                self.reload_repo();
+            }
+            BarAction::ToggleDetails => {
+                self.show_details = !self.show_details;
+                self.save_config();
+            }
+            BarAction::NewBranchAtHead => {
+                let at = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.head_commit.clone())
+                    .unwrap_or_default();
+                self.modal = Some(Modal::Input {
+                    title: "新建分支".to_string(),
+                    hint: "分支名称，例如 feature/login".to_string(),
+                    value: String::new(),
+                    at,
+                    kind: InputKind::Branch,
+                    error: String::new(),
+                    checkout: true,
+                });
+            }
+            BarAction::NewTagAtHead => {
+                let at = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.head_commit.clone())
+                    .unwrap_or_default();
+                self.modal = Some(Modal::Input {
+                    title: "新建标签".to_string(),
+                    hint: "标签名称，例如 v1.0.0".to_string(),
+                    value: String::new(),
+                    at,
+                    kind: InputKind::Tag,
+                    error: String::new(),
+                    checkout: false,
+                });
+            }
+        }
+    }
+
+    fn apply_sidebar_action(&mut self, action: SideAction, ctx: &egui::Context) {
+        match action {
+            SideAction::Select(hash) => self.select_commit(&hash, true),
+            SideAction::CheckoutBranch(name) => {
+                self.start_op(Op::CheckoutBranch(name), "检出分支", ctx)
+            }
+            SideAction::CheckoutRemote(remote_branch) => {
+                let Some(session) = &self.session else { return };
+                let local = repo::local_name_of_remote(&remote_branch, &session.remotes);
+                self.start_op(
+                    Op::CheckoutRemote {
+                        remote_branch,
+                        local,
+                    },
+                    "检出远程分支",
+                    ctx,
+                );
+            }
+            SideAction::DeleteBranch(name) => {
+                self.modal = Some(Modal::Confirm {
+                    title: "删除分支".to_string(),
+                    message: format!(
+                        "确定删除本地分支 {name} 吗？\n将使用 git branch -D，未合并的提交可能丢失。"
+                    ),
+                    confirm: "删除".to_string(),
+                    danger: true,
+                    op: Op::DeleteBranch(name),
+                    label: "删除分支".to_string(),
+                });
+            }
+            SideAction::DeleteTag(name) => {
+                self.modal = Some(Modal::Confirm {
+                    title: "删除标签".to_string(),
+                    message: format!("确定删除标签 {name} 吗？"),
+                    confirm: "删除".to_string(),
+                    danger: true,
+                    op: Op::DeleteTag(name),
+                    label: "删除标签".to_string(),
+                });
+            }
+            SideAction::Merge(name) => {
+                self.modal = Some(Modal::Confirm {
+                    title: "合并分支".to_string(),
+                    message: format!("将把分支 {name} 合并到当前分支。存在冲突时会中止并提示。"),
+                    confirm: "合并".to_string(),
+                    danger: false,
+                    op: Op::Merge(name),
+                    label: "合并".to_string(),
+                });
+            }
+            SideAction::NewBranchAt(at) => {
+                self.modal = Some(Modal::Input {
+                    title: "新建分支".to_string(),
+                    hint: "分支名称，例如 feature/login".to_string(),
+                    value: String::new(),
+                    at,
+                    kind: InputKind::Branch,
+                    error: String::new(),
+                    checkout: true,
+                });
+            }
+            SideAction::NewTagAt(at) => {
+                self.modal = Some(Modal::Input {
+                    title: "新建标签".to_string(),
+                    hint: "标签名称，例如 v1.0.0".to_string(),
+                    value: String::new(),
+                    at,
+                    kind: InputKind::Tag,
+                    error: String::new(),
+                    checkout: false,
+                });
+            }
+            SideAction::StageAll => self.start_op(Op::StageAll, "暂存全部", ctx),
+            SideAction::UnstageAll => self.start_op(Op::UnstageAll, "取消暂存全部", ctx),
+            SideAction::StashPush => self.start_op(Op::StashPush, "保存暂存", ctx),
+            SideAction::StashApply(selector) => {
+                self.start_op(Op::StashApply(selector), "应用暂存", ctx)
+            }
+            SideAction::StashPop(selector) => self.start_op(Op::StashPop(selector), "弹出暂存", ctx),
+            SideAction::StashDrop(selector) => {
+                self.modal = Some(Modal::Confirm {
+                    title: "删除暂存".to_string(),
+                    message: format!("确定删除暂存 {selector} 吗？此操作不可恢复。"),
+                    confirm: "删除".to_string(),
+                    danger: true,
+                    op: Op::StashDrop(selector),
+                    label: "删除暂存".to_string(),
+                });
+            }
+        }
+    }
+
+    fn apply_graph_action(&mut self, action: GraphAction, ctx: &egui::Context) {
+        let short_of = |hash: &str| format::short_hash(hash);
+        match action {
+            GraphAction::Select(hash) => self.select_commit(&hash, false),
+            GraphAction::CopyHash(hash) => {
+                ctx.copy_text(hash.clone());
+                self.set_toast(format!("已复制提交哈希 {}", short_of(&hash)), false);
+            }
+            GraphAction::CheckoutCommit(hash) => {
+                let short = short_of(&hash);
+                self.modal = Some(Modal::Confirm {
+                    title: "检出提交".to_string(),
+                    message: format!("将以分离 HEAD 的方式检出提交 {short}。"),
+                    confirm: "检出".to_string(),
+                    danger: false,
+                    op: Op::CheckoutCommit(hash),
+                    label: "检出提交".to_string(),
+                });
+            }
+            GraphAction::NewBranchAt(hash) => {
+                self.modal = Some(Modal::Input {
+                    title: format!("在 {} 新建分支", short_of(&hash)),
+                    hint: "分支名称，例如 feature/login".to_string(),
+                    value: String::new(),
+                    at: hash,
+                    kind: InputKind::Branch,
+                    error: String::new(),
+                    checkout: true,
+                });
+            }
+            GraphAction::NewTagAt(hash) => {
+                self.modal = Some(Modal::Input {
+                    title: format!("在 {} 新建标签", short_of(&hash)),
+                    hint: "标签名称，例如 v1.0.0".to_string(),
+                    value: String::new(),
+                    at: hash,
+                    kind: InputKind::Tag,
+                    error: String::new(),
+                    checkout: false,
+                });
+            }
+            GraphAction::MergeCommitIntoCurrent(hash) => {
+                let short = short_of(&hash);
+                self.modal = Some(Modal::Confirm {
+                    title: "合并提交到当前分支".to_string(),
+                    message: format!("将把提交 {short} 合并进当前分支。"),
+                    confirm: "合并".to_string(),
+                    danger: false,
+                    op: Op::Merge(hash),
+                    label: "合并".to_string(),
+                });
+            }
+            GraphAction::CherryPick(hash) => {
+                let short = short_of(&hash);
+                self.modal = Some(Modal::Confirm {
+                    title: "拣选提交（cherry-pick）".to_string(),
+                    message: format!("将在当前分支上重新应用提交 {short} 的更改。"),
+                    confirm: "拣选".to_string(),
+                    danger: false,
+                    op: Op::CherryPick(hash),
+                    label: "拣选提交".to_string(),
+                });
+            }
+            GraphAction::Revert(hash) => {
+                let short = short_of(&hash);
+                self.modal = Some(Modal::Confirm {
+                    title: "回退提交（revert）".to_string(),
+                    message: format!("将创建一个新提交来撤销提交 {short} 的更改。"),
+                    confirm: "回退".to_string(),
+                    danger: false,
+                    op: Op::Revert(hash),
+                    label: "回退提交".to_string(),
+                });
+            }
+            GraphAction::ResetTo(hash, kind) => {
+                let short = short_of(&hash);
+                let (name, detail, danger) = match kind {
+                    ResetKind::Soft => (
+                        "重置（Soft）",
+                        "移动当前分支到该提交，保留暂存区和工作区。",
+                        false,
+                    ),
+                    ResetKind::Mixed => (
+                        "重置（Mixed）",
+                        "移动当前分支到该提交，保留工作区，清空暂存区。",
+                        false,
+                    ),
+                    ResetKind::Hard => (
+                        "重置（Hard）",
+                        "移动当前分支到该提交，并丢弃暂存区与工作区的所有更改。",
+                        true,
+                    ),
+                };
+                self.modal = Some(Modal::Confirm {
+                    title: name.to_string(),
+                    message: format!("将当前分支重置到 {short}：{detail}"),
+                    confirm: "重置".to_string(),
+                    danger,
+                    op: Op::Reset { hash, kind },
+                    label: "重置".to_string(),
+                });
+            }
+        }
+    }
+
+    /* ---------- panels ---------- */
+
+    fn menu_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let has_repo = self.session.is_some();
+        let idle = self.busy.is_none();
+        let mut action: Option<BarAction> = None;
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("文件", |ui| {
+                if ui.button("打开仓库…").clicked() {
+                    action = Some(BarAction::OpenDialog);
+                    ui.close();
+                }
+                if ui.add_enabled(has_repo, egui::Button::new("刷新")).clicked() {
+                    action = Some(BarAction::Refresh);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("退出").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("分支", |ui| {
+                if ui
+                    .add_enabled(has_repo && idle, egui::Button::new("新建分支…"))
+                    .clicked()
+                {
+                    action = Some(BarAction::NewBranchAtHead);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_repo && idle, egui::Button::new("新建标签…"))
+                    .clicked()
+                {
+                    action = Some(BarAction::NewTagAtHead);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_repo && idle, egui::Button::new("获取远程更新"))
+                    .clicked()
+                {
+                    action = Some(BarAction::Fetch);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_repo && idle, egui::Button::new("拉取"))
+                    .clicked()
+                {
+                    action = Some(BarAction::Pull);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_repo && idle, egui::Button::new("推送"))
+                    .clicked()
+                {
+                    action = Some(BarAction::Push);
+                    ui.close();
+                }
+            });
+            ui.menu_button("视图", |ui| {
+                if let Some(session) = &self.session {
+                    let mut first_parent = session.first_parent_only;
+                    if ui.checkbox(&mut first_parent, "仅显示第一父提交").clicked() {
+                        action = Some(BarAction::ToggleFirstParent);
+                        ui.close();
+                    }
+                    let mut show_tags = session.show_tags;
+                    if ui.checkbox(&mut show_tags, "显示标签").clicked() {
+                        action = Some(BarAction::ToggleTags);
+                        ui.close();
+                    }
+                    let mut show_remotes = session.show_remote_branches;
+                    if ui.checkbox(&mut show_remotes, "显示远程分支").clicked() {
+                        action = Some(BarAction::ToggleRemotes);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let mut show_details = self.show_details;
+                    if ui.checkbox(&mut show_details, "显示文件更改面板").clicked() {
+                        action = Some(BarAction::ToggleDetails);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("帮助", |ui| {
+                if ui.button("关于 Git Graph Studio").clicked() {
+                    self.about = true;
+                    ui.close();
+                }
+            });
+        });
+        if let Some(action) = action {
+            self.apply_bar_action(action, ctx);
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let mut action: Option<BarAction> = None;
+        let mut filter_changed = false;
+        let mut clear_focus = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui
+                .button("打开仓库")
+                .on_hover_text("选择一个本地 Git 仓库文件夹")
+                .clicked()
+            {
+                action = Some(BarAction::OpenDialog);
+            }
+            if ui
+                .add_enabled(self.busy.is_none(), egui::Button::new("刷新"))
+                .on_hover_text("重新读取分支、提交与工作区状态（F5）")
+                .clicked()
+            {
+                action = Some(BarAction::Refresh);
+            }
+            if let Some(session) = &self.session {
+                ui.separator();
+                let head_text = match (&session.branch_head, &session.head_commit) {
+                    (Some(name), _) => format!("HEAD → {name}"),
+                    (None, Some(hash)) => format!("分离 HEAD @ {}", format::short_hash(hash)),
+                    (None, None) => "空仓库（尚无提交）".to_string(),
+                };
+                egui::ComboBox::from_id_salt("branch_picker")
+                    .selected_text(RichText::new(head_text).color(theme::ACCENT))
+                    .width(170.0)
+                    .show_ui(ui, |ui| {
+                        if session.branch_refs.is_empty() {
+                            ui.label(RichText::new("没有本地分支").color(theme::FG_MUTED));
+                        }
+                        for (name, _) in &session.branch_refs {
+                            let is_head = session.branch_head.as_deref() == Some(name.as_str());
+                            if ui.selectable_label(is_head, name).clicked() {
+                                if !is_head {
+                                    action = Some(BarAction::Checkout(name.clone()));
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                ui.separator();
+                let idle = self.busy.is_none();
+                if ui
+                    .add_enabled(idle, egui::Button::new("拉取"))
+                    .on_hover_text("git pull")
+                    .clicked()
+                {
+                    action = Some(BarAction::Pull);
+                }
+                if ui
+                    .add_enabled(idle, egui::Button::new("推送"))
+                    .on_hover_text("git push（没有上游时推送并设置上游）")
+                    .clicked()
+                {
+                    action = Some(BarAction::Push);
+                }
+                if ui
+                    .add_enabled(idle, egui::Button::new("获取"))
+                    .on_hover_text("git fetch --all --prune")
+                    .clicked()
+                {
+                    action = Some(BarAction::Fetch);
+                }
+                ui.separator();
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("搜索提交 / 作者 / 哈希 / 分支（Ctrl+F）")
+                        .desired_width(230.0),
+                );
+                if search.changed() {
+                    filter_changed = true;
+                }
+                if self.focus_search {
+                    search.request_focus();
+                    self.focus_search = false;
+                }
+                if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    clear_focus = true;
+                    search.surrender_focus();
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(session.first_parent_only, "仅第一父")
+                    .on_hover_text("只跟随每个合并提交的第一父提交")
+                    .clicked()
+                {
+                    action = Some(BarAction::ToggleFirstParent);
+                }
+                if ui
+                    .selectable_label(session.show_tags, "标签")
+                    .on_hover_text("在图中显示标签引用")
+                    .clicked()
+                {
+                    action = Some(BarAction::ToggleTags);
+                }
+                if ui
+                    .selectable_label(session.show_remote_branches, "远程分支")
+                    .on_hover_text("在图中显示远程跟踪分支")
+                    .clicked()
+                {
+                    action = Some(BarAction::ToggleRemotes);
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(self.show_details, "文件面板")
+                    .on_hover_text("展开或收起右侧的更改文件面板；收起后提交图占满整个窗口")
+                    .clicked()
+                {
+                    action = Some(BarAction::ToggleDetails);
+                }
+            }
+        });
+        if clear_focus {
+            self.filter.clear();
+            filter_changed = true;
+        }
+        if filter_changed {
+            self.rebuild_rows();
+            if !self.rows.is_empty() {
+                self.scroll_to_row = Some(0);
+            }
+        }
+        if let Some(action) = action {
+            self.apply_bar_action(action, ctx);
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        self.load_more = false;
+        ui.horizontal(|ui| {
+            if let Some(session) = &self.session {
+                ui.label(
+                    RichText::new(session.root.display().to_string())
+                        .size(11.0)
+                        .color(theme::FG_MUTED),
+                );
+                ui.separator();
+                let count_text = if session.more_commits {
+                    format!("已加载 {} 个提交（还有更多）", session.commits.len())
+                } else {
+                    format!("{} 个提交", session.commits.len())
+                };
+                ui.label(RichText::new(count_text).size(11.0).color(theme::FG_MUTED));
+                if session.more_commits {
+                    if ui.small_button("加载更多").clicked() {
+                        self.load_more = true;
+                    }
+                }
+                if let Some(job) = &self.busy {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("{}…", job.label))
+                            .size(11.0)
+                            .color(theme::ACCENT),
+                    );
+                }
+            } else {
+                ui.label(RichText::new("未打开仓库").size(11.0).color(theme::FG_MUTED));
+            }
+        });
+        if self.load_more {
+            self.load_more_commits();
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let mut action: Option<SideAction> = None;
+        if self.session.is_none() {
+            return;
+        }
+        ScrollArea::vertical()
+            .id_salt("sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let Some(session) = &self.session else { return };
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(
+                    RichText::new(session.name())
+                        .size(15.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.label(
+                    RichText::new(session.root.display().to_string())
+                        .size(10.5)
+                        .color(theme::FG_MUTED),
+                );
+                ui.add_space(6.0);
+
+                egui::Frame::NONE
+                    .fill(theme::BG_CARD)
+                    .corner_radius(6)
+                    .inner_margin(Margin::symmetric(9, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let (text, sub) = match (&session.branch_head, &session.upstream) {
+                            (Some(branch), Some(upstream)) => {
+                                (format!("HEAD → {branch}"), format!("跟踪 {upstream}"))
+                            }
+                            (Some(branch), None) => {
+                                (format!("HEAD → {branch}"), "未设置上游分支".to_string())
+                            }
+                            (None, _) => (
+                                "分离 HEAD".to_string(),
+                                session
+                                    .head_commit
+                                    .as_deref()
+                                    .map(format::short_hash)
+                                    .unwrap_or_else(|| "尚无提交".to_string()),
+                            ),
+                        };
+                        ui.label(RichText::new(text).color(theme::ACCENT).strong().size(13.0));
+                        ui.label(RichText::new(sub).size(10.5).color(theme::FG_MUTED));
+                    });
+                ui.add_space(4.0);
+
+                // ---- working tree ----
+                section_header(ui, "工作区", 0, false);
+                let dirty = session.status.len();
+                let selected = self.selected.as_deref() == Some(UNCOMMITTED);
+                let trailing = dirty.to_string();
+                let resp = ref_row(
+                    ui,
+                    "未提交的更改",
+                    Some(if dirty > 0 { theme::YELLOW } else { theme::FG_MUTED }),
+                    Some(&trailing),
+                    selected,
+                    false,
+                );
+                if resp.clicked() && dirty > 0 {
+                    action = Some(SideAction::Select(UNCOMMITTED.to_string()));
+                }
+                resp.context_menu(|ui| {
+                    ui.set_min_width(170.0);
+                    if ui
+                        .add_enabled(dirty > 0, egui::Button::new("暂存全部更改"))
+                        .clicked()
+                    {
+                        action = Some(SideAction::StageAll);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(dirty > 0, egui::Button::new("取消暂存全部"))
+                        .clicked()
+                    {
+                        action = Some(SideAction::UnstageAll);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(dirty > 0, egui::Button::new("全部存入暂存区 (stash)"))
+                        .clicked()
+                    {
+                        action = Some(SideAction::StashPush);
+                        ui.close();
+                    }
+                });
+
+                // ---- local branches ----
+                if section_header(ui, "分支", session.branch_refs.len(), true) {
+                    let at = session.head_commit.clone().unwrap_or_default();
+                    action = Some(SideAction::NewBranchAt(at));
+                }
+                for (name, hash) in &session.branch_refs {
+                    let is_head = session.branch_head.as_deref() == Some(name.as_str());
+                    let selected = self.selected.as_deref() == Some(hash.as_str());
+                    let dot = session
+                        .commits
+                        .iter()
+                        .position(|commit| &commit.hash == hash)
+                        .and_then(|index| session.layout.vertices.get(index))
+                        .map(|vertex| theme::graph_colour(vertex.colour))
+                        .unwrap_or_else(|| theme::badge_colour(name));
+                    let resp = ref_row(
+                        ui,
+                        name,
+                        Some(dot),
+                        if is_head { Some("HEAD") } else { None },
+                        selected,
+                        is_head,
+                    );
+                    if resp.clicked() {
+                        action = Some(SideAction::Select(hash.clone()));
+                    }
+                    if resp.double_clicked() && !is_head {
+                        action = Some(SideAction::CheckoutBranch(name.clone()));
+                    }
+                    let name_owned = name.clone();
+                    let hash_owned = hash.clone();
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(180.0);
+                        if ui
+                            .add_enabled(!is_head, egui::Button::new("检出分支"))
+                            .clicked()
+                        {
+                            action = Some(SideAction::CheckoutBranch(name_owned.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(!is_head, egui::Button::new("合并到当前分支"))
+                            .clicked()
+                        {
+                            action = Some(SideAction::Merge(name_owned.clone()));
+                            ui.close();
+                        }
+                        if ui.button("在此新建标签…").clicked() {
+                            action = Some(SideAction::NewTagAt(hash_owned.clone()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(!is_head, egui::Button::new("删除分支"))
+                            .clicked()
+                        {
+                            action = Some(SideAction::DeleteBranch(name_owned.clone()));
+                            ui.close();
+                        }
+                    });
+                }
+
+                // ---- remote branches ----
+                if !session.remote_branches.is_empty() {
+                    section_header(ui, "远程分支", session.remote_branches.len(), false);
+                    for (name, hash) in &session.remote_branches {
+                        let selected = self.selected.as_deref() == Some(hash.as_str());
+                        let resp = ref_row(ui, name, Some(theme::PURPLE), None, selected, false);
+                        if resp.clicked() {
+                            action = Some(SideAction::Select(hash.clone()));
+                        }
+                        let name_owned = name.clone();
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(170.0);
+                            if ui.button("检出为本地分支").clicked() {
+                                action = Some(SideAction::CheckoutRemote(name_owned.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+
+                // ---- tags ----
+                if !session.tag_refs.is_empty() {
+                    section_header(ui, "标签", session.tag_refs.len(), false);
+                    for (name, hash) in &session.tag_refs {
+                        let selected = self.selected.as_deref() == Some(hash.as_str());
+                        let resp = ref_row(ui, name, Some(theme::YELLOW), None, selected, false);
+                        if resp.clicked() {
+                            action = Some(SideAction::Select(hash.clone()));
+                        }
+                        let name_owned = name.clone();
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(140.0);
+                            if ui.button("删除标签").clicked() {
+                                action = Some(SideAction::DeleteTag(name_owned.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+
+                // ---- stashes ----
+                section_header(ui, "暂存 (Stash)", session.stashes.len(), false);
+                if session.stashes.is_empty() {
+                    ui.label(
+                        RichText::new("没有暂存记录")
+                            .size(11.0)
+                            .color(theme::FG_MUTED),
+                    );
+                }
+                for stash in &session.stashes {
+                    let selected = self.selected.as_deref() == Some(stash.hash.as_str());
+                    let label = format!("{}  {}", stash.selector, stash.message);
+                    let resp = ref_row(ui, &label, Some(theme::CYAN), None, selected, false);
+                    if resp.clicked() {
+                        action = Some(SideAction::Select(stash.hash.clone()));
+                    }
+                    let selector = stash.selector.clone();
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(170.0);
+                        if ui.button("应用 (apply)").clicked() {
+                            action = Some(SideAction::StashApply(selector.clone()));
+                            ui.close();
+                        }
+                        if ui.button("弹出 (pop)").clicked() {
+                            action = Some(SideAction::StashPop(selector.clone()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("删除这条暂存").clicked() {
+                            action = Some(SideAction::StashDrop(selector.clone()));
+                            ui.close();
+                        }
+                    });
+                }
+                ui.add_space(12.0);
+            });
+        if let Some(action) = action {
+            self.apply_sidebar_action(action, ctx);
+        }
+    }
+
+    fn details_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        if self.session.is_none() {
+            return;
+        }
+        match self.diff_mode {
+            DiffMode::All => self.ensure_all_diff(),
+            DiffMode::Single => self.ensure_diff(),
+        }
+        let Some(details) = self.details.clone() else {
+            ui.add_space(50.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("在左侧的提交图中选择一个提交，查看详情与文件差异")
+                        .color(theme::FG_MUTED)
+                        .size(12.5),
+                );
+            });
+            return;
+        };
+        let uncommitted = details.hash == UNCOMMITTED;
+        let is_head = self
+            .session
+            .as_ref()
+            .and_then(|s| s.head_commit.as_deref())
+            == Some(details.hash.as_str());
+        let (staged_n, unstaged_n, untracked_n, conflicted_n) = self
+            .session
+            .as_ref()
+            .map(|s| {
+                let mut staged = 0;
+                let mut unstaged = 0;
+                let mut untracked = 0;
+                let mut conflicted = 0;
+                for change in &s.status {
+                    if change.conflicted {
+                        conflicted += 1;
+                    }
+                    if change.staged.is_some() {
+                        staged += 1;
+                    }
+                    if change.unstaged.is_some() {
+                        unstaged += 1;
+                    }
+                    if change.untracked {
+                        untracked += 1;
+                    }
+                }
+                (staged, unstaged, untracked, conflicted)
+            })
+            .unwrap_or((0, 0, 0, 0));
+
+        let mut acts: Vec<DetailAction> = Vec::new();
+
+        // ---- header / commit form ----
+        egui::Frame::NONE
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                if uncommitted {
+                    ui.label(
+                        RichText::new("提交更改")
+                            .strong()
+                            .size(13.5)
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "已暂存 {staged_n} 项 · 未暂存 {unstaged_n} 项 · 未跟踪 {untracked_n} 项 · 冲突 {conflicted_n} 项"
+                        ))
+                        .size(11.0)
+                        .color(theme::FG_MUTED),
+                    );
+                    ui.add_space(5.0);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.commit_message)
+                            .hint_text("提交信息（第一行为标题，空一行后可写正文）")
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.amend, "修改上次提交 (amend)");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let idle = self.busy.is_none();
+                            let can_commit = idle && !self.commit_message.trim().is_empty();
+                            if ui
+                                .add_enabled(
+                                    can_commit,
+                                    egui::Button::new(
+                                        RichText::new("提交已暂存的更改")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::ACCENT_SOFT),
+                                )
+                                .clicked()
+                            {
+                                acts.push(DetailAction::Submit);
+                            }
+                            if ui
+                                .add_enabled(idle, egui::Button::new("暂存全部"))
+                                .clicked()
+                            {
+                                acts.push(DetailAction::StageAll);
+                            }
+                            if ui
+                                .add_enabled(idle, egui::Button::new("取消暂存全部"))
+                                .clicked()
+                            {
+                                acts.push(DetailAction::UnstageAll);
+                            }
+                        });
+                    });
+                } else {
+                    let (subject, body) = format::split_message(&details.body);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(subject)
+                                .size(15.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        if is_head {
+                            chip_label(ui, "HEAD", theme::ACCENT_SOFT, theme::ACCENT, Color32::WHITE);
+                        }
+                        if details.parents.len() > 1 {
+                            chip_label(
+                                ui,
+                                "合并提交",
+                                Color32::from_rgba_unmultiplied(0xb4, 0x8c, 0xf0, 40),
+                                theme::PURPLE,
+                                Color32::from_rgb(0xdc, 0xc8, 0xff),
+                            );
+                        }
+                    });
+                    if !body.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(body)
+                                .size(12.5)
+                                .color(theme::FG_SECONDARY),
+                        );
+                    }
+                    ui.add_space(7.0);
+                    meta_row(ui, "提交", |ui| {
+                        ui.label(
+                            RichText::new(&details.hash)
+                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                .color(theme::FG_SECONDARY),
+                        );
+                        if ui.small_button("复制").clicked() {
+                            acts.push(DetailAction::CopyHash);
+                        }
+                    });
+                    meta_row(ui, "作者", |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} <{}>",
+                                details.author, details.author_email
+                            ))
+                            .size(12.0)
+                            .color(theme::FG_PRIMARY),
+                        );
+                    });
+                    meta_row(ui, "日期", |ui| {
+                        let relative = format::relative_time(details.author_date);
+                        let text = if relative.is_empty() {
+                            format::absolute_time(details.author_date)
+                        } else {
+                            format!(
+                                "{}（{}）",
+                                format::absolute_time(details.author_date),
+                                relative
+                            )
+                        };
+                        ui.label(RichText::new(text).size(12.0).color(theme::FG_PRIMARY))
+                            .on_hover_text("作者时间");
+                    });
+                    if details.committer != details.author
+                        || details.committer_email != details.author_email
+                    {
+                        meta_row(ui, "提交者", |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} <{}> · {}",
+                                    details.committer,
+                                    details.committer_email,
+                                    format::absolute_time(details.committer_date)
+                                ))
+                                .size(12.0)
+                                .color(theme::FG_SECONDARY),
+                            );
+                        });
+                    }
+                    meta_row(ui, "父提交", |ui| {
+                        if details.parents.is_empty() {
+                            ui.label(
+                                RichText::new("（根提交，没有父提交）")
+                                    .size(11.5)
+                                    .color(theme::FG_MUTED),
+                            );
+                        }
+                        for parent in &details.parents {
+                            let short = format::short_hash(parent);
+                            let button = egui::Button::new(
+                                RichText::new(short)
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(theme::ACCENT),
+                            )
+                            .frame(false);
+                            if ui.add(button).on_hover_text(parent).clicked() {
+                                acts.push(DetailAction::SelectCommit(parent.clone()));
+                            }
+                        }
+                    });
+                }
+            });
+
+        ui.separator();
+
+        // ---- changed files ----
+        let total_add: u32 = details
+            .file_changes
+            .iter()
+            .filter_map(|c| c.additions)
+            .sum();
+        let total_del: u32 = details
+            .file_changes
+            .iter()
+            .filter_map(|c| c.deletions)
+            .sum();
+        let selected_file = self.selected_file;
+        let idle = self.busy.is_none();
+        // For the synthetic "uncommitted" row, `file_changes[i]` mirrors `session.status[i]`,
+        // which carries the staged/unstaged halves needed by the staging buttons.
+        let statuses: Vec<repo::ScmChange> = if uncommitted {
+            self.session
+                .as_ref()
+                .map(|session| session.status.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        egui::Frame::NONE
+            .inner_margin(Margin::symmetric(12, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} 个文件更改", details.file_changes.len()))
+                            .strong()
+                            .size(12.5)
+                            .color(theme::FG_PRIMARY),
+                    );
+                    if !uncommitted {
+                        ui.label(
+                            RichText::new(format!("+{total_add}"))
+                                .size(12.0)
+                                .color(theme::DIFF_ADD_FG),
+                        );
+                        ui.label(
+                            RichText::new(format!("-{total_del}"))
+                                .size(12.0)
+                                .color(theme::DIFF_DEL_FG),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .selectable_label(self.diff_mode == DiffMode::Single, "单文件")
+                            .on_hover_text("先在上方列表中选择文件，再查看它的差异")
+                            .clicked()
+                        {
+                            self.diff_mode = DiffMode::Single;
+                        }
+                        if ui
+                            .selectable_label(self.diff_mode == DiffMode::All, "全部文件")
+                            .on_hover_text("在一个滚动视图里依次展开所有更改文件的差异")
+                            .clicked()
+                        {
+                            self.diff_mode = DiffMode::All;
+                        }
+                    });
+                });
+            });
+
+        if self.diff_mode == DiffMode::All {
+            self.ensure_all_diff();
+            let ready = self
+                .all_diff_cache
+                .as_ref()
+                .map(|(_, diff)| !diff.rows.is_empty())
+                .unwrap_or(false);
+            if details.file_changes.is_empty() {
+                ui.add_space(22.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("没有文件更改").size(12.0).color(theme::FG_MUTED));
+                });
+            } else if !ready {
+                ui.add_space(22.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("没有可显示的差异（可能是二进制文件、空文件或仅修改了文件模式）")
+                            .size(12.0)
+                            .color(theme::FG_MUTED),
+                    );
+                });
+            } else if let Some((_, diff)) = &self.all_diff_cache {
+                render_all_diffs(ui, diff, &statuses, uncommitted, idle, &mut acts);
+            }
+        } else {
+        let file_row_h = 24.0;
+        let list_h = (details.file_changes.len() as f32 * file_row_h + 2.0).clamp(26.0, 200.0);
+        ScrollArea::vertical()
+            .id_salt("files_scroll")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (index, change) in details.file_changes.iter().enumerate() {
+                    let width = ui.available_width();
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::new(width, file_row_h), Sense::click());
+                    let painter = ui.painter().clone();
+                    let is_selected = selected_file == Some(index);
+                    if is_selected {
+                        painter.rect_filled(rect, 0, theme::BG_SELECTED);
+                    } else if response.hovered() {
+                        painter.rect_filled(rect, 0, theme::BG_HOVER);
+                    }
+
+                    // Reserve space for staging buttons on uncommitted rows.
+                    let scm = statuses.get(index);
+                    let can_stage = scm
+                        .map(|c| c.untracked || c.conflicted || c.unstaged.is_some() || c.staged.is_none())
+                        .unwrap_or(false);
+                    let can_unstage = scm.map(|c| c.staged.is_some()).unwrap_or(false);
+                    let file_path = repo::display_path(change).to_string();
+                    let mut right = rect.right() - 8.0;
+                    let mut stats_right = right;
+                    if uncommitted {
+                        if can_unstage {
+                            let btn = Rect::from_min_size(
+                                Pos2::new(right - 42.0, rect.center().y - 8.5),
+                                Vec2::new(42.0, 17.0),
+                            );
+                            right -= 46.0;
+                            if paint_mini_button(
+                                ui,
+                                btn,
+                                "取消",
+                                idle,
+                                ui.id().with(("unstage", index)),
+                                theme::FG_SECONDARY,
+                            ) {
+                                acts.push(DetailAction::Unstage(file_path.clone()));
+                            }
+                        }
+                        if can_stage {
+                            let btn = Rect::from_min_size(
+                                Pos2::new(right - 42.0, rect.center().y - 8.5),
+                                Vec2::new(42.0, 17.0),
+                            );
+                            right -= 46.0;
+                            if paint_mini_button(
+                                ui,
+                                btn,
+                                "暂存",
+                                idle,
+                                ui.id().with(("stage", index)),
+                                theme::ACCENT,
+                            ) {
+                                acts.push(DetailAction::Stage(file_path.clone()));
+                            }
+                        }
+                        stats_right = right - 4.0;
+                    }
+
+                    // Line counts (right aligned).
+                    if let (Some(add), Some(del)) = (change.additions, change.deletions) {
+                        let font = FontId::new(11.0, FontFamily::Monospace);
+                        let mut x = stats_right;
+                        let del_text = format!("-{del}");
+                        let del_galley = painter.layout_no_wrap(del_text, font.clone(), theme::DIFF_DEL_FG);
+                        x -= del_galley.size().x;
+                        painter.galley(
+                            Pos2::new(x, rect.center().y - del_galley.size().y * 0.5),
+                            del_galley,
+                            theme::DIFF_DEL_FG,
+                        );
+                        x -= 6.0;
+                        let add_text = format!("+{add}");
+                        let add_galley = painter.layout_no_wrap(add_text, font, theme::DIFF_ADD_FG);
+                        x -= add_galley.size().x;
+                        painter.galley(
+                            Pos2::new(x, rect.center().y - add_galley.size().y * 0.5),
+                            add_galley,
+                            theme::DIFF_ADD_FG,
+                        );
+                    }
+
+                    // Status badge.
+                    let (badge_colour, badge_letter) = match change.kind {
+                        'A' => (theme::GREEN, "A"),
+                        'M' => (theme::YELLOW, "M"),
+                        'D' => (theme::RED, "D"),
+                        'R' => (theme::CYAN, "R"),
+                        'U' => (theme::FG_MUTED, "U"),
+                        '!' => (theme::PURPLE, "!"),
+                        _ => (theme::FG_SECONDARY, "?"),
+                    };
+                    let badge_rect = Rect::from_min_size(
+                        Pos2::new(rect.left() + 10.0, rect.center().y - 8.0),
+                        Vec2::new(16.0, 16.0),
+                    );
+                    painter.rect_filled(
+                        badge_rect,
+                        CornerRadius::same(3),
+                        badge_colour.gamma_multiply(0.25),
+                    );
+                    let badge_galley = painter.layout_no_wrap(
+                        badge_letter.to_string(),
+                        FontId::new(10.5, FontFamily::Monospace),
+                        badge_colour,
+                    );
+                    painter.galley(
+                        Pos2::new(
+                            badge_rect.center().x - badge_galley.size().x * 0.5,
+                            badge_rect.center().y - badge_galley.size().y * 0.5,
+                        ),
+                        badge_galley,
+                        badge_colour,
+                    );
+
+                    // Path.
+                    let path_text = if change.kind == 'R' && !change.old_path.is_empty() {
+                        format!("{} → {}", change.old_path, change.new_path)
+                    } else {
+                        repo::display_path(change).to_string()
+                    };
+                    let path_x = rect.left() + 32.0;
+                    let fg = if is_selected {
+                        Color32::WHITE
+                    } else {
+                        theme::FG_PRIMARY
+                    };
+                    let galley = fit_text(
+                        &painter,
+                        &path_text,
+                        FontId::new(12.0, FontFamily::Proportional),
+                        fg,
+                        (stats_right - path_x - 12.0).max(30.0),
+                    );
+                    painter.galley(
+                        Pos2::new(path_x, rect.center().y - galley.size().y * 0.5),
+                        galley,
+                        fg,
+                    );
+
+                    if response.clicked() {
+                        acts.push(DetailAction::SelectFile(index));
+                    }
+                    if let Some(scm) = scm {
+                        resp_context_file(&response, &mut acts, scm, &file_path);
+                    }
+                }
+            });
+
+        ui.separator();
+
+        // ---- diff ----
+        let file_name = details
+            .file_changes
+            .get(self.selected_file.unwrap_or(usize::MAX))
+            .map(|change| {
+                if change.kind == 'R' && !change.old_path.is_empty() {
+                    format!("{} → {}", change.old_path, change.new_path)
+                } else {
+                    repo::display_path(change).to_string()
+                }
+            });
+        egui::Frame::NONE
+            .fill(theme::BG_ROOT)
+            .inner_margin(Margin::symmetric(12, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("差异")
+                            .size(11.0)
+                            .strong()
+                            .color(theme::FG_MUTED),
+                    );
+                    if let Some(name) = &file_name {
+                        ui.label(
+                            RichText::new(name)
+                                .size(11.0)
+                                .color(theme::FG_SECONDARY)
+                                .font(FontId::new(11.0, FontFamily::Monospace)),
+                        );
+                    }
+                });
+            });
+        self.ensure_diff();
+        let has_diff = self
+            .diff_cache
+            .as_ref()
+            .map(|(_, lines)| !lines.is_empty())
+            .unwrap_or(false);
+        if !has_diff {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                let text = if file_name.is_none() {
+                    "没有选中的文件"
+                } else if self.selected_file.is_none() {
+                    "选择一个文件查看差异"
+                } else {
+                    "没有可显示的差异（可能是二进制文件、空文件或仅修改了文件模式）"
+                };
+                ui.label(RichText::new(text).size(12.0).color(theme::FG_MUTED));
+            });
+        } else if let Some((_, lines)) = &self.diff_cache {
+            render_diff(ui, lines);
+        }
+        }
+
+        // ---- apply actions ----
+        for act in acts {
+            match act {
+                DetailAction::Submit => {
+                    let message = self.commit_message.trim().to_string();
+                    if message.is_empty() {
+                        self.set_toast("请输入提交信息".to_string(), true);
+                        continue;
+                    }
+                    let amend = self.amend;
+                    self.start_op(
+                        Op::Commit { message, amend },
+                        if amend { "修改提交" } else { "提交" },
+                        ctx,
+                    );
+                }
+                DetailAction::StageAll => self.start_op(Op::StageAll, "暂存全部", ctx),
+                DetailAction::UnstageAll => self.start_op(Op::UnstageAll, "取消暂存全部", ctx),
+                DetailAction::Stage(path) => self.start_op(Op::Stage(path), "暂存文件", ctx),
+                DetailAction::Unstage(path) => self.start_op(Op::Unstage(path), "取消暂存", ctx),
+                DetailAction::Discard { path, untracked } => {
+                    let message = if untracked {
+                        format!("确定删除未跟踪的 {path} 吗？文件会从磁盘上移除，无法恢复。")
+                    } else {
+                        format!("确定放弃对 {path} 的未暂存更改吗？此操作无法恢复。")
+                    };
+                    self.modal = Some(Modal::Confirm {
+                        title: "放弃更改".to_string(),
+                        message,
+                        confirm: "放弃更改".to_string(),
+                        danger: true,
+                        op: Op::Discard { path, untracked },
+                        label: "放弃更改".to_string(),
+                    });
+                }
+                DetailAction::SelectCommit(hash) => self.select_commit(&hash, true),
+                DetailAction::SelectFile(index) => {
+                    self.selected_file = Some(index);
+                }
+                DetailAction::OpenFile(index) => {
+                    self.selected_file = Some(index);
+                    self.diff_mode = DiffMode::Single;
+                }
+                DetailAction::CopyHash => {
+                    let hash = details.hash.clone();
+                    ctx.copy_text(hash.clone());
+                    self.set_toast(format!("已复制提交哈希 {}", format::short_hash(&hash)), false);
+                }
+            }
+        }
+    }
+
+    fn welcome(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let mut open = false;
+        let mut picked: Option<String> = None;
+        let recent = self.recent.clone();
+        egui::Frame::NONE
+            .fill(theme::BG_ROOT)
+            .inner_margin(Margin::same(48))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.label(
+                        RichText::new("Git Graph Studio")
+                            .size(30.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("轻量级 Git 桌面客户端 · 分支图移植自 VS Code Git Graph")
+                            .size(13.0)
+                            .color(theme::FG_SECONDARY),
+                    );
+                    ui.add_space(22.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("打开仓库…").size(14.0).color(Color32::WHITE),
+                            )
+                            .fill(theme::ACCENT_SOFT)
+                            .min_size(Vec2::new(170.0, 36.0)),
+                        )
+                        .clicked()
+                    {
+                        open = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("也可以双击 .git 所在目录，或在命令行运行 git-graph-studio <仓库路径>")
+                            .size(11.0)
+                            .color(theme::FG_MUTED),
+                    );
+                });
+                if !recent.is_empty() {
+                    ui.add_space(26.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("最近打开")
+                                .size(12.0)
+                                .strong()
+                                .color(theme::FG_SECONDARY),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    for path in &recent {
+                        let clicked = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(path)
+                                        .size(12.5)
+                                        .font(FontId::new(12.5, FontFamily::Monospace)),
+                                )
+                                .fill(theme::BG_CARD)
+                                .stroke(Stroke::new(1.0, theme::BORDER))
+                                .min_size(Vec2::new(460.0, 30.0)),
+                            )
+                            .clicked();
+                        if clicked {
+                            picked = Some(path.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+        if open {
+            self.open_repo_dialog(ctx);
+        }
+        if let Some(path) = picked {
+            self.open_repo(Path::new(&path), ctx, true);
+        }
+    }
+
+    fn show_modal(&mut self, ctx: &egui::Context) {
+        if self.about {
+            let mut close = false;
+            let resp = egui::Modal::new(Id::new("ggs_about")).show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label(
+                    RichText::new("Git Graph Studio")
+                        .size(17.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "一个轻量级的 Git 桌面客户端：提交图与分支泳道布局移植自 VS Code Git Graph 扩展，\
+                         交互参考 Sublime Merge。所有读写操作都通过本机的 git 命令完成，常驻内存低、空闲时不占 CPU。",
+                    )
+                    .size(12.5)
+                    .color(theme::FG_SECONDARY),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("常用操作")
+                        .size(12.0)
+                        .strong()
+                        .color(theme::FG_PRIMARY),
+                );
+                for line in [
+                    "F5            刷新仓库",
+                    "Ctrl+F    聚焦搜索框（Esc 清空）",
+                    "双击分支    检出分支",
+                    "右键提交    新建分支 / 标签 / 拣选 / 回退 / 重置",
+                    "右键文件    暂存 / 取消暂存 / 放弃更改",
+                ] {
+                    ui.label(
+                        RichText::new(line)
+                            .size(12.0)
+                            .font(FontId::new(12.0, FontFamily::Monospace))
+                            .color(theme::FG_SECONDARY),
+                    );
+                }
+                ui.add_space(10.0);
+                if ui.button("关闭").clicked() {
+                    close = true;
+                }
+            });
+            if close || resp.should_close() {
+                self.about = false;
+            }
+        }
+
+        let Some(modal) = self.modal.take() else { return };
+        match modal {
+            Modal::Confirm {
+                title,
+                message,
+                confirm,
+                danger,
+                op,
+                label,
+            } => {
+                let mut confirmed = false;
+                let mut cancelled = false;
+                let title_text = title.clone();
+                let message_text = message.clone();
+                let confirm_text = confirm.clone();
+                let resp = egui::Modal::new(Id::new("ggs_confirm")).show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.set_max_width(480.0);
+                    ui.label(
+                        RichText::new(title_text)
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(message_text)
+                            .size(12.5)
+                            .color(theme::FG_SECONDARY),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancelled = true;
+                            ui.close();
+                        }
+                        let fill = if danger {
+                            theme::RED.gamma_multiply(0.8)
+                        } else {
+                            theme::ACCENT_SOFT
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(confirm_text).color(Color32::WHITE))
+                                    .fill(fill),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                            ui.close();
+                        }
+                    });
+                });
+                if confirmed {
+                    self.start_op(op, &label, ctx);
+                } else if !(cancelled || resp.should_close()) {
+                    self.modal = Some(Modal::Confirm {
+                        title,
+                        message,
+                        confirm,
+                        danger,
+                        op,
+                        label,
+                    });
+                }
+            }
+            Modal::Input {
+                title,
+                hint,
+                mut value,
+                at,
+                kind,
+                error,
+                mut checkout,
+            } => {
+                let mut confirmed = false;
+                let mut cancelled = false;
+                let title_text = title.clone();
+                let hint_text = hint.clone();
+                let error_text = error.clone();
+                let resp = egui::Modal::new(Id::new("ggs_input")).show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.label(
+                        RichText::new(title_text)
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(6.0);
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut value)
+                            .hint_text(hint_text)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        confirmed = true;
+                    }
+                    if matches!(kind, InputKind::Branch) {
+                        ui.checkbox(&mut checkout, "创建后立即检出");
+                    }
+                    if !error_text.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&error_text).color(theme::RED).size(12.0));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancelled = true;
+                            ui.close();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("确定").color(Color32::WHITE))
+                                    .fill(theme::ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                            ui.close();
+                        }
+                    });
+                });
+                if confirmed {
+                    let name = value.trim().to_string();
+                    let invalid = if name.is_empty() {
+                        Some("名称不能为空".to_string())
+                    } else if name.starts_with('-')
+                        || name.starts_with('.')
+                        || name.ends_with('/')
+                        || name.ends_with(".lock")
+                        || name.ends_with('.')
+                        || name.contains("..")
+                        || name.contains("@{")
+                        || name.chars().any(|c| {
+                            c.is_whitespace()
+                                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '\x7f')
+                        })
+                    {
+                        Some("名称不合法：不能以 - 或 . 开头/结尾，不能包含空格或 ~ ^ : ? * [ \\ .. @{".to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(error) = invalid {
+                        self.modal = Some(Modal::Input {
+                            title,
+                            hint,
+                            value,
+                            at,
+                            kind,
+                            error,
+                            checkout,
+                        });
+                        return;
+                    }
+                    match kind {
+                        InputKind::Branch => {
+                            self.start_op(
+                                Op::CreateBranch {
+                                    name,
+                                    at,
+                                    checkout,
+                                },
+                                "新建分支",
+                                ctx,
+                            );
+                        }
+                        InputKind::Tag => {
+                            self.start_op(Op::CreateTag { name, at }, "新建标签", ctx);
+                        }
+                    }
+                } else if !(cancelled || resp.should_close()) {
+                    self.modal = Some(Modal::Input {
+                        title,
+                        hint,
+                        value,
+                        at,
+                        kind,
+                        error,
+                        checkout,
+                    });
+                }
+            }
+        }
+    }
+
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = &self.toast else { return };
+        let (fill, stroke, fg, icon) = if toast.error {
+            (
+                Color32::from_rgb(0x3a, 0x1f, 0x22),
+                theme::RED,
+                Color32::from_rgb(0xff, 0xdc, 0xdc),
+                "!",
+            )
+        } else {
+            (
+                Color32::from_rgb(0x1b, 0x2f, 0x24),
+                theme::GREEN,
+                Color32::from_rgb(0xda, 0xf7, 0xe1),
+                "✓",
+            )
+        };
+        egui::Area::new(Id::new("toast_area"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_BOTTOM, [0.0, -54.0])
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, stroke.gamma_multiply(0.8)))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        ui.set_max_width(660.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon).color(stroke).strong().size(13.0));
+                            ui.label(RichText::new(&toast.text).color(fg).size(12.5));
+                        });
+                    });
+            });
+    }
+}
+
+/* ============================================================================================
+ * eframe entry point
+ * ========================================================================================== */
+
+impl eframe::App for GitGraphApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_job(&ctx);
+
+        let f5 = ui.input(|i| i.key_pressed(egui::Key::F5));
+        let find = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+        if f5 {
+            self.reload_repo();
+        }
+        if find {
+            self.focus_search = true;
+        }
+
+        if let Some(toast) = &self.toast {
+            let life = if toast.error { 10 } else { 4 };
+            if toast.at.elapsed() >= Duration::from_secs(life) {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+        }
+        if self.busy.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        egui::Panel::top(Id::new("ggs_menu_bar"))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_ROOT)
+                    .inner_margin(Margin::symmetric(6, 2)),
+            )
+            .show(ui, |ui| self.menu_bar(ui, &ctx));
+
+        egui::Panel::top(Id::new("ggs_toolbar"))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_PANEL_ALT)
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .stroke(Stroke::new(1.0, theme::BORDER_SOFT)),
+            )
+            .show(ui, |ui| self.toolbar(ui, &ctx));
+
+        egui::Panel::bottom(Id::new("ggs_status_bar"))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_ROOT)
+                    .inner_margin(Margin::symmetric(8, 4)),
+            )
+            .show(ui, |ui| self.status_bar(ui));
+
+        if self.session.is_some() {
+            egui::Panel::left(Id::new("ggs_sidebar"))
+                .resizable(true)
+                .default_size(236.0)
+                .size_range(egui::Rangef::new(180.0, 420.0))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::BG_PANEL_ALT)
+                        .inner_margin(Margin::symmetric(8, 8)),
+                )
+                .show(ui, |ui| self.sidebar(ui, &ctx));
+
+            if self.show_details {
+                egui::Panel::right(Id::new("ggs_details"))
+                    .resizable(true)
+                    .default_size(460.0)
+                    .size_range(egui::Rangef::new(320.0, 960.0))
+                    .frame(egui::Frame::NONE.fill(theme::BG_PANEL))
+                    .show(ui, |ui| self.details_panel(ui, &ctx));
+            }
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::BG_PANEL))
+            .show(ui, |ui| {
+                if self.session.is_some() {
+                    let scroll_to = self.scroll_to_row.take();
+                    let mut actions: Vec<GraphAction> = Vec::new();
+                    {
+                        let Some(session) = &self.session else { return };
+                        graph_view::show(
+                            ui,
+                            session,
+                            &session.layout,
+                            &self.rows,
+                            self.selected.as_deref(),
+                            scroll_to,
+                            &mut actions,
+                        );
+                    }
+                    for action in actions {
+                        self.apply_graph_action(action, &ctx);
+                    }
+                } else {
+                    self.welcome(ui, &ctx);
+                }
+            });
+
+        self.show_modal(&ctx);
+        self.show_toast(&ctx);
+    }
+}
+
+/* ============================================================================================
+ * Free-standing drawing helpers
+ * ========================================================================================== */
+
+fn section_header(ui: &mut Ui, title: &str, count: usize, plus: bool) -> bool {
+    let mut clicked = false;
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .size(11.0)
+                .strong()
+                .color(theme::FG_MUTED),
+        );
+        if count > 0 {
+            ui.label(
+                RichText::new(count.to_string())
+                    .size(10.5)
+                    .color(theme::FG_MUTED),
+            );
+        }
+        if plus {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .small_button("+")
+                    .on_hover_text("在 HEAD 上新建分支")
+                    .clicked()
+                {
+                    clicked = true;
+                }
+            });
+        }
+    });
+    clicked
+}
+
+fn ref_row(
+    ui: &mut Ui,
+    label: &str,
+    dot: Option<Color32>,
+    trailing: Option<&str>,
+    selected: bool,
+    bold: bool,
+) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 23.0), Sense::click());
+    let painter = ui.painter().clone();
+    if selected {
+        painter.rect_filled(rect, CornerRadius::same(4), theme::BG_SELECTED);
+    } else if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(4), theme::BG_HOVER);
+    }
+    let mut x = rect.left() + 6.0;
+    if let Some(colour) = dot {
+        painter.circle_filled(Pos2::new(x + 4.0, rect.center().y), 3.5, colour);
+        x += 14.0;
+    }
+    let mut right = rect.right() - 6.0;
+    if let Some(t) = trailing {
+        if !t.is_empty() {
+            let tg = painter.layout_no_wrap(
+                t.to_string(),
+                FontId::new(10.0, FontFamily::Proportional),
+                theme::FG_MUTED,
+            );
+            let tw = tg.size().x;
+            painter.galley(
+                Pos2::new(right - tw, rect.center().y - tg.size().y * 0.5),
+                tg,
+                theme::FG_MUTED,
+            );
+            right -= tw + 8.0;
+        }
+    }
+    let fg = if selected {
+        Color32::WHITE
+    } else {
+        theme::FG_PRIMARY
+    };
+    let galley = fit_text(
+        &painter,
+        label,
+        FontId::new(12.5, FontFamily::Proportional),
+        fg,
+        (right - x).max(20.0),
+    );
+    let y = rect.center().y - galley.size().y * 0.5;
+    if bold {
+        painter.galley(Pos2::new(x + 0.5, y), galley.clone(), fg);
+    }
+    painter.galley(Pos2::new(x, y), galley, fg);
+    response
+}
+
+fn chip_label(ui: &mut Ui, text: &str, fill: Color32, stroke: Color32, fg: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::new(11.0, FontFamily::Proportional), fg);
+    let size = Vec2::new(galley.size().x + 10.0, 17.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, stroke.gamma_multiply(0.75)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(rect.left() + 5.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+}
+
+fn meta_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(48.0, 18.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new(label).size(11.0).color(theme::FG_MUTED));
+            },
+        );
+        add(ui);
+    });
+}
+
+fn paint_mini_button(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    id: Id,
+    base: Color32,
+) -> bool {
+    let response = ui.interact(rect, id, Sense::click());
+    let hovered = response.hovered() && enabled;
+    let painter = ui.painter();
+    let fill = if hovered {
+        theme::BG_HOVER
+    } else {
+        theme::BG_CARD
+    };
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, base.gamma_multiply(0.55)),
+        egui::StrokeKind::Inside,
+    );
+    let fg = if !enabled {
+        theme::FG_MUTED
+    } else if hovered {
+        Color32::WHITE
+    } else {
+        theme::FG_PRIMARY
+    };
+    let galley = painter.layout_no_wrap(
+        label.to_string(),
+        FontId::new(11.0, FontFamily::Proportional),
+        fg,
+    );
+    painter.galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+    response.clicked() && enabled
+}
+
+fn resp_context_file(
+    response: &egui::Response,
+    acts: &mut Vec<DetailAction>,
+    change: &repo::ScmChange,
+    path: &str,
+) {
+    let path = path.to_string();
+    let can_stage = change.untracked
+        || change.conflicted
+        || change.unstaged.is_some()
+        || (change.staged.is_none() && !change.conflicted);
+    let can_unstage = change.staged.is_some();
+    let untracked = change.untracked;
+    response.context_menu(|ui| {
+        ui.set_min_width(150.0);
+        if ui
+            .add_enabled(can_stage, egui::Button::new("暂存"))
+            .clicked()
+        {
+            acts.push(DetailAction::Stage(path.clone()));
+            ui.close();
+        }
+        if ui
+            .add_enabled(can_unstage, egui::Button::new("取消暂存"))
+            .clicked()
+        {
+            acts.push(DetailAction::Unstage(path.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("放弃更改…").clicked() {
+            acts.push(DetailAction::Discard {
+                path: path.clone(),
+                untracked,
+            });
+            ui.close();
+        }
+    });
+}
+
+
+/// Builds the flattened combined diff for every changed file (up to a file / line budget).
+/// Per-file diffs are produced in parallel because each one shells out to `git`.
+fn build_all_diff(session: &RepoSession, details: &CommitDetails) -> AllDiff {
+    const MAX_FILES: usize = 60;
+    let take = details.file_changes.len().min(MAX_FILES);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(take.max(1));
+    let counter = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<String>>> = (0..take).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let index = counter.fetch_add(1, Ordering::Relaxed);
+                if index >= take {
+                    break;
+                }
+                let text = session.file_diff(details, &details.file_changes[index]);
+                *slots[index].lock().unwrap() = Some(text);
+            });
+        }
+    });
+    let texts: Vec<String> = slots
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap().unwrap_or_default())
+        .collect();
+
+    let mut sections: Vec<FileDiffSection> = Vec::new();
+    let mut rows: Vec<AllRow> = Vec::new();
+    let mut budget = MAX_DIFF_LINES;
+    let mut processed = 0usize;
+    for (index, change) in details.file_changes.iter().enumerate() {
+        if processed >= take || budget == 0 {
+            break;
+        }
+        processed += 1;
+        let mut lines = parse_diff(&texts[index]);
+        let mut note = None;
+        if lines.is_empty() {
+            note = Some("（二进制文件、空文件或仅文件模式变化，没有文本差异）".to_string());
+        } else if lines.len() > budget {
+            lines.truncate(budget.saturating_sub(1));
+            lines.push(DiffLine {
+                kind: DiffKind::Meta,
+                old_no: None,
+                new_no: None,
+                text: "… （差异过长，已省略其余内容）".to_string(),
+            });
+        }
+        budget = budget.saturating_sub(lines.len());
+        let section_index = sections.len();
+        rows.push(AllRow::Header(section_index));
+        for line in 0..lines.len() {
+            rows.push(AllRow::Line {
+                section: section_index,
+                line,
+            });
+        }
+        if note.is_some() {
+            rows.push(AllRow::Note(section_index));
+        }
+        sections.push(FileDiffSection {
+            index,
+            change: change.clone(),
+            lines,
+            note,
+        });
+    }
+    let hidden = details.file_changes.len().saturating_sub(processed);
+    if hidden > 0 {
+        rows.push(AllRow::Truncated(hidden));
+    }
+    AllDiff { sections, rows }
+}
+
+fn paint_diff_line(
+    painter: &egui::Painter,
+    rect: Rect,
+    line: &DiffLine,
+    font: &FontId,
+    gutter_font: &FontId,
+    gutter_w: f32,
+) {
+    let (fg, bg) = match line.kind {
+        DiffKind::Add => (theme::DIFF_ADD_FG, Some(theme::DIFF_ADD_BG)),
+        DiffKind::Del => (theme::DIFF_DEL_FG, Some(theme::DIFF_DEL_BG)),
+        DiffKind::Hunk => (theme::DIFF_HUNK_FG, Some(theme::DIFF_HUNK_BG)),
+        DiffKind::Meta => (theme::DIFF_META_FG, None),
+        DiffKind::Context => (theme::FG_PRIMARY, None),
+    };
+    if let Some(bg) = bg {
+        painter.rect_filled(rect, 0, bg);
+    }
+    if let Some(n) = line.old_no {
+        painter.text(
+            Pos2::new(rect.left() + 22.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            n.to_string(),
+            gutter_font.clone(),
+            theme::FG_MUTED,
+        );
+    }
+    if let Some(n) = line.new_no {
+        painter.text(
+            Pos2::new(rect.left() + gutter_w - 4.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            n.to_string(),
+            gutter_font.clone(),
+            theme::FG_MUTED,
+        );
+    }
+    let x = rect.left() + gutter_w + 4.0;
+    if matches!(line.kind, DiffKind::Add | DiffKind::Del) {
+        let prefix = if line.kind == DiffKind::Add { "+" } else { "-" };
+        painter.text(
+            Pos2::new(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            prefix,
+            font.clone(),
+            fg,
+        );
+    }
+    if !line.text.is_empty() {
+        painter.text(
+            Pos2::new(x + 11.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            line.text.as_str(),
+            font.clone(),
+            fg,
+        );
+    }
+}
+
+fn render_diff(ui: &mut Ui, lines: &[DiffLine]) {
+    const ROW_H: f32 = 18.0;
+    const GUTTER: f32 = 22.0;
+    let gutter_w = GUTTER * 2.0 + 4.0;
+    ScrollArea::vertical()
+        .id_salt("diff_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW_H, lines.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let width = ui.available_width().max(240.0);
+            let painter = ui.painter().clone();
+            let font = FontId::new(12.0, FontFamily::Monospace);
+            let gutter_font = FontId::new(10.5, FontFamily::Monospace);
+            for index in range {
+                let line = &lines[index];
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
+                paint_diff_line(&painter, rect, line, &font, &gutter_font, gutter_w);
+            }
+        });
+}
+
+/// Combined "全部文件" view: every changed file's diff stacked in one virtualised scroll area.
+/// Each file starts with a clickable header row (badge, path, stats, staging buttons for the
+/// working tree); clicking the header opens the single-file view for that file.
+fn render_all_diffs(
+    ui: &mut Ui,
+    diff: &AllDiff,
+    statuses: &[repo::ScmChange],
+    uncommitted: bool,
+    idle: bool,
+    acts: &mut Vec<DetailAction>,
+) {
+    const ROW_H: f32 = 20.0;
+    const GUTTER: f32 = 22.0;
+    let gutter_w = GUTTER * 2.0 + 4.0;
+    ScrollArea::vertical()
+        .id_salt("all_diff_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW_H, diff.rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let width = ui.available_width().max(280.0);
+            let painter = ui.painter().clone();
+            let font = FontId::new(12.0, FontFamily::Monospace);
+            let gutter_font = FontId::new(10.5, FontFamily::Monospace);
+            for row_index in range {
+                match &diff.rows[row_index] {
+                    AllRow::Header(section_index) => {
+                        let section = &diff.sections[*section_index];
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
+                        painter.rect_filled(
+                            rect,
+                            0,
+                            if response.hovered() {
+                                theme::BG_HOVER
+                            } else {
+                                theme::BG_PANEL_ALT
+                            },
+                        );
+                        painter.rect_filled(
+                            Rect::from_min_size(rect.left_top(), Vec2::new(rect.width(), 1.0)),
+                            0,
+                            theme::BORDER,
+                        );
+
+                        let (badge_colour, badge_letter) = match section.change.kind {
+                            'A' => (theme::GREEN, "A"),
+                            'M' => (theme::YELLOW, "M"),
+                            'D' => (theme::RED, "D"),
+                            'R' => (theme::CYAN, "R"),
+                            'U' => (theme::FG_MUTED, "U"),
+                            '!' => (theme::PURPLE, "!"),
+                            _ => (theme::FG_SECONDARY, "?"),
+                        };
+                        let badge_rect = Rect::from_min_size(
+                            Pos2::new(rect.left() + 8.0, rect.center().y - 8.0),
+                            Vec2::new(16.0, 16.0),
+                        );
+                        painter.rect_filled(
+                            badge_rect,
+                            CornerRadius::same(3),
+                            badge_colour.gamma_multiply(0.25),
+                        );
+                        let badge_galley = painter.layout_no_wrap(
+                            badge_letter.to_string(),
+                            FontId::new(10.5, FontFamily::Monospace),
+                            badge_colour,
+                        );
+                        painter.galley(
+                            Pos2::new(
+                                badge_rect.center().x - badge_galley.size().x * 0.5,
+                                badge_rect.center().y - badge_galley.size().y * 0.5,
+                            ),
+                            badge_galley,
+                            badge_colour,
+                        );
+
+                        let change = &section.change;
+                        let path = repo::display_path(change).to_string();
+                        let scm = statuses.get(section.index);
+                        let can_stage = uncommitted
+                            && scm
+                                .map(|c| {
+                                    c.untracked
+                                        || c.conflicted
+                                        || c.unstaged.is_some()
+                                        || c.staged.is_none()
+                                })
+                                .unwrap_or(false);
+                        let can_unstage = uncommitted
+                            && scm.map(|c| c.staged.is_some()).unwrap_or(false);
+                        let mut right = rect.right() - 8.0;
+                        let mut btn_rects: Vec<Rect> = Vec::new();
+                        if uncommitted {
+                            if can_unstage {
+                                let btn = Rect::from_min_size(
+                                    Pos2::new(right - 42.0, rect.center().y - 8.0),
+                                    Vec2::new(42.0, 16.0),
+                                );
+                                right -= 46.0;
+                                btn_rects.push(btn);
+                                if paint_mini_button(
+                                    ui,
+                                    btn,
+                                    "取消",
+                                    idle,
+                                    ui.id().with(("all_unstage", section.index)),
+                                    theme::FG_SECONDARY,
+                                ) {
+                                    acts.push(DetailAction::Unstage(path.clone()));
+                                }
+                            }
+                            if can_stage {
+                                let btn = Rect::from_min_size(
+                                    Pos2::new(right - 42.0, rect.center().y - 8.0),
+                                    Vec2::new(42.0, 16.0),
+                                );
+                                right -= 46.0;
+                                btn_rects.push(btn);
+                                if paint_mini_button(
+                                    ui,
+                                    btn,
+                                    "暂存",
+                                    idle,
+                                    ui.id().with(("all_stage", section.index)),
+                                    theme::ACCENT,
+                                ) {
+                                    acts.push(DetailAction::Stage(path.clone()));
+                                }
+                            }
+                        }
+                        let stats_right = right - 4.0;
+
+                        if let (Some(add), Some(del)) = (change.additions, change.deletions) {
+                            let stats_font = FontId::new(11.0, FontFamily::Monospace);
+                            let mut x = stats_right;
+                            let del_galley = painter.layout_no_wrap(
+                                format!("-{del}"),
+                                stats_font.clone(),
+                                theme::DIFF_DEL_FG,
+                            );
+                            x -= del_galley.size().x;
+                            painter.galley(
+                                Pos2::new(x, rect.center().y - del_galley.size().y * 0.5),
+                                del_galley,
+                                theme::DIFF_DEL_FG,
+                            );
+                            x -= 6.0;
+                            let add_galley = painter.layout_no_wrap(
+                                format!("+{add}"),
+                                stats_font,
+                                theme::DIFF_ADD_FG,
+                            );
+                            x -= add_galley.size().x;
+                            painter.galley(
+                                Pos2::new(x, rect.center().y - add_galley.size().y * 0.5),
+                                add_galley,
+                                theme::DIFF_ADD_FG,
+                            );
+                        }
+
+                        let path_text = if change.kind == 'R' && !change.old_path.is_empty() {
+                            format!("{} → {}", change.old_path, change.new_path)
+                        } else {
+                            path.clone()
+                        };
+                        let path_x = rect.left() + 30.0;
+                        let galley = fit_text(
+                            &painter,
+                            &path_text,
+                            FontId::new(12.0, FontFamily::Proportional),
+                            theme::FG_PRIMARY,
+                            (stats_right - path_x - 10.0).max(30.0),
+                        );
+                        painter.galley(
+                            Pos2::new(path_x, rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            theme::FG_PRIMARY,
+                        );
+
+                        if response.clicked() {
+                            let on_button = response
+                                .interact_pointer_pos()
+                                .map(|p| btn_rects.iter().any(|r| r.contains(p)))
+                                .unwrap_or(false);
+                            if !on_button {
+                                acts.push(DetailAction::OpenFile(section.index));
+                            }
+                        }
+                        if let Some(scm) = scm {
+                            resp_context_file(&response, acts, scm, &path);
+                        }
+                    }
+                    AllRow::Line { section, line } => {
+                        let line_ref = &diff.sections[*section].lines[*line];
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
+                        paint_diff_line(&painter, rect, line_ref, &font, &gutter_font, gutter_w);
+                    }
+                    AllRow::Note(section_index) => {
+                        let section = &diff.sections[*section_index];
+                        let text = section.note.as_deref().unwrap_or("");
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
+                        let galley = fit_text(
+                            &painter,
+                            text,
+                            FontId::new(11.5, FontFamily::Proportional),
+                            theme::DIFF_META_FG,
+                            (width - 44.0).max(80.0),
+                        );
+                        painter.galley(
+                            Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            theme::DIFF_META_FG,
+                        );
+                    }
+                    AllRow::Truncated(hidden) => {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, 0, theme::BG_ROOT);
+                        let text = format!("还有 {hidden} 个文件未展开（差异内容过多，已截断）");
+                        let galley = fit_text(
+                            &painter.clone(),
+                            &text,
+                            FontId::new(11.5, FontFamily::Proportional),
+                            theme::FG_MUTED,
+                            (width - 44.0).max(80.0),
+                        );
+                        painter.galley(
+                            Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            theme::FG_MUTED,
+                        );
+                    }
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_parser_assigns_line_numbers() {
+        let diff = "diff --git a/a.txt b/a.txt\nindex 111..222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,4 @@\n one\n-two\n+2\n+2b\n three\n";
+        let lines = parse_diff(diff);
+        let hunk = lines.iter().find(|l| l.kind == DiffKind::Hunk).unwrap();
+        assert!(hunk.text.starts_with("@@ -1,3 +1,4 @@"));
+        let ctx: Vec<&DiffLine> = lines.iter().filter(|l| l.kind == DiffKind::Context).collect();
+        assert_eq!(ctx[0].old_no, Some(1));
+        assert_eq!(ctx[0].new_no, Some(1));
+        assert_eq!(ctx[1].old_no, Some(3));
+        assert_eq!(ctx[1].new_no, Some(4));
+        let del: Vec<&DiffLine> = lines.iter().filter(|l| l.kind == DiffKind::Del).collect();
+        assert_eq!(del[0].text, "two");
+        assert_eq!(del[0].old_no, Some(2));
+        let add: Vec<&DiffLine> = lines.iter().filter(|l| l.kind == DiffKind::Add).collect();
+        assert_eq!(add[0].new_no, Some(2));
+        assert_eq!(add[1].new_no, Some(3));
+        assert_eq!(add[1].text, "2b");
+    }
+
+    #[test]
+    fn diff_parser_handles_empty() {
+        assert!(parse_diff("").is_empty());
+    }
+
+    fn test_repo(name: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ggs_test_{name}_{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| repo::git(&dir, args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Test User"]);
+        git(&["config", "user.email", "test@example.com"]);
+        dir
+    }
+
+    #[test]
+    fn ui_ops_commit_branch_and_reset() {
+        let dir = test_repo("ops");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        execute_op(&dir, Op::Stage("a.txt".into())).unwrap();
+        execute_op(
+            &dir,
+            Op::Commit {
+                message: "first commit".into(),
+                amend: false,
+            },
+        )
+        .unwrap();
+        assert!(repo::git(&dir, &["log", "--oneline"]).unwrap().contains("first commit"));
+
+        // Empty commit message is rejected before touching git.
+        assert!(execute_op(
+            &dir,
+            Op::Commit {
+                message: "   ".into(),
+                amend: false
+            }
+        )
+        .is_err());
+
+        execute_op(
+            &dir,
+            Op::CreateBranch {
+                name: "feature".into(),
+                at: "HEAD".into(),
+                checkout: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            repo::git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap().trim(),
+            "feature"
+        );
+
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        execute_op(&dir, Op::Stage("b.txt".into())).unwrap();
+        execute_op(
+            &dir,
+            Op::Commit {
+                message: "second commit".into(),
+                amend: false,
+            },
+        )
+        .unwrap();
+        execute_op(
+            &dir,
+            Op::Reset {
+                hash: "HEAD~1".into(),
+                kind: ResetKind::Soft,
+            },
+        )
+        .unwrap();
+        // Soft reset: commit is gone from the branch but b.txt stays staged.
+        assert!(!repo::git(&dir, &["log", "--oneline"]).unwrap().contains("second commit"));
+        let status = repo::git(&dir, &["status", "--porcelain"]).unwrap();
+        assert!(status.contains("A  b.txt"), "status was {status:?}");
+
+        execute_op(&dir, Op::Unstage("b.txt".into())).unwrap();
+        let status = repo::git(&dir, &["status", "--porcelain"]).unwrap();
+        assert!(status.contains("?? b.txt"), "status was {status:?}");
+
+        execute_op(&dir, Op::CreateTag { name: "v0.1".into(), at: "HEAD".into() }).unwrap();
+        assert!(repo::git(&dir, &["tag"]).unwrap().contains("v0.1"));
+        execute_op(&dir, Op::DeleteTag("v0.1".into())).unwrap();
+        assert!(!repo::git(&dir, &["tag"]).unwrap().contains("v0.1"));
+
+        execute_op(&dir, Op::CheckoutBranch("main".into())).unwrap();
+        execute_op(&dir, Op::DeleteBranch("feature".into())).unwrap();
+        let branches = repo::git(&dir, &["branch", "--format=%(refname:short)"]).unwrap();
+        assert!(!branches.contains("feature"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_ops_stash_roundtrip() {
+        let dir = test_repo("stash");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        execute_op(&dir, Op::Stage("a.txt".into())).unwrap();
+        execute_op(
+            &dir,
+            Op::Commit {
+                message: "base".into(),
+                amend: false,
+            },
+        )
+        .unwrap();
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "untracked\n").unwrap();
+        execute_op(&dir, Op::StashPush).unwrap();
+        assert!(repo::git(&dir, &["stash", "list"]).unwrap().contains("stash@{0}"));
+        assert!(!dir.join("new.txt").exists());
+
+        execute_op(&dir, Op::StashPop("stash@{0}".into())).unwrap();
+        assert!(dir.join("new.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap().replace("\r\n", "\n"),
+            "changed\n"
+        );
+        assert!(repo::git(&dir, &["stash", "list"]).unwrap().trim().is_empty());
+
+        execute_op(&dir, Op::StashPush).unwrap();
+        let list = repo::git(&dir, &["stash", "list"]).unwrap();
+        assert!(list.contains("stash@{0}"));
+        execute_op(&dir, Op::StashDrop("stash@{0}".into())).unwrap();
+        assert!(repo::git(&dir, &["stash", "list"]).unwrap().trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_reads_graph_refs_and_uncommitted_row() {
+        let dir = test_repo("session");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "-b", "side"]).unwrap();
+        std::fs::write(dir.join("side.txt"), "side\n").unwrap();
+        repo::git(&dir, &["add", "side.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "side work"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.join("main.txt"), "main\n").unwrap();
+        repo::git(&dir, &["add", "main.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "main work"]).unwrap();
+        repo::git(&dir, &["merge", "--no-ff", "-q", "-m", "merge side", "side"]).unwrap();
+        repo::git(&dir, &["tag", "v1.0"]).unwrap();
+        std::fs::write(dir.join("dirty.txt"), "dirty\n").unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        assert_eq!(session.branch_head.as_deref(), Some("main"));
+        assert!(session.branch_refs.iter().any(|(name, _)| name == "side"));
+        assert!(session.tag_refs.iter().any(|(name, _)| name == "v1.0"));
+        // 4 real commits + synthetic uncommitted row on top.
+        assert_eq!(session.commits.len(), 5);
+        assert_eq!(session.commits[0].hash, UNCOMMITTED);
+        assert_eq!(session.layout.row_count, 5);
+        assert!(session.layout.max_x >= 2, "merge should use at least two lanes");
+        // Uncommitted row sits in lane 0 on top of HEAD.
+        assert_eq!(session.layout.vertices[0].x, 0);
+        assert!(session.commits[1].tags.iter().any(|t| t == "v1.0"));
+        assert!(session.commits[1].heads.iter().any(|h| h == "main"));
+
+        let details = session.commit_details(UNCOMMITTED).unwrap();
+        assert_eq!(details.file_changes.len(), 1);
+        assert_eq!(details.file_changes[0].kind, 'U');
+        let diff = session.file_diff(&details, &details.file_changes[0]);
+        assert!(diff.contains("+dirty"), "diff was {diff:?}");
+
+        let head = session.head_commit.clone().unwrap();
+        let details = session.commit_details(&head).unwrap();
+        assert!(details.body.contains("merge side"));
+        assert!(details.parents.len() >= 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_diff_combines_all_changed_files() {
+        let dir = test_repo("combined");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        repo::git(&dir, &["add", "."]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\nchanged\n").unwrap();
+        std::fs::remove_file(dir.join("b.txt")).unwrap();
+        std::fs::write(dir.join("c.txt"), "new\n").unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        let details = session.commit_details(UNCOMMITTED).unwrap();
+        assert_eq!(details.file_changes.len(), 3);
+        let diff = build_all_diff(&session, &details);
+        assert_eq!(diff.sections.len(), 3);
+        let headers = diff
+            .rows
+            .iter()
+            .filter(|row| matches!(row, AllRow::Header(_)))
+            .count();
+        assert_eq!(headers, 3);
+        assert!(diff.sections.iter().any(|s| s
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffKind::Add && l.text.contains("changed"))));
+        assert!(diff.sections.iter().any(|s| s.change.kind == 'D'
+            && s.lines.iter().any(|l| l.kind == DiffKind::Del)));
+        assert!(diff.sections.iter().any(|s| s.change.kind == 'U'
+            && s.lines
+                .iter()
+                .any(|l| l.kind == DiffKind::Add && l.text == "new")));
+        assert!(diff
+            .rows
+            .iter()
+            .all(|row| !matches!(row, AllRow::Truncated(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_diff_caps_file_count() {
+        let dir = test_repo("cap");
+        for i in 0..65 {
+            std::fs::write(dir.join(format!("f{i}.txt")), "x\n").unwrap();
+        }
+        let session = RepoSession::open(&dir).unwrap();
+        let details = session.commit_details(UNCOMMITTED).unwrap();
+        assert_eq!(details.file_changes.len(), 65);
+        let diff = build_all_diff(&session, &details);
+        assert_eq!(diff.sections.len(), 60);
+        assert!(matches!(diff.rows.last(), Some(AllRow::Truncated(5))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

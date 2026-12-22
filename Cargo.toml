@@ -1,0 +1,26 @@
+[package]
+name = "git-graph-studio"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight desktop Git client with a Git Graph style commit graph"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.36"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+rfd = { version = "0.17", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+# Small binary and modest memory use; codegen-units stays at Cargo's default so the
+# release build finishes in reasonable time (a single codegen unit made the link
+# stage take tens of minutes for the whole egui dependency tree).
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2
