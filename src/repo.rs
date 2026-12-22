@@ -135,6 +135,11 @@ pub struct RepoSession {
     pub show_remote_branches: bool,
     pub show_tags: bool,
     pub first_parent_only: bool,
+    /// Absolute path of the repository's git directory (`.git` or a worktree git dir).
+    pub git_dir: PathBuf,
+    /// Ongoing multi-step operation when the working tree is paused on conflicts:
+    /// `"rebase"`, `"merge"`, `"cherry-pick"` or `"revert"`.
+    pub operation: Option<&'static str>,
 }
 
 const LOG_FORMAT: &str = "%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ct%x1f%s";
@@ -142,6 +147,11 @@ const LOG_FORMAT: &str = "%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ct%x1f%s";
 impl RepoSession {
     pub fn open(path: &Path) -> Result<RepoSession, String> {
         let root = discover_root(path)?;
+        let git_dir = git(&root, &["rev-parse", "--absolute-git-dir"])
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| root.join(".git"));
         let mut session = RepoSession {
             root,
             commits: Vec::new(),
@@ -162,9 +172,27 @@ impl RepoSession {
             show_remote_branches: true,
             show_tags: true,
             first_parent_only: false,
+            git_dir,
+            operation: None,
         };
         session.reload()?;
         Ok(session)
+    }
+
+    /// Detects whether a merge / rebase / cherry-pick / revert is waiting for conflict resolution.
+    fn detect_operation(&self) -> Option<&'static str> {
+        let gd = &self.git_dir;
+        if gd.join("rebase-merge").exists() || gd.join("rebase-apply").exists() {
+            Some("rebase")
+        } else if gd.join("MERGE_HEAD").exists() {
+            Some("merge")
+        } else if gd.join("CHERRY_PICK_HEAD").exists() {
+            Some("cherry-pick")
+        } else if gd.join("REVERT_HEAD").exists() {
+            Some("revert")
+        } else {
+            None
+        }
     }
 
     pub fn name(&self) -> String {
@@ -177,6 +205,7 @@ impl RepoSession {
     /// Re-read refs, status, stashes and the commit page, then rebuild the lane layout.
     pub fn reload(&mut self) -> Result<(), String> {
         self.status = self.read_status().unwrap_or_default();
+        self.operation = self.detect_operation();
 
         let refs = self.read_refs().unwrap_or_default();
         self.branch_refs = refs.branches.clone();
@@ -658,6 +687,39 @@ impl RepoSession {
         })
     }
 
+    /* ---------- Interactive rebase plan ---------- */
+
+    /// Lists the commits that `git rebase -i <base>` would replay, oldest first.
+    pub fn rebase_plan(&self, base: &str) -> Result<Vec<crate::rebase::RebaseItem>, String> {
+        let out = git(
+            &self.root,
+            &[
+                "log",
+                "--reverse",
+                "--first-parent",
+                "--no-color",
+                "--format=%H%x1f%an%x1f%s",
+                &format!("{base}..HEAD"),
+            ],
+        )?;
+        let mut items = Vec::new();
+        for line in out.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.splitn(3, '\x1f');
+            let hash = parts.next().unwrap_or("").to_string();
+            let author = parts.next().unwrap_or("").to_string();
+            let subject = parts.next().unwrap_or("").to_string();
+            if hash.is_empty() {
+                continue;
+            }
+            items.push(crate::rebase::RebaseItem::new(hash, subject, author));
+        }
+        Ok(items)
+    }
+
     /// Unified diff of one file of a commit (its first parent for non-root commits).
     pub fn file_diff(&self, details: &CommitDetails, change: &FileChange) -> String {
         let path = display_path(change);
@@ -826,6 +888,12 @@ fn discover_root(path: &Path) -> Result<PathBuf, String> {
 
 /// Run a git command in `root`; returns raw stdout on success, the best error text on failure.
 pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    git_env(root, args, &[])
+}
+
+/// Like `git`, but with additional environment variables (e.g. `GIT_SSH_COMMAND`,
+/// `GIT_SEQUENCE_EDITOR`, `GIT_EDITOR`).
+pub fn git_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -836,6 +904,9 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         .arg("color.ui=false")
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

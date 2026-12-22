@@ -5,10 +5,17 @@ mod diff;
 mod format;
 mod graph_layout;
 mod graph_view;
+mod rebase;
 mod repo;
 mod theme;
 
 fn main() -> eframe::Result {
+    // When git re-invokes this executable as its interactive-rebase sequence / commit editor,
+    // handle the request and exit without opening a window.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = rebase::run_editor_helper(&args) {
+        std::process::exit(code);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Git Graph Studio")

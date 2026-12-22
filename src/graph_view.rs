@@ -37,6 +37,8 @@ pub enum GraphAction {
     SetCompareBase(String),
     /// Opens the comparison view between the current base A and this commit.
     CompareWithBase(String),
+    /// Opens the interactive rebase plan for the commits that come after this commit.
+    InteractiveRebaseFrom(String),
 }
 
 #[derive(Clone, Copy)]
@@ -517,6 +519,15 @@ pub fn show(
                         ui.close();
                     }
                 });
+                ui.separator();
+                if ui
+                    .button("交互式 rebase：重放此提交之后的提交…")
+                    .on_hover_text("编辑（排序 / 改信息 / 合并 / 丢弃）此提交之后直到 HEAD 的提交")
+                    .clicked()
+                {
+                    actions.push(GraphAction::InteractiveRebaseFrom(hash.clone()));
+                    ui.close();
+                }
             });
         }
 

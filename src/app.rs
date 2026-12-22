@@ -15,6 +15,7 @@ use egui::{
 use crate::diff::{self, parse_diff, DiffKind, DiffLine, SideRow, MAX_DIFF_LINES};
 use crate::format;
 use crate::graph_view::{self, fit_text, GraphAction, ResetKind};
+use crate::rebase::{self, RebaseAction, RebaseItem};
 use crate::repo::{self, CommitDetails, RepoSession, UNCOMMITTED};
 use crate::theme;
 
@@ -48,6 +49,17 @@ enum Op {
     StageAll,
     UnstageAll,
     Commit { message: String, amend: bool },
+    /// Interactive rebase: replay `items` (oldest first) on top of `base`.
+    InteractiveRebase { base: String, items: Vec<RebaseItem> },
+    /// Resume a paused merge / rebase / cherry-pick / revert once conflicts are resolved.
+    ContinueOperation(&'static str),
+    /// Abort a paused merge / rebase / cherry-pick / revert.
+    AbortOperation(&'static str),
+}
+
+/// Path of this executable when git re-invokes it as a sequence/commit editor.
+fn editor_exe() -> Option<PathBuf> {
+    std::env::current_exe().ok()
 }
 
 fn execute_op(root: &Path, op: Op) -> Result<String, String> {
@@ -223,6 +235,81 @@ fn execute_op(root: &Path, op: Op) -> Result<String, String> {
             let subject: String = subject.chars().take(48).collect();
             Ok(format!("已提交：{subject}"))
         }
+        Op::InteractiveRebase { base, items } => {
+            rebase::validate(&items)?;
+            let exe = editor_exe().ok_or_else(|| "无法定位当前程序路径，不能启动交互式 rebase".to_string())?;
+            let dir = rebase::scratch_dir()?;
+            let (todo, messages) = rebase::build_todo(&items, &dir);
+            let plan = dir.join("todo.txt");
+            std::fs::write(&plan, &todo).map_err(|e| format!("无法写入 rebase 计划：{e}"))?;
+            for (name, content) in &messages {
+                std::fs::write(dir.join(name), content)
+                    .map_err(|e| format!("无法写入提交信息文件：{e}"))?;
+            }
+            let seq = rebase::sequence_editor_command(&exe, &plan);
+            let keep = rebase::keep_editor_command(&exe);
+            let result = repo::git_env(
+                root,
+                &["rebase", "-i", base.as_str()],
+                &[
+                    ("GIT_SEQUENCE_EDITOR", seq.as_str()),
+                    ("GIT_EDITOR", keep.as_str()),
+                ],
+            );
+            match result {
+                Ok(_) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    Ok("交互式 rebase 完成".to_string())
+                }
+                Err(error) => {
+                    // Keep the scratch directory: a `reword` exec line later in the todo may
+                    // still reference its message file once the user continues past a conflict.
+                    let conflicts = git(root, &["diff", "--name-only", "--diff-filter=U"])
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    if conflicts
+                        || error.contains("could not apply")
+                        || error.contains("CONFLICT")
+                        || error.contains("Resolve all conflicts")
+                    {
+                        Err(format!(
+                            "rebase 因冲突中断。请解决冲突后点击“继续 rebase”，或选择“中止 rebase”。\n{error}"
+                        ))
+                    } else {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        Err(format!("rebase 失败：{error}"))
+                    }
+                }
+            }
+        }
+        Op::ContinueOperation(kind) => {
+            // rebase / merge / cherry-pick / revert may each want to open the commit editor for
+            // the pending commit; `--editor-keep` accepts the prepared message unchanged.
+            let keep = editor_exe().map(|exe| rebase::keep_editor_command(&exe));
+            let envs: Vec<(&str, &str)> = keep
+                .as_deref()
+                .map(|cmd| vec![("GIT_EDITOR", cmd)])
+                .unwrap_or_default();
+            repo::git_env(root, &[kind, "--continue"], &envs)
+                .map_err(|e| format!("仍有冲突未解决或继续操作失败：{e}"))?;
+            let label = operation_label(kind);
+            Ok(format!("已继续并完成{label}"))
+        }
+        Op::AbortOperation(kind) => {
+            git(root, &[kind, "--abort"]).map_err(|e| format!("中止失败：{e}"))?;
+            let label = operation_label(kind);
+            Ok(format!("已中止{label}"))
+        }
+    }
+}
+
+fn operation_label(kind: &str) -> &'static str {
+    match kind {
+        "rebase" => " rebase",
+        "merge" => "合并",
+        "cherry-pick" => " cherry-pick",
+        "revert" => " revert",
+        _ => "操作",
     }
 }
 
@@ -265,6 +352,13 @@ enum Modal {
         danger: bool,
         op: Op,
         label: String,
+    },
+    /// Interactive rebase plan editor: reorder / pick / reword / squash / fixup / drop.
+    Rebase {
+        base: String,
+        base_subject: String,
+        items: Vec<RebaseItem>,
+        error: String,
     },
 }
 
@@ -744,6 +838,9 @@ impl GitGraphApp {
                 | Op::CheckoutRemote { .. }
                 | Op::CreateBranch { checkout: true, .. }
                 | Op::Reset { .. }
+                | Op::InteractiveRebase { .. }
+                | Op::ContinueOperation(_)
+                | Op::AbortOperation(_)
         );
         let clear_message = matches!(&op, Op::Commit { .. });
         let (tx, rx) = channel::<Result<String, String>>();
@@ -1146,6 +1243,56 @@ impl GitGraphApp {
             }
             GraphAction::SetCompareBase(hash) => self.set_compare_base(hash),
             GraphAction::CompareWithBase(hash) => self.compare_with_base(hash),
+            GraphAction::InteractiveRebaseFrom(base) => self.open_rebase_modal(base),
+        }
+    }
+
+    fn open_rebase_modal(&mut self, base: String) {
+        let Some(session) = &self.session else { return };
+        if self.busy.is_some() {
+            self.set_toast("有操作正在执行，请稍候再试".to_string(), true);
+            return;
+        }
+        if let Some(operation) = session.operation {
+            self.set_toast(
+                format!(
+                    "当前有未完成的{}，请先继续或中止它",
+                    operation_label(operation).trim()
+                ),
+                true,
+            );
+            return;
+        }
+        if !session.status.is_empty() {
+            self.set_toast(
+                "工作区有未提交的更改：请先提交或暂存，再开始交互式 rebase".to_string(),
+                true,
+            );
+            return;
+        }
+        if session.head_commit.as_deref() == Some(base.as_str()) {
+            self.set_toast("该提交就是 HEAD，没有可重放的提交".to_string(), true);
+            return;
+        }
+        let base_subject = session
+            .commits
+            .iter()
+            .find(|commit| commit.hash == base)
+            .map(|commit| commit.message.clone())
+            .unwrap_or_default();
+        match session.rebase_plan(&base) {
+            Ok(items) if items.is_empty() => {
+                self.set_toast("基准与该提交之间没有可重放的提交".to_string(), true);
+            }
+            Ok(items) => {
+                self.modal = Some(Modal::Rebase {
+                    base,
+                    base_subject,
+                    items,
+                    error: String::new(),
+                });
+            }
+            Err(error) => self.set_toast(format!("无法准备交互式 rebase：{error}"), true),
         }
     }
 
@@ -2766,6 +2913,193 @@ impl GitGraphApp {
                     });
                 }
             }
+            Modal::Rebase {
+                base,
+                base_subject,
+                mut items,
+                mut error,
+            } => {
+                let mut start = false;
+                let mut cancelled = false;
+                let mut move_row: Option<(usize, usize)> = None;
+                let idle = self.busy.is_none();
+                let base_short = format::short_hash(&base);
+                let base_text = base_subject.clone();
+                let resp = egui::Modal::new(Id::new("ggs_rebase")).show(ctx, |ui| {
+                    ui.set_min_width(700.0);
+                    ui.set_max_width(780.0);
+                    ui.label(
+                        RichText::new("交互式 rebase")
+                            .size(16.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "将基准 {base_short}「{base_text}」之后的提交按下面的顺序重放到它之上（旧的在前）；squash / fixup 会合并到它上面最近的保留提交。"
+                        ))
+                        .size(11.5)
+                        .color(theme::FG_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ScrollArea::vertical()
+                        .id_salt("rebase_plan_scroll")
+                        .max_height(360.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let count = items.len();
+                            for (index, item) in items.iter_mut().enumerate() {
+                                egui::Frame::NONE
+                                    .fill(if index % 2 == 0 {
+                                        theme::BG_PANEL_ALT
+                                    } else {
+                                        theme::BG_PANEL
+                                    })
+                                    .corner_radius(4)
+                                    .inner_margin(Margin::symmetric(6, 4))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{:>2}", index + 1))
+                                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                                    .color(theme::FG_MUTED),
+                                            );
+                                            if ui
+                                                .add_enabled(index > 0, egui::Button::new("↑").small())
+                                                .on_hover_text("上移（更早执行）")
+                                                .clicked()
+                                            {
+                                                move_row = Some((index, index - 1));
+                                            }
+                                            if ui
+                                                .add_enabled(index + 1 < count, egui::Button::new("↓").small())
+                                                .on_hover_text("下移（更晚执行）")
+                                                .clicked()
+                                            {
+                                                move_row = Some((index, index + 1));
+                                            }
+                                            egui::ComboBox::from_id_salt(("rebase_action", index))
+                                                .selected_text(item.action.label())
+                                                .width(176.0)
+                                                .show_ui(ui, |ui| {
+                                                    for action in RebaseAction::ALL {
+                                                        if ui
+                                                            .selectable_label(
+                                                                item.action == action,
+                                                                action.label(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            item.action = action;
+                                                        }
+                                                    }
+                                                });
+                                            ui.label(
+                                                RichText::new(&item.short)
+                                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                                    .color(theme::FG_SECONDARY),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{}\n作者：{}\n{}",
+                                                item.subject, item.author, item.hash
+                                            ));
+                                            let fg = if item.action == RebaseAction::Drop {
+                                                theme::FG_MUTED
+                                            } else {
+                                                theme::FG_PRIMARY
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&item.subject)
+                                                        .size(12.0)
+                                                        .color(fg),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                        if item.action == RebaseAction::Reword {
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(64.0);
+                                                ui.add(
+                                                    egui::TextEdit::multiline(&mut item.message)
+                                                        .hint_text("新的提交信息（留空则保留原标题）")
+                                                        .desired_rows(2)
+                                                        .desired_width(
+                                                            ui.available_width() - 8.0,
+                                                        ),
+                                                );
+                                            });
+                                        }
+                                    });
+                                ui.add_space(3.0);
+                            }
+                        });
+                    if let Some((from, to)) = move_row {
+                        items.swap(from, to);
+                    }
+                    if !error.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&error).size(12.0).color(theme::RED));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancelled = true;
+                            ui.close();
+                        }
+                        if ui
+                            .button("全部重置为 pick")
+                            .on_hover_text("把所有提交恢复为原样保留")
+                            .clicked()
+                        {
+                            for item in items.iter_mut() {
+                                item.action = RebaseAction::Pick;
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    idle,
+                                    egui::Button::new(
+                                        RichText::new("开始 rebase")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::ACCENT_SOFT),
+                                )
+                                .clicked()
+                            {
+                                start = true;
+                            }
+                        });
+                    });
+                });
+                if start {
+                    if let Err(message) = rebase::validate(&items) {
+                        error = message;
+                        self.modal = Some(Modal::Rebase {
+                            base,
+                            base_subject,
+                            items,
+                            error,
+                        });
+                    } else {
+                        self.start_op(
+                            Op::InteractiveRebase { base, items },
+                            "交互式 rebase",
+                            ctx,
+                        );
+                    }
+                } else if !(cancelled || resp.should_close()) {
+                    self.modal = Some(Modal::Rebase {
+                        base,
+                        base_subject,
+                        items,
+                        error,
+                    });
+                }
+            }
         }
     }
 
@@ -4006,6 +4340,28 @@ mod tests {
         // Without a side-by-side cache the single-file path still works.
         let text = session.file_diff(&cmp, &cmp.file_changes[0]);
         assert!(text.contains("diff --git"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_plan_lists_commits_oldest_first() {
+        let dir = test_repo("rebaseplan");
+        for name in ["one", "two", "three"] {
+            std::fs::write(dir.join("a.txt"), format!("{name}\n")).unwrap();
+            repo::git(&dir, &["add", "."]).unwrap();
+            repo::git(&dir, &["commit", "-q", "-m", name]).unwrap();
+        }
+        let session = RepoSession::open(&dir).unwrap();
+        let log = repo::git(&dir, &["log", "--format=%H"]).unwrap();
+        let hashes: Vec<&str> = log.lines().collect();
+        let items = session.rebase_plan(hashes[2]).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].subject, "two");
+        assert_eq!(items[1].subject, "three");
+        assert_eq!(items[0].short, format::short_hash(hashes[1]));
+        assert_eq!(items[0].action, RebaseAction::Pick);
+        assert!(session.operation.is_none());
+        assert!(session.rebase_plan(hashes[0]).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
