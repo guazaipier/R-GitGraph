@@ -2694,81 +2694,106 @@ impl GitGraphApp {
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(4.0);
+            const BODY_H: f32 = 548.0;
             ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(182.0);
-                    ui.set_min_height(548.0);
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let entries = [
-                        (CredSection::Identity, "身份", "本仓库 / 全局 / 系统"),
-                        (CredSection::Remotes, "远程地址", "add / set-url / remove"),
-                        (CredSection::Branches, "分支跟踪", "本地分支 → 远程分支"),
-                        (CredSection::Ssh, "SSH 密钥", "选钥、生成与测试"),
-                        (CredSection::Https, "HTTPS 凭据", "credential.helper"),
-                        (CredSection::Proxy, "网络代理", "http.proxy / https.proxy"),
-                    ];
-                    for (section, title, hint) in entries {
-                        let selected = state.section == section;
-                        let color = if selected { Color32::WHITE } else { theme::FG_SECONDARY };
-                        let resp = ui.add_sized(
-                            [ui.available_width(), 46.0],
-                            egui::Button::new(
-                                RichText::new(format!("{title}\n{hint}")).size(11.5).color(color),
-                            )
-                            .fill(if selected {
-                                theme::BG_SELECTED
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(if selected {
-                                Stroke::new(1.0, theme::ACCENT_SOFT)
-                            } else {
-                                Stroke::new(0.0, Color32::TRANSPARENT)
-                            })
-                            .corner_radius(6),
-                        );
-                        if resp.clicked() {
-                            state.section = section;
-                        }
-                    }
-                    ui.add_space(8.0);
-                    cred_card(ui, |ui| {
-                        ui.label(
-                            RichText::new("作用域说明")
-                                .size(10.5)
-                                .strong()
-                                .color(theme::FG_SECONDARY),
-                        );
-                        ui.label(
-                            RichText::new("本仓库写入 .git/config（--local）；全局写入 ~/.gitconfig（--global）；系统级只读展示。保存任一层都不会改动其他层。")
-                                .size(10.5)
-                                .color(theme::FG_MUTED),
-                        );
-                    });
-                });
-                ui.separator();
-                ui.vertical(|ui| {
-                    ui.set_width(688.0);
-                    ui.set_min_height(548.0);
-                    ScrollArea::vertical()
-                        .id_salt("cred_scroll")
-                        .max_height(548.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_width(674.0);
-                            match state.section {
-                                CredSection::Identity => cred_identity_page(ui, state, &mut actions),
-                                CredSection::Remotes => cred_remotes_page(ui, state, &mut actions),
-                                CredSection::Branches => cred_branches_page(ui, state, &mut actions),
-                                CredSection::Ssh => {
-                                    cred_ssh_page(ui, state, &mut actions, &active_key, ctx)
-                                }
-                                CredSection::Https => cred_https_page(ui, state, &mut actions),
-                                CredSection::Proxy => cred_proxy_page(ui, state, &mut actions),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(182.0, BODY_H),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let entries = [
+                            (CredSection::Identity, "身份", "本仓库 / 全局 / 系统"),
+                            (CredSection::Remotes, "远程地址", "add / set-url / remove"),
+                            (CredSection::Branches, "分支跟踪", "本地分支 → 远程分支"),
+                            (CredSection::Ssh, "SSH 密钥", "选钥、生成与测试"),
+                            (CredSection::Https, "HTTPS 凭据", "credential.helper"),
+                            (CredSection::Proxy, "网络代理", "http.proxy / https.proxy"),
+                        ];
+                        for (section, title, hint) in entries {
+                            let selected = state.section == section;
+                            let color = if selected { Color32::WHITE } else { theme::FG_SECONDARY };
+                            let resp = ui.add_sized(
+                                [ui.available_width(), 46.0],
+                                egui::Button::new(
+                                    RichText::new(format!("{title}\n{hint}"))
+                                        .size(11.5)
+                                        .color(color),
+                                )
+                                .fill(if selected {
+                                    theme::BG_SELECTED
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(if selected {
+                                    Stroke::new(1.0, theme::ACCENT_SOFT)
+                                } else {
+                                    Stroke::new(0.0, Color32::TRANSPARENT)
+                                })
+                                .corner_radius(6),
+                            );
+                            if resp.clicked() {
+                                state.section = section;
                             }
-                            ui.add_space(8.0);
+                        }
+                        ui.add_space(8.0);
+                        cred_card(ui, |ui| {
+                            ui.label(
+                                RichText::new("作用域说明")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(theme::FG_SECONDARY),
+                            );
+                            ui.label(
+                                RichText::new("本仓库写入 .git/config（--local）；全局写入 ~/.gitconfig（--global）；系统级只读展示。保存任一层都不会改动其他层。")
+                                    .size(10.5)
+                                    .color(theme::FG_MUTED),
+                            );
                         });
-                });
+                    },
+                );
+                // Fixed-height rule between navigation and page. Using `ui.separator()` here
+                // would take `ui.available_height()` from the modal's Area, which grows every
+                // frame and stretches the dialog until it overflows the screen.
+                let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, BODY_H), Sense::hover());
+                ui.painter().vline(
+                    rule_rect.center().x,
+                    rule_rect.y_range(),
+                    Stroke::new(1.0, theme::BORDER_SOFT),
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(688.0, BODY_H),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("cred_scroll")
+                            .max_height(BODY_H)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(674.0);
+                                match state.section {
+                                    CredSection::Identity => {
+                                        cred_identity_page(ui, state, &mut actions)
+                                    }
+                                    CredSection::Remotes => {
+                                        cred_remotes_page(ui, state, &mut actions)
+                                    }
+                                    CredSection::Branches => {
+                                        cred_branches_page(ui, state, &mut actions)
+                                    }
+                                    CredSection::Ssh => {
+                                        cred_ssh_page(ui, state, &mut actions, &active_key, ctx)
+                                    }
+                                    CredSection::Https => {
+                                        cred_https_page(ui, state, &mut actions)
+                                    }
+                                    CredSection::Proxy => {
+                                        cred_proxy_page(ui, state, &mut actions)
+                                    }
+                                }
+                                ui.add_space(8.0);
+                            });
+                    },
+                );
             });
             ui.add_space(4.0);
             if !state.error.is_empty() {
