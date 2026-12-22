@@ -1,5 +1,5 @@
-//! Application state, layout and all panels: menu bar, toolbar, sidebar with refs, the commit
-//! graph, the commit details / diff pane, modals, toasts and the background git job runner.
+//! 应用状态、布局与全部面板：菜单栏、工具栏、带引用列表的侧栏、提交图、提交详情与差异面板
+//! 弹窗、提示消息以及后台 git 任务执行器
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,10 +22,10 @@ use crate::repo::{self, CommitDetails, RepoSession, UNCOMMITTED};
 use crate::theme;
 
 /* ============================================================================================
- * Git operations
+ * Git 操作
  * ========================================================================================== */
 
-/// A single write / network operation executed on a worker thread.
+/// 在工作线程上执行的一次写入或网络操作
 enum Op {
     CheckoutBranch(String),
     CheckoutCommit(String),
@@ -51,27 +51,44 @@ enum Op {
     StageAll,
     UnstageAll,
     Commit { message: String, amend: bool },
-    /// Interactive rebase: replay `items` (oldest first) on top of `base`.
+    /// 交互式 rebase：按从旧到新的顺序把 `items` 重放到 `base` 之上
     InteractiveRebase { base: String, items: Vec<RebaseItem> },
-    /// Resume a paused merge / rebase / cherry-pick / revert once conflicts are resolved.
+    /// 冲突解决后继续暂停中的合并、rebase、cherry-pick 或 revert
     ContinueOperation(&'static str),
-    /// Abort a paused merge / rebase / cherry-pick / revert.
+    /// 中止暂停中的合并、rebase、cherry-pick 或 revert
     AbortOperation(&'static str),
-    /// Writes the resolved content of a conflicted file and stages it.
+    /// 写入冲突文件的解决结果并暂存该文件
     ResolveFile { path: String, content: String },
 }
 
-/// Path of this executable when git re-invokes it as a sequence/commit editor.
+/// 取当前可执行文件路径，供 git 反向调用时作为编辑器命令
+///
+/// # 返回值
+/// 可执行文件路径，取不到时为 None
 fn editor_exe() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
+/// 测试中用空环境变量执行单个 git 操作
+///
+/// # 参数
+/// - `root`：仓库根目录
+/// - `op`：要执行的操作
+///
+/// # 返回值
+/// 成功为 git 输出，失败为错误信息
 #[cfg(test)]
 fn execute_op(root: &Path, op: Op) -> Result<String, String> {
     execute_op_env(root, op, &[])
 }
 
-/// Extra, actionable Chinese guidance appended to common git network / authentication failures.
+/// 根据 git 报错补充可操作的中文提示
+///
+/// # 参数
+/// - `stderr`：git 的错误输出
+///
+/// # 返回值
+/// 命中网络或认证错误时返回提示片段，否则返回空串
 fn git_error_hint(stderr: &str) -> &'static str {
     let lower = stderr.to_ascii_lowercase();
     const NETWORK: &[&str] = &[
@@ -112,6 +129,15 @@ fn git_error_hint(stderr: &str) -> &'static str {
     ""
 }
 
+/// 在指定环境变量下执行写入或网络操作并返回结果消息
+///
+/// # 参数
+/// - `root`：仓库根目录
+/// - `op`：要执行的操作
+/// - `envs`：追加给 git 的环境变量
+///
+/// # 返回值
+/// 成功为结果消息，失败为错误信息
 fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, String> {
     let git = |root: &Path, args: &[&str]| repo::git_env(root, args, envs);
     match op {
@@ -316,8 +342,8 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
                     Ok("交互式 rebase 完成".to_string())
                 }
                 Err(error) => {
-                    // Keep the scratch directory: a `reword` exec line later in the todo may
-                    // still reference its message file once the user continues past a conflict.
+                    // 保留临时目录：todo 中后面的 reword exec 行可能
+                    // 在用户解决冲突并继续后仍会引用其中的提交信息文件
                     let conflicts = git(root, &["diff", "--name-only", "--diff-filter=U"])
                         .map(|s| !s.trim().is_empty())
                         .unwrap_or(false);
@@ -337,8 +363,8 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             }
         }
         Op::ContinueOperation(kind) => {
-            // rebase / merge / cherry-pick / revert may each want to open the commit editor for
-            // the pending commit; `--editor-keep` accepts the prepared message unchanged.
+            // rebase、合并、cherry-pick、revert 都可能为待处理提交打开提交编辑器
+            // `--editor-keep` 会原样接受已准备好的提交信息
             let keep = editor_exe().map(|exe| rebase::keep_editor_command(&exe));
             let envs: Vec<(&str, &str)> = keep
                 .as_deref()
@@ -367,6 +393,13 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
     }
 }
 
+/// 把 git 操作目录名转成界面显示标签
+///
+/// # 参数
+/// - `kind`：操作目录名
+///
+/// # 返回值
+/// 显示标签
 fn operation_label(kind: &str) -> &'static str {
     match kind {
         "rebase" => " rebase",
@@ -378,7 +411,7 @@ fn operation_label(kind: &str) -> &'static str {
 }
 
 /* ============================================================================================
- * Supporting UI state
+ * 辅助界面状态
  * ========================================================================================== */
 
 struct Job {
@@ -417,7 +450,7 @@ enum Modal {
         op: Op,
         label: String,
     },
-    /// Interactive rebase plan editor: reorder / pick / reword / squash / fixup / drop.
+    /// 交互式 rebase 计划编辑器：重排、pick、reword、squash、fixup、drop
     Rebase {
         base: String,
         base_subject: String,
@@ -467,9 +500,9 @@ enum DetailAction {
     Unstage(String),
     Discard { path: String, untracked: bool },
     SelectCommit(String),
-    /// Show the summary page (view header plus every changed file's diff) instead of a file tab.
+    /// 显示摘要页（浏览头部与全部改动文件的差异）而不是某个文件标签
     ShowSummary,
-    /// Focus the tab of the file at this index (opening it when needed).
+    /// 聚焦该序号的改动文件标签，未打开时先打开
     OpenFile(usize),
     CloseTab(usize),
     CloseOtherTabs(usize),
@@ -478,18 +511,26 @@ enum DetailAction {
     ResolveConflict(String),
 }
 
-/// One conflicted file loaded into the interactive conflict resolver.
+/// 载入交互式冲突解决器的一个冲突文件
 struct ConflictFile {
     path: String,
-    /// Original file used CRLF line endings.
+    /// 原文件使用 CRLF 换行
     crlf: bool,
     segments: Vec<Segment>,
     choices: Vec<Choice>,
-    /// Read problem (binary file, missing from the working tree, ...).
+    /// 读取失败原因（二进制文件、工作区中缺失等）
     load_error: Option<String>,
 }
 
 impl ConflictFile {
+    /// 从工作区读取一个冲突文件并解析出冲突段
+    ///
+    /// # 参数
+    /// - `session`：当前仓库会话
+    /// - `path`：冲突文件路径
+    ///
+    /// # 返回值
+    /// 载入结果，读取失败时记录错误信息
     fn load(session: &RepoSession, path: &str) -> ConflictFile {
         match session.read_conflict_file(path) {
             Ok(text) => {
@@ -514,17 +555,25 @@ impl ConflictFile {
         }
     }
 
+    /// 统计当前冲突文件中的冲突段数量
+    ///
+    /// # 返回值
+    /// 冲突段数量
     fn conflicts(&self) -> usize {
         conflict::conflict_count(&self.segments)
     }
 
+    /// 按各段选择渲染解决后的内容并还原原有换行风格
+    ///
+    /// # 返回值
+    /// 解决后的文件文本
     fn resolved_content(&self) -> String {
         let text = conflict::render(&self.segments, &self.choices);
         conflict::apply_eol(&text, self.crlf)
     }
 }
 
-/// State of the interactive conflict-resolution editor.
+/// 交互式冲突解决编辑器的状态
 struct ConflictUi {
     selected: usize,
     files: Vec<ConflictFile>,
@@ -532,7 +581,7 @@ struct ConflictUi {
     error: String,
 }
 
-/// Page shown in the left navigation of the repository settings dialog.
+/// 仓库设置弹窗左侧导航的页面
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CredSection {
     Identity,
@@ -543,21 +592,21 @@ enum CredSection {
     Proxy,
 }
 
-/// State of the repository config / SSH key dialog.
+/// 仓库配置与 SSH 密钥弹窗的状态
 struct CredUi {
     section: CredSection,
-    /// Values stored in this repository's own config (`--local`).
+    /// 本仓库自身配置（`--local`）中的值
     local_name: String,
     local_email: String,
-    /// Whether the repository has any local identity keys set (drives the "clear" button).
+    /// 仓库是否设置了本地身份键，用于控制清除按钮
     local_override: bool,
-    /// Values stored in the user-wide config (`--global`).
+    /// 用户级配置（`--global`）中的值
     global_name: String,
     global_email: String,
-    /// Values stored in the machine-wide config (`--system`, read-only here).
+    /// 机器级配置（`--system`，此处只读）中的值
     system_name: String,
     system_email: String,
-    /// Effective values git will actually use (local override, else global, else system).
+    /// git 实际生效的值：本地覆盖全局，再回退到系统级
     effective_name: String,
     effective_email: String,
     keys: Vec<creds::SshKey>,
@@ -574,39 +623,39 @@ struct CredUi {
     remotes: Vec<CredRemoteUi>,
     new_remote_name: String,
     new_remote_url: String,
-    /// Local branches with their editable upstream selection.
+    /// 本地分支及其可编辑的上游选择
     branches: Vec<CredBranchUi>,
-    /// Short names of all fetched remote-tracking branches (`origin/main`, ...).
+    /// 已抓取的远程跟踪分支短名（如 `origin/main`）
     remote_branches: Vec<String>,
     error: String,
     note: String,
 }
 
-/// One editable remote row in the credentials dialog.
+/// 凭据弹窗中的一行可编辑远程
 struct CredRemoteUi {
     name: String,
     url: String,
-    /// Last URL known to be stored in git config; saving is only offered when `url` differs.
+    /// git 配置中已知的原始地址，仅当 `url` 变化时才提供保存
     original: String,
     confirm_remove: bool,
 }
 
-/// One local branch row in the upstream tracking page.
+/// 上游跟踪页中的一行本地分支
 struct CredBranchUi {
     name: String,
     is_head: bool,
     has_upstream: bool,
-    /// Saved upstream display (`origin/main`), empty when unset.
+    /// 已保存的上游显示文本（如 `origin/main`），未设置时为空
     upstream: String,
-    /// Saved `branch.<name>.remote` / remote branch, used to detect unsaved changes.
+    /// 已保存的 `branch.<name>.remote` 与远程分支，用于判断是否有未保存改动
     original_remote: String,
     original_branch: String,
-    /// Current dropdown selection.
+    /// 当前下拉选择
     selected_remote: String,
     selected_branch: String,
 }
 
-/// Prompt shown when pushing a branch in a repository that has no remote yet.
+/// 仓库尚无远程时推送分支所显示的新建远程提示
 struct RemotePrompt {
     name: String,
     url: String,
@@ -614,7 +663,7 @@ struct RemotePrompt {
     error: String,
 }
 
-/// Deferred action from the credentials dialog, applied after the modal closure ends.
+/// 凭据弹窗的延迟动作，在弹窗关闭后统一应用
 enum CredAction {
     SaveIdentity { name: String, email: String, global: bool },
     ClearLocalIdentity,
@@ -631,23 +680,30 @@ enum CredAction {
 }
 
 
-/// One open file-diff tab in the right-hand panel (Sublime Merge style page tab).
+/// 右侧面板中一个已打开的改动文件标签页（Sublime Merge 风格）
 #[derive(Clone, Debug)]
 struct DetailTab {
-    /// Index into `CommitDetails::file_changes`.
+    /// 对应 `CommitDetails::file_changes` 的序号
     index: usize,
-    /// `display_path` of the file, used as the tab identity across refreshes.
+    /// 文件的 `display_path`，刷新时用作标签身份
     path: String,
 }
 
-/// Upper bound on the tabs opened automatically for one commit.
+/// 单个提交自动打开的标签上限
 const MAX_AUTO_TABS: usize = 48;
 
-/// Reconciles the open tabs with a freshly loaded file list.
+/// 把已打开的标签与新的改动文件列表对齐
 ///
-/// With `same_commit` the user's open / closed / active choices are kept and tabs are only
-/// re-anchored by path; for a new commit every changed file is auto-opened (up to
-/// `MAX_AUTO_TABS`) and the summary page becomes active, like Sublime Merge's "Summary" tab.
+/// # 参数
+/// - `tabs`：标签列表
+/// - `selected`：当前激活的标签序号
+/// - `paths`：改动文件的显示路径
+/// - `same_commit`：是否仍在同一提交
+/// - `previous_active`：刷新前的当前标签路径
+///
+/// # 说明
+/// 同一提交刷新时保留用户的打开与激活选择并只按路径重定位，
+/// 换提交或比较时自动打开每个改动文件并回到摘要页
 fn sync_detail_tabs(
     tabs: &mut Vec<DetailTab>,
     selected: &mut Option<usize>,
@@ -678,7 +734,13 @@ fn sync_detail_tabs(
     *tabs = next;
 }
 
-/// Opens the file at `index` in a new tab on the right when it has none, then focuses it.
+/// 打开指定序号的改动文件标签并设为当前页
+///
+/// # 参数
+/// - `tabs`：标签列表
+/// - `selected`：当前激活的标签序号
+/// - `paths`：改动文件的显示路径
+/// - `index`：文件序号
 fn open_detail_tab(
     tabs: &mut Vec<DetailTab>,
     selected: &mut Option<usize>,
@@ -692,8 +754,12 @@ fn open_detail_tab(
     *selected = Some(index);
 }
 
-/// Closes the tab of `index`; if it was active the tab sliding into its slot takes over,
-/// otherwise the tab on the left, otherwise the overview page.
+/// 关闭指定序号的标签，必要时把当前页切到相邻标签或摘要页
+///
+/// # 参数
+/// - `tabs`：标签列表
+/// - `selected`：当前激活的标签序号
+/// - `index`：要关闭的文件序号
 fn close_detail_tab(tabs: &mut Vec<DetailTab>, selected: &mut Option<usize>, index: usize) {
     let Some(position) = tabs.iter().position(|tab| tab.index == index) else { return };
     tabs.remove(position);
@@ -705,13 +771,24 @@ fn close_detail_tab(tabs: &mut Vec<DetailTab>, selected: &mut Option<usize>, ind
     }
 }
 
-/// Keeps only the tab of `index` and makes it the active page.
+/// 只保留指定序号的标签并将其设为当前页
+///
+/// # 参数
+/// - `tabs`：标签列表
+/// - `selected`：当前激活的标签序号
+/// - `index`：要保留的文件序号
 fn close_other_detail_tabs(tabs: &mut Vec<DetailTab>, selected: &mut Option<usize>, index: usize) {
     tabs.retain(|tab| tab.index == index);
     *selected = if tabs.is_empty() { None } else { Some(index) };
 }
 
-/// Label of the pinned first page tab: commit summary, uncommitted snapshot, or comparison.
+/// 生成首个固定标签的标题，区分摘要、未提交与比较
+///
+/// # 参数
+/// - `hash`：当前详情键
+///
+/// # 返回值
+/// 标签标题
 fn summary_tab_label(hash: &str) -> String {
     if hash == UNCOMMITTED {
         "未提交的更改".to_string()
@@ -722,22 +799,22 @@ fn summary_tab_label(hash: &str) -> String {
     }
 }
 
-/// One file's parsed diff inside the combined ("全部文件") view.
+/// 合并的“全部文件”视图中单个文件的解析差异
 struct FileDiffSection {
-    /// Index into `CommitDetails::file_changes`.
+    /// 对应 `CommitDetails::file_changes` 的序号
     index: usize,
     change: repo::FileChange,
     lines: Vec<DiffLine>,
-    /// Aligned old | new rows for the side-by-side presentation of this file.
+    /// 该文件并排展示所用的对齐行（修改前 | 修改后）
     side: Vec<SideRow>,
     note: Option<String>,
 }
 
-/// Pre-flattened row list so the combined view can be virtualised with `show_rows`.
+/// 预展开的行列表，让合并视图可以用 `show_rows` 虚拟化
 enum AllRow {
     Header(usize),
     Line { section: usize, line: usize },
-    /// One aligned old | new row in side-by-side mode.
+    /// 并排模式中一条对齐行（修改前 | 修改后）
     SideLine { section: usize, row: usize },
     Note(usize),
     Truncated(usize),
@@ -750,7 +827,7 @@ struct AllDiff {
 }
 
 /* ============================================================================================
- * Persistent config (recent repositories)
+ * 持久化配置（最近仓库）
  * ========================================================================================== */
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -761,15 +838,23 @@ struct Config {
     show_details: bool,
     #[serde(default)]
     side_by_side: bool,
-    /// SSH private key path passed to network operations via `GIT_SSH_COMMAND`.
+    /// 通过 `GIT_SSH_COMMAND` 传给网络操作的 SSH 私钥路径
     #[serde(default)]
     ssh_key: Option<String>,
 }
 
+/// serde 默认值辅助函数
+///
+/// # 返回值
+/// 恒为 true
 fn default_true() -> bool {
     true
 }
 
+/// 定位用户配置文件路径
+///
+/// # 返回值
+/// 配置路径，无法确定时为 None
 fn config_path() -> Option<PathBuf> {
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.is_empty() {
@@ -785,15 +870,15 @@ fn config_path() -> Option<PathBuf> {
 }
 
 /* ============================================================================================
- * The application
+ * 应用主体
  * ========================================================================================== */
 
 pub struct GitGraphApp {
     session: Option<RepoSession>,
     selected: Option<String>,
-    /// Commit marked as comparison base "A" (context menu: 设为比较基准 A).
+    /// 被标记为比较基准 A 的提交（右键菜单：设为比较基准 A）
     compare_base: Option<String>,
-    /// Active comparison view: `(base A, target B)`.
+    /// 当前比较视图：`(基准 A, 目标 B)`
     compare: Option<(String, String)>,
     rows: Vec<usize>,
     filter: String,
@@ -803,16 +888,16 @@ pub struct GitGraphApp {
     details_key: Option<String>,
     selected_file: Option<usize>,
     diff_cache: Option<(String, Vec<DiffLine>)>,
-    /// Side-by-side rows aligned from `diff_cache` (single-file mode).
+    /// 由 `diff_cache` 对齐得到的并排行（单文件模式）
     side_cache: Option<(String, Vec<SideRow>)>,
     all_diff_cache: Option<(String, AllDiff)>,
-    /// Open file tabs for the current commit / comparison, in tab-strip order.
+    /// 当前提交或比较已打开的改动文件标签，按标签栏顺序
     tabs: Vec<DetailTab>,
-    /// Set when the active tab should be scrolled into view on the next frame.
+    /// 下一帧需要把当前标签滚动到可见区域
     reveal_tab: bool,
     side_by_side: bool,
     show_details: bool,
-    /// Selected SSH key for fetch / pull / push (also persisted in the config file).
+    /// fetch、pull、push 选用的 SSH 密钥，同时持久化到配置文件
     ssh_key: Option<String>,
     cred_ui: Option<CredUi>,
     remote_prompt: Option<RemotePrompt>,
@@ -829,6 +914,13 @@ pub struct GitGraphApp {
 }
 
 impl GitGraphApp {
+    /// 初始化字体、主题与配置并打开起始仓库
+    ///
+    /// # 参数
+    /// - `cc`：eframe 创建上下文
+    ///
+    /// # 返回值
+    /// 应用实例
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         theme::apply_theme(&cc.egui_ctx);
@@ -872,7 +964,7 @@ impl GitGraphApp {
             load_more: false,
             conflict_editor: None,
         };
-        // Command line argument > current directory.
+        // 命令行参数优先于当前目录
         let start = std::env::args()
             .skip(1)
             .find(|a| !a.starts_with('-'))
@@ -884,8 +976,13 @@ impl GitGraphApp {
         app
     }
 
-    /* ---------- state helpers ---------- */
+    /* ---------- 状态辅助 ---------- */
 
+    /// 显示一条自动消失的提示消息
+    ///
+    /// # 参数
+    /// - `text`：提示文本
+    /// - `error`：是否作为错误提示
     fn set_toast(&mut self, text: String, error: bool) {
         self.toast = Some(Toast {
             text,
@@ -894,6 +991,7 @@ impl GitGraphApp {
         });
     }
 
+    /// 把最近仓库与界面偏好写入配置文件
     fn save_config(&self) {
         let Some(path) = config_path() else { return };
         if let Some(parent) = path.parent() {
@@ -910,6 +1008,10 @@ impl GitGraphApp {
         }
     }
 
+    /// 把仓库路径记入最近列表并保存配置
+    ///
+    /// # 参数
+    /// - `path`：仓库路径
     fn push_recent(&mut self, path: &str) {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_string());
@@ -917,6 +1019,10 @@ impl GitGraphApp {
         self.save_config();
     }
 
+    /// 打开选择仓库目录的系统对话框
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
     fn open_repo_dialog(&mut self, ctx: &egui::Context) {
         let picked = rfd::FileDialog::new()
             .set_title("选择 Git 仓库文件夹")
@@ -927,6 +1033,12 @@ impl GitGraphApp {
         ctx.request_repaint();
     }
 
+    /// 打开指定仓库并加载会话与详情
+    ///
+    /// # 参数
+    /// - `path`：仓库路径
+    /// - `ctx`：egui 上下文
+    /// - `announce`：是否弹出打开结果提示
     fn open_repo(&mut self, path: &Path, ctx: &egui::Context, announce: bool) {
         match RepoSession::open(path) {
             Ok(session) => {
@@ -969,6 +1081,7 @@ impl GitGraphApp {
         }
     }
 
+    /// 按搜索过滤重建提交图行列表
     fn rebuild_rows(&mut self) {
         let Some(session) = &self.session else {
             self.rows.clear();
@@ -998,6 +1111,7 @@ impl GitGraphApp {
             .collect();
     }
 
+    /// 按当前选中项加载提交详情或比较结果
     fn refresh_details(&mut self) {
         if self.session.is_none() {
             self.details = None;
@@ -1022,7 +1136,7 @@ impl GitGraphApp {
                     return;
                 }
                 None => {
-                    // One of the two commits no longer exists (e.g. after a reset or rebase).
+                    // 两个提交中有一个已不存在（例如 reset 或 rebase 之后）
                     self.compare = None;
                     self.details_key = None;
                     self.set_toast(
@@ -1060,15 +1174,20 @@ impl GitGraphApp {
         self.install_details(loaded, key, previous);
     }
 
+    /// 从当前详情键解析出刷新前的提交哈希
+    ///
+    /// # 返回值
+    /// 旧提交哈希，没有时为 None
     fn previous_details_hash(&self) -> Option<String> {
         self.details.as_ref().map(|details| details.hash.clone())
     }
 
-    /// Installs freshly loaded details and reconciles the right-hand page tabs.
+    /// 安装新加载的详情并对齐右侧标签页
     ///
-    /// Refreshing the same commit keeps the user's tabs and active page; switching to another
-    /// commit, comparison or working-tree snapshot auto-opens that change set's files as tabs
-    /// after the summary tab and activates the summary page.
+    /// # 参数
+    /// - `details`：新加载的详情
+    /// - `key`：新详情键
+    /// - `previous_hash`：刷新前的提交哈希
     fn install_details(
         &mut self,
         details: Option<CommitDetails>,
@@ -1115,6 +1234,7 @@ impl GitGraphApp {
         }
     }
 
+    /// 重新读取当前仓库状态与提交图
     fn reload_repo(&mut self) {
         let result = match &mut self.session {
             Some(session) => session.reload(),
@@ -1143,6 +1263,7 @@ impl GitGraphApp {
         self.refresh_details();
     }
 
+    /// 请求再加载一批更早的提交
     fn load_more_commits(&mut self) {
         let result = match &mut self.session {
             Some(session) => session.load_more(),
@@ -1156,6 +1277,13 @@ impl GitGraphApp {
         self.refresh_details();
     }
 
+    /// 查找某个提交在行列表中的位置
+    ///
+    /// # 参数
+    /// - `hash`：提交哈希
+    ///
+    /// # 返回值
+    /// 行号，未找到时为 None
     fn row_of(&self, hash: &str) -> Option<usize> {
         let session = self.session.as_ref()?;
         self.rows.iter().position(|&index| {
@@ -1167,9 +1295,14 @@ impl GitGraphApp {
         })
     }
 
+    /// 选中一个提交并刷新右侧详情与比较状态
+    ///
+    /// # 参数
+    /// - `hash`：提交哈希
+    /// - `scroll`：是否滚动到该行
     fn select_commit(&mut self, hash: &str, scroll: bool) {
-        // Clicking a commit leaves the comparison view and shows that commit's own details.
-        // Re-selecting the commit that is already shown keeps its open tabs and active page.
+        // 点击提交会退出比较视图并显示该提交自己的详情
+        // 重新选中已显示的提交会保留其标签与当前页
         let same_as_current = self.compare.is_none() && self.selected.as_deref() == Some(hash);
         self.compare = None;
         self.selected = Some(hash.to_string());
@@ -1177,8 +1310,8 @@ impl GitGraphApp {
             self.selected_file = None;
         }
         self.details_key = None;
-        // Selecting a commit / branch / uncommitted row opens the right-hand file drawer
-        // (it can still be collapsed manually to give the graph the whole window).
+        // 选中提交、分支或未提交行会展开右侧文件面板
+        // 仍可手动收起把整个窗口留给提交图
         self.show_details = true;
         let mut row = self.row_of(hash);
         if row.is_none() && !self.filter.trim().is_empty() {
@@ -1192,8 +1325,14 @@ impl GitGraphApp {
         self.refresh_details();
     }
 
-    /* ---------- background job ---------- */
+    /* ---------- 后台任务 ---------- */
 
+    /// 启动后台任务执行写入或网络操作
+    ///
+    /// # 参数
+    /// - `op`：要执行的操作
+    /// - `label`：任务提示标签
+    /// - `ctx`：egui 上下文
     fn start_op(&mut self, op: Op, label: &str, ctx: &egui::Context) {
         if self.busy.is_some() {
             self.set_toast("有操作正在执行，请稍候再试".to_string(), true);
@@ -1213,15 +1352,15 @@ impl GitGraphApp {
                 | Op::AbortOperation(_)
         );
         let clear_message = matches!(&op, Op::Commit { .. });
-        // Network operations honour the SSH key chosen in the credentials dialog.
+        // 网络操作使用凭据弹窗中选定的 SSH 密钥
         let mut op_env: Vec<(String, String)> = self
             .ssh_key
             .as_deref()
             .and_then(|key| creds::ssh_command_for(Some(Path::new(key))))
             .map(|command| vec![("GIT_SSH_COMMAND".to_string(), command)])
             .unwrap_or_default();
-        // Fall back to the Windows system proxy when git has no proxy configured and the
-        // environment has none (a desktop launch does not inherit a shell's proxy variables).
+        // git 未配置代理且环境变量没有代理时回退到 Windows 系统代理
+        // 桌面启动不会继承终端里的代理环境变量
         let network_op = matches!(&op, Op::Fetch | Op::Pull | Op::Push { .. });
         if network_op {
             let git_proxy = {
@@ -1274,6 +1413,10 @@ impl GitGraphApp {
         });
     }
 
+    /// 轮询后台任务并在完成后刷新界面状态
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
     fn poll_job(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.busy else { return };
         match job.rx.try_recv() {
@@ -1298,8 +1441,8 @@ impl GitGraphApp {
                     }
                     Err(err) => {
                         self.set_toast(format!("{label}失败：{err}"), true);
-                        // Reload anyway: a conflicted merge / cherry-pick leaves a half-done state
-                        // that the user should see in the working tree list.
+                        // 仍然重新加载：冲突中的合并或 cherry-pick 会留下半完成状态
+                        // 用户需要在工作区列表中看到它
                         self.reload_repo();
                         self.sync_conflict_editor_after_reload();
                     }
@@ -1313,6 +1456,7 @@ impl GitGraphApp {
         }
     }
 
+    /// 按需解析当前选中文件的单文件差异
     fn ensure_diff(&mut self) {
         let key = {
             let Some(details) = &self.details else { return };
@@ -1342,7 +1486,7 @@ impl GitGraphApp {
         self.diff_cache = Some((key, parse_diff(&text)));
     }
 
-    /// Aligns the cached single-file diff into old | new rows for side-by-side display.
+    /// 把单文件差异缓存对齐为并排行
     fn ensure_side_diff(&mut self) {
         if !self.side_by_side {
             return;
@@ -1364,7 +1508,7 @@ impl GitGraphApp {
         self.side_cache = Some((key, rows));
     }
 
-    /// Builds the combined diff for every changed file of the selected commit / working tree.
+    /// 构建全部改动文件的合并差异缓存
     fn ensure_all_diff(&mut self) {
         let key = match &self.details {
             Some(details) => format!("{}:{}", details.hash, self.reload_counter),
@@ -1384,8 +1528,13 @@ impl GitGraphApp {
         self.all_diff_cache = Some((key, diff));
     }
 
-    /* ---------- action dispatch ---------- */
+    /* ---------- 动作分发 ---------- */
 
+    /// 应用菜单栏与工具栏动作
+    ///
+    /// # 参数
+    /// - `action`：工具栏动作
+    /// - `ctx`：egui 上下文
     fn apply_bar_action(&mut self, action: BarAction, ctx: &egui::Context) {
         match action {
             BarAction::OpenDialog => self.open_repo_dialog(ctx),
@@ -1407,7 +1556,7 @@ impl GitGraphApp {
                     None => session.remotes.first().cloned().unwrap_or_default(),
                 };
                 if !has_upstream && remote.is_empty() {
-                    // No remote configured: ask for one instead of failing the push outright.
+                    // 未配置远程：先弹出新建远程提示而不是直接推送失败
                     self.open_remote_prompt(branch);
                     return;
                 }
@@ -1459,7 +1608,7 @@ impl GitGraphApp {
                     .unwrap_or_default();
                 self.modal = Some(Modal::Input {
                     title: "新建标签".to_string(),
-                    hint: "标签名称，例如 v1.0.0".to_string(),
+                    hint: "标签名称，例如 release-1.0".to_string(),
                     value: String::new(),
                     at,
                     kind: InputKind::Tag,
@@ -1471,6 +1620,11 @@ impl GitGraphApp {
         }
     }
 
+    /// 应用侧栏动作
+    ///
+    /// # 参数
+    /// - `action`：侧栏动作
+    /// - `ctx`：egui 上下文
     fn apply_sidebar_action(&mut self, action: SideAction, ctx: &egui::Context) {
         match action {
             SideAction::Select(hash) => self.select_commit(&hash, true),
@@ -1535,7 +1689,7 @@ impl GitGraphApp {
             SideAction::NewTagAt(at) => {
                 self.modal = Some(Modal::Input {
                     title: "新建标签".to_string(),
-                    hint: "标签名称，例如 v1.0.0".to_string(),
+                    hint: "标签名称，例如 release-1.0".to_string(),
                     value: String::new(),
                     at,
                     kind: InputKind::Tag,
@@ -1563,6 +1717,11 @@ impl GitGraphApp {
         }
     }
 
+    /// 应用提交图区的上下文动作
+    ///
+    /// # 参数
+    /// - `action`：图动作
+    /// - `ctx`：egui 上下文
     fn apply_graph_action(&mut self, action: GraphAction, ctx: &egui::Context) {
         let short_of = |hash: &str| format::short_hash(hash);
         match action {
@@ -1596,7 +1755,7 @@ impl GitGraphApp {
             GraphAction::NewTagAt(hash) => {
                 self.modal = Some(Modal::Input {
                     title: format!("在 {} 新建标签", short_of(&hash)),
-                    hint: "标签名称，例如 v1.0.0".to_string(),
+                    hint: "标签名称，例如 release-1.0".to_string(),
                     value: String::new(),
                     at: hash,
                     kind: InputKind::Tag,
@@ -1671,6 +1830,10 @@ impl GitGraphApp {
         }
     }
 
+    /// 打开交互式 rebase 计划弹窗
+    ///
+    /// # 参数
+    /// - `base`：基准提交哈希
     fn open_rebase_modal(&mut self, base: String) {
         let Some(session) = &self.session else { return };
         if self.busy.is_some() {
@@ -1720,8 +1883,15 @@ impl GitGraphApp {
         }
     }
 
-    /* ---------- comparing two commits ---------- */
+    /* ---------- 两个提交的比较 ---------- */
 
+    /// 取提交标题行用于显示
+    ///
+    /// # 参数
+    /// - `hash`：提交哈希
+    ///
+    /// # 返回值
+    /// 标题文本，找不到时为空串
     fn commit_subject(&self, hash: &str) -> String {
         self.session
             .as_ref()
@@ -1730,10 +1900,14 @@ impl GitGraphApp {
             .unwrap_or_default()
     }
 
+    /// 把提交设为比较基准 A
+    ///
+    /// # 参数
+    /// - `hash`：基准提交哈希
     fn set_compare_base(&mut self, hash: String) {
         let short = format::short_hash(&hash);
         self.compare_base = Some(hash.clone());
-        // Keep an active comparison when a different base is chosen: A changes, B stays.
+        // 换基准时保留当前比较视图：只替换 A，B 不变
         if let Some((_, target)) = self.compare.clone() {
             if target != hash {
                 self.compare = Some((hash, target));
@@ -1748,6 +1922,10 @@ impl GitGraphApp {
         );
     }
 
+    /// 以当前基准 A 与目标提交 B 进入比较视图
+    ///
+    /// # 参数
+    /// - `target`：目标提交哈希
     fn compare_with_base(&mut self, target: String) {
         let Some(base) = self.compare_base.clone() else {
             self.set_toast("请先右键一个提交，选择“设为比较基准 A”".to_string(), true);
@@ -1760,6 +1938,11 @@ impl GitGraphApp {
         self.start_compare(base, target);
     }
 
+    /// 进入两个提交的比较视图并加载差异
+    ///
+    /// # 参数
+    /// - `base`：基准提交哈希
+    /// - `target`：目标提交哈希
     fn start_compare(&mut self, base: String, target: String) {
         self.compare = Some((base, target.clone()));
         self.selected = Some(target);
@@ -1772,6 +1955,7 @@ impl GitGraphApp {
         self.refresh_details();
     }
 
+    /// 退出比较视图并清除比较状态
     fn exit_compare_view(&mut self) {
         self.compare = None;
         self.details_key = None;
@@ -1781,12 +1965,14 @@ impl GitGraphApp {
         self.refresh_details();
     }
 
+    /// 交换比较视图的基准与目标
     fn swap_compare(&mut self) {
         let Some((base, target)) = self.compare.clone() else { return };
         self.compare_base = Some(target.clone());
         self.start_compare(target, base);
     }
 
+    /// 清除已标记的比较基准 A
     fn clear_compare_base(&mut self) {
         self.compare_base = None;
         if self.compare.is_some() {
@@ -1794,8 +1980,12 @@ impl GitGraphApp {
         }
     }
 
-    /* ---------- conflict resolution ---------- */
+    /* ---------- 冲突解决 ---------- */
 
+    /// 打开冲突解决编辑器并载入冲突文件
+    ///
+    /// # 参数
+    /// - `focus`：需要聚焦的文件路径
     fn open_conflict_editor(&mut self, focus: Option<&str>) {
         let Some(session) = &self.session else { return };
         let paths: Vec<String> = session
@@ -1823,7 +2013,7 @@ impl GitGraphApp {
         });
     }
 
-    /// Re-reads the conflicted file list into the open editor, keeping the selected path.
+    /// 重新读取冲突文件列表并保留当前选中项
     fn refresh_conflict_editor(&mut self) {
         let Some(state) = &self.conflict_editor else { return };
         let selected_path = state.files.get(state.selected).map(|f| f.path.clone());
@@ -1850,8 +2040,7 @@ impl GitGraphApp {
         }
     }
 
-    /// After every job completion / failure: open the resolver on new conflicts, refresh an open
-    /// editor, or close it once the operation finished and nothing is left unresolved.
+    /// 任务结束后按最新状态打开、刷新或关闭冲突编辑器
     fn sync_conflict_editor_after_reload(&mut self) {
         let Some(session) = &self.session else {
             self.conflict_editor = None;
@@ -1872,8 +2061,11 @@ impl GitGraphApp {
         self.refresh_conflict_editor();
     }
 
-    /// Inline banner shown at the top of the right pane while a merge / rebase / cherry-pick /
-    /// revert is paused on conflicts.
+    /// 在右侧面板顶部显示暂停中操作的提示横幅
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `ctx`：egui 上下文
     fn operation_banner(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let Some(session) = &self.session else { return };
         let Some(op) = session.operation else { return };
@@ -1959,8 +2151,10 @@ impl GitGraphApp {
         }
     }
 
-    /// Interactive conflict-resolution editor (modal): per-hunk ours / theirs / both / custom
-    /// choices, live write-back + staging, and continue / abort for the paused operation.
+    /// 绘制冲突解决弹窗
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
     fn show_conflict_editor(&mut self, ctx: &egui::Context) {
         if self.conflict_editor.is_none() {
             return;
@@ -2423,8 +2617,12 @@ impl GitGraphApp {
         }
     }
 
-    /* ---------- remote prompt (pushing a repo without a remote) ---------- */
+    /* ---------- 无远程时的推送提示 ---------- */
 
+    /// 为没有远程的仓库打开新建远程提示
+    ///
+    /// # 参数
+    /// - `branch`：待推送分支
     fn open_remote_prompt(&mut self, branch: String) {
         self.remote_prompt = Some(RemotePrompt {
             name: "origin".to_string(),
@@ -2434,6 +2632,10 @@ impl GitGraphApp {
         });
     }
 
+    /// 绘制新建远程提示弹窗
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
     fn show_remote_prompt(&mut self, ctx: &egui::Context) {
         let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
             self.remote_prompt = None;
@@ -2569,8 +2771,9 @@ impl GitGraphApp {
         }
     }
 
-    /* ---------- SSH keys and credentials ---------- */
+    /* ---------- SSH 密钥与凭据 ---------- */
 
+    /// 加载配置并打开仓库设置弹窗
     fn open_credentials(&mut self) {
         let Some(session) = &self.session else { return };
         let root = session.root.clone();
@@ -2634,8 +2837,10 @@ impl GitGraphApp {
         self.cred_ui = Some(state);
     }
 
-    /// Keeps the session's remote names in step with `git remote` after add / remove, so the
-    /// fetch / pull / push menus pick up the change without a full repository reload.
+    /// 按 git remote 结果同步会话中的远程名列表
+    ///
+    /// # 参数
+    /// - `root`：仓库根目录
     fn sync_session_remotes(&mut self, root: &Path) {
         if let Some(session) = &mut self.session {
             session.remotes = creds::list_remotes(root)
@@ -2645,6 +2850,10 @@ impl GitGraphApp {
         }
     }
 
+    /// 轮询 SSH 连接测试结果
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
     fn poll_cred_test(&mut self, ctx: &egui::Context) {
         let Some(state) = self.cred_ui.as_mut() else { return };
         let Some(rx) = state.test_rx.as_ref() else { return };
@@ -2666,6 +2875,10 @@ impl GitGraphApp {
         }
     }
 
+    /// 绘制仓库设置弹窗
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
     fn show_credentials(&mut self, ctx: &egui::Context) {
         if self.cred_ui.is_none() {
             return;
@@ -2765,9 +2978,9 @@ impl GitGraphApp {
                         });
                     },
                 );
-                // Fixed-height rule between navigation and page. Using `ui.separator()` here
-                // would take `ui.available_height()` from the modal's Area, which grows every
-                // frame and stretches the dialog until it overflows the screen.
+                // 导航与页面之间用固定高度的分隔线，若换成 `ui.separator()`
+                // 会取走弹窗 Area 的 `ui.available_height()`，导致每帧
+                // 向下扩张直到超出屏幕
                 let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, BODY_H), Sense::hover());
                 ui.painter().vline(
                     rule_rect.center().x,
@@ -3030,8 +3243,13 @@ impl GitGraphApp {
         }
     }
 
-    /* ---------- panels ---------- */
+    /* ---------- 面板 ---------- */
 
+    /// 绘制比较视图顶部的操作条
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `_ctx`：egui 上下文
     fn compare_bar(&mut self, ui: &mut Ui, _ctx: &egui::Context) {
         let Some(base) = self.compare_base.clone() else { return };
         let mut swap = false;
@@ -3126,6 +3344,11 @@ impl GitGraphApp {
         }
     }
 
+    /// 绘制顶部菜单栏
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `ctx`：egui 上下文
     fn menu_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let has_repo = self.session.is_some();
         let idle = self.busy.is_none();
@@ -3230,6 +3453,11 @@ impl GitGraphApp {
         }
     }
 
+    /// 绘制操作工具栏
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `ctx`：egui 上下文
     fn toolbar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut action: Option<BarAction> = None;
         let mut filter_changed = false;
@@ -3361,6 +3589,10 @@ impl GitGraphApp {
         }
     }
 
+    /// 绘制底部状态栏
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
     fn status_bar(&mut self, ui: &mut Ui) {
         self.load_more = false;
         ui.horizontal(|ui| {
@@ -3400,6 +3632,11 @@ impl GitGraphApp {
         }
     }
 
+    /// 绘制左侧工作区、分支、标签与储藏列表
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `ctx`：egui 上下文
     fn sidebar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut action: Option<SideAction> = None;
         if self.session.is_none() {
@@ -3451,7 +3688,7 @@ impl GitGraphApp {
                     });
                 ui.add_space(4.0);
 
-                // ---- working tree ----
+                // ---- 工作区 ----
                 section_header(ui, "工作区", 0, false);
                 let dirty = session.status.len();
                 let selected = self.selected.as_deref() == Some(UNCOMMITTED);
@@ -3493,7 +3730,7 @@ impl GitGraphApp {
                     }
                 });
 
-                // ---- local branches ----
+                // ---- 本地分支 ----
                 if section_header(ui, "分支", session.branch_refs.len(), true) {
                     let at = session.head_commit.clone().unwrap_or_default();
                     action = Some(SideAction::NewBranchAt(at));
@@ -3555,7 +3792,7 @@ impl GitGraphApp {
                     });
                 }
 
-                // ---- remote branches ----
+                // ---- 远程分支 ----
                 if !session.remote_branches.is_empty() {
                     section_header(ui, "远程分支", session.remote_branches.len(), false);
                     for (name, hash) in &session.remote_branches {
@@ -3575,7 +3812,7 @@ impl GitGraphApp {
                     }
                 }
 
-                // ---- tags ----
+                // ---- 标签 ----
                 if !session.tag_refs.is_empty() {
                     section_header(ui, "标签", session.tag_refs.len(), false);
                     for (name, hash) in &session.tag_refs {
@@ -3595,7 +3832,7 @@ impl GitGraphApp {
                     }
                 }
 
-                // ---- stashes ----
+                // ---- 储藏 ----
                 section_header(ui, "暂存 (Stash)", session.stashes.len(), false);
                 if session.stashes.is_empty() {
                     ui.label(
@@ -3636,6 +3873,11 @@ impl GitGraphApp {
         }
     }
 
+    /// 绘制右侧详情与差异面板
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `ctx`：egui 上下文
     fn details_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         if self.session.is_none() {
             return;
@@ -3687,8 +3929,8 @@ impl GitGraphApp {
         let mut acts: Vec<DetailAction> = Vec::new();
 
         let idle = self.busy.is_none();
-        // For the synthetic "uncommitted" row, `file_changes[i]` mirrors `session.status[i]`,
-        // which carries the staged/unstaged halves needed by the staging buttons.
+        // 对合成的“未提交”行，`file_changes[i]` 对应 `session.status[i]`
+        // 其中包含暂存按钮需要的已暂存与未暂存两部分
         let statuses: Vec<repo::ScmChange> = if uncommitted {
             self.session
                 .as_ref()
@@ -3702,12 +3944,12 @@ impl GitGraphApp {
             .iter()
             .map(|change| repo::display_path(change).to_string())
             .collect();
-        // A file page is shown only while its tab is open; anything else falls back to the summary page.
+        // 只有对应标签打开时才显示文件页，其余情况回落到摘要页
         let active_file = self.selected_file.filter(|index| {
             *index < paths.len() && self.tabs.iter().any(|tab| tab.index == *index)
         });
 
-        // ---- page strip: pinned summary tab + one tab per opened changed file ----
+        // ---- 标签栏：固定的摘要标签与每个已打开改动文件一个标签 ----
         let reveal = std::mem::take(&mut self.reveal_tab);
         self.detail_tab_bar(
             ui,
@@ -3720,7 +3962,7 @@ impl GitGraphApp {
         );
         ui.separator();
 
-        // ---- changed-files info row: count, totals, side-by-side toggle ----
+        // ---- 改动文件信息行：数量、增删合计、并排开关 ----
         let total_add: u32 = details
             .file_changes
             .iter()
@@ -3756,7 +3998,7 @@ impl GitGraphApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .selectable_label(self.side_by_side, "并排")
-                            .on_hover_text("并排显示：左列旧版本，右列新版本")
+                            .on_hover_text("并排显示：左列修改前，右列修改后")
                             .clicked()
                         {
                             self.side_by_side = !self.side_by_side;
@@ -3769,8 +4011,8 @@ impl GitGraphApp {
         if let Some(index) = active_file {
             self.render_file_page(ui, &details, index, &statuses, uncommitted, idle, &mut acts);
         } else {
-            // ---- summary page: header (commit form / metadata) + every changed file's diff ----
-            // ---- header / commit form ----
+            // ---- 摘要页：头部（提交表单或元信息）与全部改动文件的差异 ----
+            // ---- 头部与提交表单 ----
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -4019,7 +4261,7 @@ impl GitGraphApp {
         }
 
 
-        // ---- apply actions ----
+        // ---- 应用动作 ----
         for act in acts {
             match act {
                 DetailAction::Submit => {
@@ -4097,9 +4339,16 @@ impl GitGraphApp {
         }
     }
 
-    /// Sublime-Merge-style page strip at the top of the panel: a pinned summary tab (commit
-    /// metadata, uncommitted form or comparison header) followed by one closable tab per
-    /// auto-opened changed file, each showing that file's diff on its own page.
+    /// 绘制右侧面板的页面标签栏
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `details`：当前提交详情
+    /// - `statuses`：工作区改动状态
+    /// - `uncommitted`：是否未提交快照
+    /// - `active`：当前标签序号
+    /// - `reveal`：是否把当前标签滚动到可见区域
+    /// - `acts`：收集用户动作
     fn detail_tab_bar(
         &mut self,
         ui: &mut Ui,
@@ -4123,7 +4372,7 @@ impl GitGraphApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.scope(|ui| {
-                    // Horizontal-only strip: the plain mouse wheel scrolls the tabs sideways.
+                    // 仅横向的标签栏：普通鼠标滚轮横向滚动标签
                     ui.style_mut().always_scroll_the_only_direction = true;
                     ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
                     ScrollArea::horizontal()
@@ -4243,7 +4492,16 @@ impl GitGraphApp {
             });
     }
 
-    /// Draws one open file tab page: a compact file header with staging actions, then the diff.
+    /// 绘制单个改动文件标签页
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `details`：当前提交详情
+    /// - `index`：文件序号
+    /// - `statuses`：工作区改动状态
+    /// - `uncommitted`：是否未提交快照
+    /// - `idle`：是否没有待处理任务
+    /// - `acts`：收集用户动作
     fn render_file_page(
         &mut self,
         ui: &mut Ui,
@@ -4360,6 +4618,11 @@ impl GitGraphApp {
         }
     }
 
+    /// 没有打开仓库时绘制欢迎页
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `ctx`：egui 上下文
     fn welcome(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut open = false;
         let mut picked: Option<String> = None;
@@ -4442,6 +4705,10 @@ impl GitGraphApp {
         }
     }
 
+    /// 绘制当前模态弹窗
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
     fn show_modal(&mut self, ctx: &egui::Context) {
         if self.about {
             let mut close = false;
@@ -4865,6 +5132,10 @@ impl GitGraphApp {
         }
     }
 
+    /// 绘制提示消息
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
     fn show_toast(&mut self, ctx: &egui::Context) {
         let Some(toast) = &self.toast else { return };
         let (fill, stroke, fg, icon) = if toast.error {
@@ -4903,10 +5174,15 @@ impl GitGraphApp {
 }
 
 /* ============================================================================================
- * eframe entry point
+ * eframe 入口
  * ========================================================================================== */
 
 impl eframe::App for GitGraphApp {
+    /// 每帧更新界面并轮询后台任务
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `_frame`：eframe 帧
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
@@ -5022,10 +5298,14 @@ impl eframe::App for GitGraphApp {
 }
 
 /* ============================================================================================
- * Free-standing drawing helpers
+ * 独立绘制的辅助函数
  * ========================================================================================== */
 
-/// Refreshes the branch-tracking rows of the settings dialog from git.
+/// 从 git 刷新设置弹窗的分支跟踪行
+///
+/// # 参数
+/// - `root`：仓库根目录
+/// - `state`：设置弹窗状态
 fn refresh_cred_branches(root: &Path, state: &mut CredUi) {
     let remote_names: Vec<String> = creds::list_remotes(root)
         .into_iter()
@@ -5079,8 +5359,16 @@ fn refresh_cred_branches(root: &Path, state: &mut CredUi) {
         .collect();
 }
 
-/// Candidate remote branch names for one remote: fetched remote-tracking branches plus the
-/// local branch's own name (for a first push before the remote branch exists).
+/// 列出某个远程可作为上游的候选分支
+///
+/// # 参数
+/// - `remote_branches`：已抓取的远程跟踪分支
+/// - `remote`：远程名
+/// - `local_branch`：当前本地分支名
+/// - `current`：已选中的分支名
+///
+/// # 返回值
+/// 去重排序后的候选分支短名
 fn upstream_branch_candidates(
     remote_branches: &[String],
     remote: &str,
@@ -5105,8 +5393,15 @@ fn upstream_branch_candidates(
     names
 }
 
-/// Default remote branch after switching the remote: keep the current choice when the new
-/// remote has it, else prefer the same name as the local branch, else the first candidate.
+/// 切换远程后计算默认的上游分支
+///
+/// # 参数
+/// - `candidates`：候选分支
+/// - `local_branch`：当前本地分支名
+/// - `current`：切换前的选择
+///
+/// # 返回值
+/// 默认选中的分支名
 fn default_upstream_branch(candidates: &[String], local_branch: &str, current: &str) -> String {
     if !current.is_empty() && candidates.iter().any(|name| name == current) {
         return current.to_string();
@@ -5117,7 +5412,12 @@ fn default_upstream_branch(candidates: &[String], local_branch: &str, current: &
     candidates.first().cloned().unwrap_or_default()
 }
 
-/// Small colored pill used for scope / status badges in the settings dialog.
+/// 绘制设置弹窗中的小状态徽标
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `text`：徽标文本
+/// - `color`：文字与底色基调
 fn cred_badge(ui: &mut Ui, text: &str, color: Color32) {
     let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30);
     egui::Frame::NONE
@@ -5129,7 +5429,11 @@ fn cred_badge(ui: &mut Ui, text: &str, color: Color32) {
         });
 }
 
-/// Consistent bordered card wrapper for settings sections.
+/// 绘制带边框的设置分区卡片
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `add_contents`：卡片内容回调
 fn cred_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
         .fill(theme::BG_ROOT)
@@ -5142,6 +5446,12 @@ fn cred_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         });
 }
 
+/// 绘制设置分区的标题与副标题
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `title`：标题
+/// - `subtitle`：说明文字
 fn cred_heading(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.label(
         RichText::new(title)
@@ -5154,7 +5464,15 @@ fn cred_heading(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.add_space(6.0);
 }
 
-/// Which config layer provides the effective value of one identity key.
+/// 判断身份键实际生效的配置层级
+///
+/// # 参数
+/// - `local`：仓库级取值
+/// - `global`：全局取值
+/// - `system`：系统级取值
+///
+/// # 返回值
+/// 生效层级标签
 fn identity_scope(local: &str, global: &str, system: &str) -> &'static str {
     if !local.is_empty() {
         "本仓库"
@@ -5167,6 +5485,13 @@ fn identity_scope(local: &str, global: &str, system: &str) -> &'static str {
     }
 }
 
+/// 返回配置层级标签对应的颜色
+///
+/// # 参数
+/// - `scope`：层级标签
+///
+/// # 返回值
+/// 颜色
 fn identity_scope_color(scope: &str) -> Color32 {
     match scope {
         "本仓库" => theme::CYAN,
@@ -5176,6 +5501,13 @@ fn identity_scope_color(scope: &str) -> Color32 {
     }
 }
 
+/// 空值时显示未设置占位
+///
+/// # 参数
+/// - `value`：原始值
+///
+/// # 返回值
+/// 去除首尾空白后的展示文本
 fn show_or_unset(value: &str) -> String {
     if value.trim().is_empty() {
         "未设置".to_string()
@@ -5184,6 +5516,12 @@ fn show_or_unset(value: &str) -> String {
     }
 }
 
+/// 绘制身份配置页
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `state`：设置弹窗状态
+/// - `actions`：收集用户动作
 fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction>) {
     cred_heading(
         ui,
@@ -5263,7 +5601,7 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
     });
     ui.add_space(7.0);
 
-    // ---- per-repository identity ----
+    // ---- 仓库级身份 ----
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -5333,7 +5671,7 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
     });
     ui.add_space(7.0);
 
-    // ---- global identity ----
+    // ---- 全局身份 ----
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -5398,7 +5736,7 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
     });
     ui.add_space(7.0);
 
-    // ---- system identity (read-only) ----
+    // ---- 系统级身份（只读） ----
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -5434,6 +5772,12 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
     });
 }
 
+/// 绘制远程地址配置页
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `state`：设置弹窗状态
+/// - `actions`：收集用户动作
 fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction>) {
     cred_heading(
         ui,
@@ -5616,6 +5960,12 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
     });
 }
 
+/// 绘制本地分支上游跟踪页
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `state`：设置弹窗状态
+/// - `actions`：收集用户动作
 fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction>) {
     cred_heading(
         ui,
@@ -5805,6 +6155,14 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
     );
 }
 
+/// 绘制 SSH 密钥页
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `state`：设置弹窗状态
+/// - `actions`：收集用户动作
+/// - `active_key`：当前选中的密钥路径
+/// - `ctx`：egui 上下文
 fn cred_ssh_page(
     ui: &mut Ui,
     state: &mut CredUi,
@@ -6006,6 +6364,12 @@ fn cred_ssh_page(
     });
 }
 
+/// 绘制 HTTPS 凭据助手页
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `state`：设置弹窗状态
+/// - `actions`：收集用户动作
 fn cred_https_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction>) {
     cred_heading(
         ui,
@@ -6063,6 +6427,12 @@ fn cred_https_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
     });
 }
 
+/// 绘制 Git 网络代理页
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `state`：设置弹窗状态
+/// - `actions`：收集用户动作
 fn cred_proxy_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction>) {
     cred_heading(
         ui,
@@ -6131,6 +6501,16 @@ fn cred_proxy_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
     });
 }
 
+/// 绘制侧栏分节标题与新建按钮
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `title`：分节标题
+/// - `count`：条目数量
+/// - `plus`：是否显示加号按钮
+///
+/// # 返回值
+/// 是否点击了加号按钮
 fn section_header(ui: &mut Ui, title: &str, count: usize, plus: bool) -> bool {
     let mut clicked = false;
     ui.add_space(8.0);
@@ -6163,6 +6543,18 @@ fn section_header(ui: &mut Ui, title: &str, count: usize, plus: bool) -> bool {
     clicked
 }
 
+/// 绘制侧栏中的一行引用或分支
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `label`：行文本
+/// - `dot`：左侧颜色圆点
+/// - `trailing`：右侧附加文本
+/// - `selected`：是否选中
+/// - `bold`：是否加粗
+///
+/// # 返回值
+/// 点击响应
 fn ref_row(
     ui: &mut Ui,
     label: &str,
@@ -6221,6 +6613,14 @@ fn ref_row(
     response
 }
 
+/// 绘制小号圆角标签
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `text`：标签文本
+/// - `fill`：填充色
+/// - `stroke`：边框色
+/// - `fg`：文字颜色
 fn chip_label(ui: &mut Ui, text: &str, fill: Color32, stroke: Color32, fg: Color32) {
     let galley = ui
         .painter()
@@ -6242,6 +6642,12 @@ fn chip_label(ui: &mut Ui, text: &str, fill: Color32, stroke: Color32, fg: Color
     );
 }
 
+/// 绘制一行带标题的元信息
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `label`：左侧标题
+/// - `add`：右侧内容回调
 fn meta_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
@@ -6255,6 +6661,18 @@ fn meta_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// 绘制并响应一个小按钮
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `rect`：按钮区域
+/// - `label`：按钮文本
+/// - `enabled`：是否可用
+/// - `id`：控件标识
+/// - `base`：基础颜色
+///
+/// # 返回值
+/// 是否被点击
 fn paint_mini_button(
     ui: &mut Ui,
     rect: Rect,
@@ -6301,7 +6719,13 @@ fn paint_mini_button(
     response.clicked() && enabled
 }
 
-/// Working-tree actions for one file (also reused inside the page-tab context menu).
+/// 为单个改动文件填充工作区操作菜单项
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `acts`：收集用户动作
+/// - `change`：文件改动信息
+/// - `path`：文件显示路径
 fn file_context_items(
     ui: &mut Ui,
     acts: &mut Vec<DetailAction>,
@@ -6347,6 +6771,13 @@ fn file_context_items(
     }
 }
 
+/// 给响应挂上文件右键菜单
+///
+/// # 参数
+/// - `response`：目标响应
+/// - `acts`：收集用户动作
+/// - `change`：文件改动信息
+/// - `path`：文件显示路径
 fn resp_context_file(
     response: &egui::Response,
     acts: &mut Vec<DetailAction>,
@@ -6360,7 +6791,13 @@ fn resp_context_file(
     });
 }
 
-/// Status badge colour and letter for a `FileChange::kind` / `ScmChange` kind.
+/// 返回改动类型的徽标颜色与字母
+///
+/// # 参数
+/// - `kind`：改动类型字符
+///
+/// # 返回值
+/// 颜色与字母
 fn change_badge(kind: char) -> (Color32, &'static str) {
     match kind {
         'A' => (theme::GREEN, "A"),
@@ -6373,7 +6810,12 @@ fn change_badge(kind: char) -> (Color32, &'static str) {
     }
 }
 
-/// Small coloured 16×16 status badge used in file headers and page tabs.
+/// 绘制改动状态小徽标
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `colour`：徽标底色
+/// - `letter`：徽标字母
 fn paint_change_badge(ui: &mut Ui, colour: Color32, letter: &str) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
     let painter = ui.painter();
@@ -6393,8 +6835,18 @@ fn paint_change_badge(ui: &mut Ui, colour: Color32, letter: &str) {
     );
 }
 
-/// Paints one right-panel page tab (Sublime Merge style) and returns its response together with
-/// the hit rectangle of the close button (when the tab is closable).
+/// 绘制右侧面板的一个页面标签
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `id`：控件标识
+/// - `active`：是否当前标签
+/// - `badge`：徽标字母与颜色
+/// - `label`：标签文本
+/// - `closable`：是否显示关闭按钮
+///
+/// # 返回值
+/// 标签响应与关闭按钮区域
 fn paint_detail_tab(
     ui: &mut Ui,
     id: Id,
@@ -6435,7 +6887,7 @@ fn paint_detail_tab(
         se: 0,
     };
     if active {
-        // The active tab visually merges with the diff body below it.
+        // 当前标签在视觉上与下方差异内容连成一体
         painter.rect_filled(rect, radius, theme::BG_ROOT);
         painter.rect_stroke(
             rect,
@@ -6527,8 +6979,17 @@ fn paint_detail_tab(
 }
 
 
-/// Builds the flattened combined diff for every changed file (up to a file / line budget).
-/// Per-file diffs are produced in parallel because each one shells out to `git`.
+/// 为全部改动文件构建合并差异
+///
+/// # 参数
+/// - `session`：当前仓库会话
+/// - `details`：当前提交详情
+///
+/// # 返回值
+/// 合并差异数据
+///
+/// # 说明
+/// 每个文件的差异由一个 git 子进程生成，因此并行构建
 fn build_all_diff(session: &RepoSession, details: &CommitDetails) -> AllDiff {
     const MAX_FILES: usize = 60;
     let take = details.file_changes.len().min(MAX_FILES);
@@ -6620,6 +7081,15 @@ fn build_all_diff(session: &RepoSession, details: &CommitDetails) -> AllDiff {
     }
 }
 
+/// 绘制单行标准差异
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `rect`：行区域
+/// - `line`：差异行
+/// - `font`：正文字体
+/// - `gutter_font`：行号字体
+/// - `gutter_w`：行号栏宽度
 fn paint_diff_line(
     painter: &egui::Painter,
     rect: Rect,
@@ -6678,7 +7148,15 @@ fn paint_diff_line(
     }
 }
 
-/// Paints one side-by-side row: two independently coloured columns split by a thin divider.
+/// 绘制并排行中的左右两列
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `rect`：行区域
+/// - `row`：并排行
+/// - `font`：正文字体
+/// - `gutter_font`：行号字体
+/// - `gutter_w`：行号栏宽度
 fn paint_side_row(
     painter: &egui::Painter,
     rect: Rect,
@@ -6726,6 +7204,16 @@ fn paint_side_row(
     }
 }
 
+/// 绘制并排行中的单侧单元格
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `rect`：单元格区域
+/// - `cell`：单元格内容
+/// - `is_left`：是否为左侧列
+/// - `font`：正文字体
+/// - `gutter_font`：行号字体
+/// - `gutter_w`：行号栏宽度
 fn paint_side_cell(
     painter: &egui::Painter,
     rect: Rect,
@@ -6774,6 +7262,12 @@ fn paint_side_cell(
     }
 }
 
+/// 绘制并排视图的双列表头
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `old_label`：左列标题
+/// - `new_label`：右列标题
 fn paint_side_header(ui: &mut Ui, old_label: &str, new_label: &str) {
     let width = ui.available_width().max(280.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
@@ -6804,6 +7298,12 @@ fn paint_side_header(ui: &mut Ui, old_label: &str, new_label: &str) {
     );
 }
 
+/// 绘制并排差异列表
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `rows`：并排行列表
+/// - `salt`：虚拟列表标识
 fn render_diff_side(
     ui: &mut Ui,
     rows: &[SideRow],
@@ -6812,7 +7312,7 @@ fn render_diff_side(
     const ROW_H: f32 = 20.0;
     const GUTTER: f32 = 22.0;
     let gutter_w = GUTTER * 2.0 + 4.0;
-    paint_side_header(ui, "旧版本", "新版本");
+    paint_side_header(ui, "修改前", "修改后");
     ScrollArea::vertical()
         .id_salt(("diff_side_scroll", salt))
         .auto_shrink([false, false])
@@ -6829,6 +7329,12 @@ fn render_diff_side(
         });
 }
 
+/// 绘制标准差异列表
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `lines`：差异行列表
+/// - `salt`：虚拟列表标识
 fn render_diff(
     ui: &mut Ui,
     lines: &[DiffLine],
@@ -6854,9 +7360,16 @@ fn render_diff(
         });
 }
 
-/// Combined "全部文件" view: every changed file's diff stacked in one virtualised scroll area.
-/// Each file starts with a clickable header row (badge, path, stats, staging buttons for the
-/// working tree); clicking the header opens the single-file view for that file.
+/// 绘制全部文件的合并差异列表
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `diff`：合并差异数据
+/// - `statuses`：工作区改动状态
+/// - `uncommitted`：是否未提交快照
+/// - `idle`：是否没有待处理任务
+/// - `side_by_side`：是否并排显示
+/// - `acts`：收集用户动作
 fn render_all_diffs(
     ui: &mut Ui,
     diff: &AllDiff,
@@ -6875,7 +7388,7 @@ fn render_all_diffs(
         &diff.rows
     };
     if side_by_side {
-        paint_side_header(ui, "旧版本", "新版本");
+        paint_side_header(ui, "修改前", "修改后");
     }
     ScrollArea::vertical()
         .id_salt("all_diff_scroll")
@@ -7106,6 +7619,7 @@ fn render_all_diffs(
 mod tests {
     use super::*;
 
+    /// 验证差异解析为新增与删除行分配正确行号
     #[test]
     fn diff_parser_assigns_line_numbers() {
         let diff = "diff --git a/a.txt b/a.txt\nindex 111..222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,4 @@\n one\n-two\n+2\n+2b\n three\n";
@@ -7126,11 +7640,19 @@ mod tests {
         assert_eq!(add[1].text, "2b");
     }
 
+    /// 验证空差异返回空行列表
     #[test]
     fn diff_parser_handles_empty() {
         assert!(parse_diff("").is_empty());
     }
 
+    /// 创建测试用的临时仓库目录
+    ///
+    /// # 参数
+    /// - `name`：测试名称
+    ///
+    /// # 返回值
+    /// 仓库路径
     fn test_repo(name: &str) -> std::path::PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -7145,6 +7667,7 @@ mod tests {
         dir
     }
 
+    /// 验证提交、建分支、切换与软重置流程
     #[test]
     fn ui_ops_commit_branch_and_reset() {
         let dir = test_repo("ops");
@@ -7160,7 +7683,7 @@ mod tests {
         .unwrap();
         assert!(repo::git(&dir, &["log", "--oneline"]).unwrap().contains("first commit"));
 
-        // Empty commit message is rejected before touching git.
+        // 空提交信息在调用 git 之前就被拒绝
         assert!(execute_op(
             &dir,
             Op::Commit {
@@ -7202,7 +7725,7 @@ mod tests {
             },
         )
         .unwrap();
-        // Soft reset: commit is gone from the branch but b.txt stays staged.
+        // 软重置：提交从分支上消失，b.txt 仍保持暂存
         assert!(!repo::git(&dir, &["log", "--oneline"]).unwrap().contains("second commit"));
         let status = repo::git(&dir, &["status", "--porcelain"]).unwrap();
         assert!(status.contains("A  b.txt"), "status was {status:?}");
@@ -7223,6 +7746,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 验证储藏、应用与弹出流程
     #[test]
     fn ui_ops_stash_roundtrip() {
         let dir = test_repo("stash");
@@ -7258,6 +7782,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 验证会话读取提交图、引用与未提交行
     #[test]
     fn session_reads_graph_refs_and_uncommitted_row() {
         let dir = test_repo("session");
@@ -7273,21 +7798,21 @@ mod tests {
         repo::git(&dir, &["add", "main.txt"]).unwrap();
         repo::git(&dir, &["commit", "-q", "-m", "main work"]).unwrap();
         repo::git(&dir, &["merge", "--no-ff", "-q", "-m", "merge side", "side"]).unwrap();
-        repo::git(&dir, &["tag", "v1.0"]).unwrap();
+        repo::git(&dir, &["tag", "release-1.0"]).unwrap();
         std::fs::write(dir.join("dirty.txt"), "dirty\n").unwrap();
 
         let session = RepoSession::open(&dir).unwrap();
         assert_eq!(session.branch_head.as_deref(), Some("main"));
         assert!(session.branch_refs.iter().any(|(name, _)| name == "side"));
-        assert!(session.tag_refs.iter().any(|(name, _)| name == "v1.0"));
-        // 4 real commits + synthetic uncommitted row on top.
+        assert!(session.tag_refs.iter().any(|(name, _)| name == "release-1.0"));
+        // 4 个真实提交，顶部额外有一行合成的未提交
         assert_eq!(session.commits.len(), 5);
         assert_eq!(session.commits[0].hash, UNCOMMITTED);
         assert_eq!(session.layout.row_count, 5);
         assert!(session.layout.max_x >= 2, "merge should use at least two lanes");
-        // Uncommitted row sits in lane 0 on top of HEAD.
+        // 未提交行位于 HEAD 上方第 0 泳道
         assert_eq!(session.layout.vertices[0].x, 0);
-        assert!(session.commits[1].tags.iter().any(|t| t == "v1.0"));
+        assert!(session.commits[1].tags.iter().any(|t| t == "release-1.0"));
         assert!(session.commits[1].heads.iter().any(|h| h == "main"));
 
         let details = session.commit_details(UNCOMMITTED).unwrap();
@@ -7303,6 +7828,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 验证合并差异包含全部改动文件
     #[test]
     fn all_diff_combines_all_changed_files() {
         let dir = test_repo("combined");
@@ -7342,6 +7868,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 验证合并差异受文件数量上限约束
     #[test]
     fn all_diff_caps_file_count() {
         let dir = test_repo("cap");
@@ -7357,6 +7884,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 验证两个提交比较生成树差异
     #[test]
     fn compare_two_commits_produces_tree_diff() {
         let dir = test_repo("compare");
@@ -7391,16 +7919,17 @@ mod tests {
             .any(|row| matches!(row, AllRow::SideLine { .. })));
         assert_eq!(built.rows.len(), built.side_rows.len());
 
-        // Comparing a commit with itself yields no changes.
+        // 提交与自身比较没有任何改动
         let same = session.compare_details(&second, &second).unwrap();
         assert!(same.file_changes.is_empty());
 
-        // Without a side-by-side cache the single-file path still works.
+        // 没有并排缓存时单文件路径仍然可用
         let text = session.file_diff(&cmp, &cmp.file_changes[0]);
         assert!(text.contains("diff --git"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 验证 rebase 计划按从旧到新列出提交
     #[test]
     fn rebase_plan_lists_commits_oldest_first() {
         let dir = test_repo("rebaseplan");
@@ -7423,6 +7952,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 验证合并冲突解决与中止流程
     #[test]
     fn conflict_flow_resolves_merge_conflict_and_aborts() {
         let dir = test_repo("conflict");
@@ -7458,7 +7988,7 @@ mod tests {
         assert_eq!(hunk.ours, vec!["main"]);
         assert_eq!(hunk.theirs, vec!["side"]);
 
-        // Keep both sides, write the file and stage it.
+        // 两侧都保留，写回文件并暂存
         let resolved = conflict::apply_eol(
             &conflict::render(&segments, &[Choice::Both]),
             conflict::had_crlf(&text),
@@ -7477,10 +8007,10 @@ mod tests {
         let staged = session.status.iter().find(|change| change.path == "a.txt").unwrap();
         assert!(staged.staged.is_some());
         assert!(!staged.conflicted);
-        // The merge is still paused waiting for "continue".
+        // 合并仍处于暂停中，等待继续
         assert_eq!(session.operation, Some("merge"));
 
-        // Abort restores the pre-merge working tree and clears the operation state.
+        // 中止会恢复合并前的工作区并清除操作状态
         execute_op(&dir, Op::AbortOperation("merge")).unwrap();
         let session = RepoSession::open(&dir).unwrap();
         assert_eq!(session.operation, None);
@@ -7491,10 +8021,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 把测试用的路径列表转成显示路径
+    ///
+    /// # 参数
+    /// - `items`：路径列表
+    ///
+    /// # 返回值
+    /// 字符串向量
     fn tab_paths(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
     }
 
+    /// 验证新视图自动打开文件标签并把摘要设为当前页
     #[test]
     fn new_view_auto_opens_file_tabs_with_summary_active() {
         let paths = tab_paths(&["a.txt", "b.txt", "c.txt"]);
@@ -7505,15 +8043,16 @@ mod tests {
             tabs.iter().map(|tab| tab.path.as_str()).collect::<Vec<_>>(),
             ["a.txt", "b.txt", "c.txt"]
         );
-        // Sublime Merge style: the summary tab (not a file tab) is the page shown first.
+        // Sublime Merge 风格：默认显示摘要标签而不是文件标签
         assert_eq!(selected, None);
 
-        // A commit without changes leaves only the summary tab.
+        // 没有改动的提交只保留摘要标签
         sync_detail_tabs(&mut tabs, &mut selected, &[], false, Some("a.txt"));
         assert!(tabs.is_empty());
         assert_eq!(selected, None);
     }
 
+    /// 验证摘要标签标题覆盖提交、未提交与比较
     #[test]
     fn summary_tab_label_covers_commit_uncommitted_and_compare() {
         assert_eq!(summary_tab_label("0123456789abcdef"), "摘要");
@@ -7522,6 +8061,7 @@ mod tests {
         assert_eq!(summary_tab_label(&key), "比较 aaaaaaaa → bbbbbbbb");
     }
 
+    /// 验证自动打开标签有上限且后续文件按需打开
     #[test]
     fn auto_open_is_bounded_and_later_files_open_on_demand() {
         let paths: Vec<String> = (0..MAX_AUTO_TABS + 12).map(|i| format!("f{i}.txt")).collect();
@@ -7536,23 +8076,24 @@ mod tests {
         assert_eq!(selected, Some(extra));
         assert_eq!(tabs.len(), MAX_AUTO_TABS + 1);
         assert_eq!(tabs.last().unwrap().path, format!("f{extra}.txt"));
-        // Opening an already-open file only focuses it.
+        // 打开已打开的文件只会聚焦该标签
         open_detail_tab(&mut tabs, &mut selected, &paths, 0);
         assert_eq!(selected, Some(0));
         assert_eq!(tabs.len(), MAX_AUTO_TABS + 1);
     }
 
+    /// 验证同提交刷新保留已关闭标签并按路径重排
     #[test]
     fn same_commit_refresh_keeps_closed_tabs_and_remaps_order() {
         let first = tab_paths(&["a.txt", "b.txt", "c.txt"]);
         let mut tabs = Vec::new();
         let mut selected = None;
         sync_detail_tabs(&mut tabs, &mut selected, &first, false, None);
-        // Close b.txt and make c.txt the active page.
+        // 关闭 b.txt 并把 c.txt 设为当前页
         close_detail_tab(&mut tabs, &mut selected, 1);
         selected = Some(2);
-        // After a refresh the list is reordered: tabs are re-anchored by path, b.txt stays closed
-        // and the active page follows c.txt to its new index.
+        // 刷新后列表重排：标签按路径重新定位，b.txt 保持关闭
+        // 当前页跟随 c.txt 到它的新位置
         let reordered = tab_paths(&["c.txt", "a.txt", "b.txt"]);
         sync_detail_tabs(&mut tabs, &mut selected, &reordered, true, Some("c.txt"));
         assert_eq!(
@@ -7562,6 +8103,7 @@ mod tests {
         assert_eq!(selected, Some(0));
     }
 
+    /// 验证关闭当前标签后激活相邻标签再回到摘要
     #[test]
     fn closing_active_tab_activates_neighbour_then_overview() {
         let paths = tab_paths(&["a.txt", "b.txt", "c.txt"]);
@@ -7570,20 +8112,21 @@ mod tests {
         sync_detail_tabs(&mut tabs, &mut selected, &paths, false, None);
         selected = Some(1);
         close_detail_tab(&mut tabs, &mut selected, 1);
-        // c.txt slides into the closed slot and becomes active.
+        // c.txt 滑入被关闭的位置并成为当前页
         assert_eq!(tabs.iter().map(|tab| tab.index).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(selected, Some(2));
         close_detail_tab(&mut tabs, &mut selected, 2);
         assert_eq!(selected, Some(0));
-        // Closing a background tab keeps the active page.
+        // 关闭后台标签保持当前页不变
         close_detail_tab(&mut tabs, &mut selected, 2);
         assert_eq!(selected, Some(0));
-        // Closing the last file tab returns to the summary page.
+        // 关闭最后一个文件标签回到摘要页
         close_detail_tab(&mut tabs, &mut selected, 0);
         assert_eq!(selected, None);
         assert!(tabs.is_empty());
     }
 
+    /// 验证关闭其他标签只保留所选页面
     #[test]
     fn close_other_tabs_keeps_only_the_chosen_page() {
         let paths = tab_paths(&["a.txt", "b.txt", "c.txt"]);
@@ -7595,6 +8138,7 @@ mod tests {
         assert_eq!(selected, Some(2));
     }
 
+    /// 验证无远程推送被拒绝且添加远程后成功
     #[test]
     fn pushing_without_remote_requires_remote_and_succeeds_after_adding_one() {
         let dir = test_repo("push_remote");
@@ -7615,7 +8159,7 @@ mod tests {
         let bare = std::env::temp_dir().join(format!("ggs_test_bare_{unique}"));
         std::fs::create_dir_all(&bare).unwrap();
         repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
-        // With no remote configured the push is refused with a clear message.
+        // 未配置远程时推送被拒绝并给出明确提示
         let error = execute_op(
             &dir,
             Op::Push {
@@ -7626,7 +8170,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("没有配置远程"), "{error}");
-        // Adding the remote (what the push prompt does) lets the retry succeed.
+        // 添加远程（推送提示所做的操作）后重试成功
         creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
         execute_op(
             &dir,
@@ -7642,16 +8186,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bare);
     }
 
+    /// 验证已配置但未抓取的远程可识别且推送提示可操作
     #[test]
     fn configured_remote_without_fetch_is_detected_and_push_hints_are_actionable() {
         let dir = test_repo("push_configured");
-        // A remote that was added but never fetched has no refs/remotes/origin/* yet.
+        // 已添加但从未抓取的远程还没有任何远程跟踪引用
         let missing = dir.join("no-such-remote.git");
         creds::add_remote(&dir, "origin", missing.to_str().unwrap()).unwrap();
         let session = RepoSession::open(&dir).unwrap();
         assert_eq!(session.remotes, vec!["origin".to_string()]);
         assert!(session.upstream.is_none());
-        // Pushing without upstream uses the configured remote instead of asking to add one.
+        // 无上游推送会使用已配置的远程，而不是要求新建远程
         let err = execute_op(
             &dir,
             Op::Push {
@@ -7663,7 +8208,7 @@ mod tests {
         .unwrap_err();
         assert!(!err.contains("没有配置远程"), "{err}");
         assert!(err.contains("已尝试推送并设置 origin/main"), "{err}");
-        // Network failures come with an actionable hint instead of a bare fatal message.
+        // 网络失败附带可操作的提示，而不只是原始 fatal 信息
         let reset = "fatal: unable to access 'https://github.com/x/y.git/': Recv failure: Connection was reset";
         assert!(git_error_hint(reset).contains("Git 网络代理"));
         let auth = "fatal: Authentication failed for 'https://github.com/x/y.git/'";
@@ -7672,6 +8217,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 验证上游候选包含已抓取分支与本地分支名
     #[test]
     fn upstream_candidates_include_fetched_branches_and_local_name() {
         let remote_branches = vec![
@@ -7683,7 +8229,7 @@ mod tests {
             upstream_branch_candidates(&remote_branches, "origin", "feature/x", "main"),
             vec!["feature/x", "main", "release/1.0"]
         );
-        // The previously saved remote branch is offered even before it is fetched.
+        // 之前保存的远程分支在抓取前也会作为候选项提供
         assert_eq!(
             upstream_branch_candidates(&remote_branches, "origin", "feature/x", "develop"),
             vec!["develop", "feature/x", "main", "release/1.0"]
@@ -7704,6 +8250,7 @@ mod tests {
         assert_eq!(identity_scope("", "", ""), "未设置");
     }
 
+    /// 验证分支上游配置只更新会话跟踪不改全局身份
     #[test]
     fn branch_upstream_config_updates_session_tracking_without_touching_global_identity() {
         let dir = test_repo("upstream_session");
@@ -7728,7 +8275,7 @@ mod tests {
         creds::unset_branch_upstream(&dir, "main").unwrap();
         let session = RepoSession::open(&dir).unwrap();
         assert!(session.upstream.is_none());
-        // Repo-level branch tracking and repo-level identity never rewrite global config.
+        // 仓库级分支跟踪与身份配置不会改写全局配置
         assert_eq!(creds::get_identity_scoped(&dir, "user.name", true), global_name_before);
         assert_eq!(creds::get_identity_scoped(&dir, "user.email", true), global_email_before);
         let _ = std::fs::remove_dir_all(&dir);

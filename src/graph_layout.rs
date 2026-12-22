@@ -1,11 +1,9 @@
-//! Lane layout for the commit graph.
+//! 提交图的泳道布局
 //!
-//! A faithful port of the lane-placement algorithm from the VS Code Git Graph extension
-//! (`web/graph.ts`, `Graph.loadCommits` / `determinePath`): every commit is a vertex, every
-//! branch is a coloured polyline of grid points `(lane, row)`. At each row the first free lane
-//! is handed out left to right, which is what compacts the lanes and produces the characteristic
-//! rounded, tightly-packed Git Graph look. Rendering (pixel coordinates, curves, dots) happens
-//! in `graph_view.rs`.
+//! 从 VS Code Git Graph 扩展的泳道放置算法（web/graph.ts 的 Graph.loadCommits 与 determinePath）忠实移植
+//! 每个提交是一个顶点，每条分支是由网格点 (lane, row) 组成的彩色折线
+//! 每行从左到右分配第一个空闲泳道，由此压缩泳道并形成 Git Graph 紧凑圆角的外观
+//! 像素坐标、曲线与圆点等绘制工作由 graph_view.rs 负责
 
 use std::collections::HashMap;
 
@@ -22,7 +20,7 @@ pub struct Line {
     pub p1: Point,
     pub p2: Point,
     pub is_committed: bool,
-    /// True when the transition is anchored to `p1` (the upper end), false when anchored to `p2`.
+    /// 转移线是否锚定在 p1（上端），false 表示锚定在 p2
     #[allow(dead_code)]
     pub locked_first: bool,
 }
@@ -37,6 +35,13 @@ pub struct Branch {
 }
 
 impl Branch {
+    /// 创建指定配色的空分支
+    ///
+    /// # 参数
+    /// - `colour`：调色板序号
+    ///
+    /// # 返回值
+    /// 空分支状态
     fn new(colour: usize) -> Self {
         Branch {
             colour,
@@ -47,6 +52,13 @@ impl Branch {
         }
     }
 
+    /// 追加一段折线并更新分支覆盖的行范围
+    ///
+    /// # 参数
+    /// - `p1`：折线起点（上端）
+    /// - `p2`：折线终点（下端）
+    /// - `is_committed`：折线是否属于已提交内容
+    /// - `locked_first`：转移线是否锚定在 p1
     fn add_line(&mut self, p1: Point, p2: Point, is_committed: bool, locked_first: bool) {
         self.lines.push(Line {
             p1,
@@ -59,14 +71,14 @@ impl Branch {
     }
 }
 
-/// The parent a vertex is waiting to be connected to.
+/// 顶点正在等待连接到的父提交
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Parent {
-    /// All parents have been connected.
+    /// 所有父提交都已连接
     Exhausted,
-    /// A parent outside the loaded page (the line leaves the graph at the bottom).
+    /// 父提交不在已加载的分页内，线条在页面底部离开图
     OffGraph,
-    /// A parent that is one of the loaded vertices.
+    /// 父提交是已加载顶点之一
     Vertex(usize),
 }
 
@@ -80,12 +92,16 @@ struct Vertex {
     is_committed: bool,
     is_current: bool,
     next_x: usize,
-    /// Points already taken at this row: `(lane, connects_to, branch)`.
+    /// 此行已被占用的连接点：(泳道, 连接到, 分支)
     connections: Vec<Option<(Option<usize>, usize)>>,
     is_stash: bool,
 }
 
 impl Vertex {
+    /// 取顶点下一个待连接的父提交状态
+    ///
+    /// # 返回值
+    /// 父提交状态：已全部连接、不在分页内或指定顶点
     fn get_next_parent(&self) -> Parent {
         if self.next_parent >= self.parents.len() {
             Parent::Exhausted
@@ -97,14 +113,23 @@ impl Vertex {
         }
     }
 
+    /// 判断顶点是否具有多个父提交
+    ///
+    /// # 返回值
+    /// 父提交数大于 1 时返回 true
     fn is_merge(&self) -> bool {
         self.parents.len() > 1
     }
 
+    /// 把下一个父提交标记为已处理
     fn register_parent_processed(&mut self) {
         self.next_parent += 1;
     }
 
+    /// 取顶点自身所在的网格点
+    ///
+    /// # 返回值
+    /// 网格点 (x, 行号)
     fn get_point(&self) -> Point {
         Point {
             x: self.x,
@@ -112,6 +137,10 @@ impl Vertex {
         }
     }
 
+    /// 取该行下一个空闲网格点
+    ///
+    /// # 返回值
+    /// 网格点 (next_x, 行号)
     fn get_next_point(&self) -> Point {
         Point {
             x: self.next_x,
@@ -119,6 +148,14 @@ impl Vertex {
         }
     }
 
+    /// 查找本行中已预留给指定顶点与分支的连接点
+    ///
+    /// # 参数
+    /// - `vertex`：目标顶点下标
+    /// - `branch`：目标分支下标
+    ///
+    /// # 返回值
+    /// 找到返回对应网格点
     fn get_point_connecting_to(&self, vertex: usize, branch: usize) -> Option<Point> {
         for (x, conn) in self.connections.iter().enumerate() {
             if let Some((Some(target), on_branch)) = conn {
@@ -130,6 +167,12 @@ impl Vertex {
         None
     }
 
+    /// 占用本行指定泳道的连接点，并把 next_x 前移到下一个泳道
+    ///
+    /// # 参数
+    /// - `x`：要占用的泳道
+    /// - `connects_to`：该连接点通往的顶点下标
+    /// - `branch`：该连接点归属的分支下标
     fn register_unavailable_point(&mut self, x: usize, connects_to: Option<usize>, branch: usize) {
         if x == self.next_x {
             self.next_x = x + 1;
@@ -140,6 +183,11 @@ impl Vertex {
         }
     }
 
+    /// 把顶点挂到分支上并记录其泳道列，仅首次调用生效
+    ///
+    /// # 参数
+    /// - `branch`：分支下标
+    /// - `x`：泳道列
     fn add_to_branch(&mut self, branch: usize, x: usize) {
         if self.on_branch.is_none() {
             self.on_branch = Some(branch);
@@ -148,12 +196,12 @@ impl Vertex {
     }
 }
 
-/// Per-row drawing information after layout.
+/// 布局完成后逐行的绘制信息
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VertexInfo {
-    /// Lane column (`0` based) the dot sits in.
+    /// 圆点所在的泳道列，从 0 开始
     pub x: usize,
-    /// Palette index of the branch the commit is on.
+    /// 提交所在分支的调色板序号
     pub colour: usize,
     pub is_current: bool,
     pub is_stash: bool,
@@ -165,14 +213,21 @@ pub struct VertexInfo {
 pub struct GraphLayout {
     pub branches: Vec<Branch>,
     pub vertices: Vec<VertexInfo>,
-    /// Number of lane columns used (`max x + 1`).
+    /// 使用的泳道列数（最大 x 加 1）
     pub max_x: usize,
     pub row_count: usize,
 }
 
 impl GraphLayout {
-    /// Lay out the graph for `commits`, which must be in display order (newest first) with every
-    /// parent present below its child. `head` is the checked-out commit hash.
+    /// 为按显示顺序排列的提交计算泳道布局
+    ///
+    /// # 参数
+    /// - `commits`：提交列表，新的在前，每个父提交排在其子提交之后
+    /// - `head`：当前检出提交的哈希
+    /// - `first_parent_only`：是否只沿第一父提交布局
+    ///
+    /// # 返回值
+    /// 布局结果，包含分支折线与每行顶点信息
     pub fn compute(commits: &[GitCommit], head: Option<&str>, first_parent_only: bool) -> GraphLayout {
         let n = commits.len();
         let mut layout = GraphLayout {
@@ -225,8 +280,8 @@ impl GraphLayout {
             let needs_path = verts[i].get_next_parent() != Parent::Exhausted || verts[i].on_branch.is_none();
             if needs_path {
                 visits_at_i += 1;
-                // Termination guard: parents are assumed to sit below their children. Skewed
-                // commit dates can break that; drop the unresolved edges instead of spinning.
+                // 终止保护：父提交假定位于子提交下方，提交时间偏移可能打破该假设
+                // 丢弃未解析的边，避免死循环
                 if visits_at_i > n {
                     while verts[i].get_next_parent() != Parent::Exhausted {
                         verts[i].register_parent_processed();
@@ -266,6 +321,14 @@ impl GraphLayout {
     }
 }
 
+/// 选出在 start_at 行之前已结束的第一个空闲配色槽
+///
+/// # 参数
+/// - `available`：各配色槽的结束行
+/// - `start_at`：起始行
+///
+/// # 返回值
+/// 可用的配色槽序号
 fn available_colour(available: &mut Vec<usize>, start_at: usize) -> usize {
     for (colour, &end) in available.iter().enumerate() {
         if start_at > end {
@@ -276,6 +339,13 @@ fn available_colour(available: &mut Vec<usize>, start_at: usize) -> usize {
     available.len() - 1
 }
 
+/// 从 start_at 顶点向下追踪到父提交的路径，并生成或合并分支折线
+///
+/// # 参数
+/// - `verts`：全部顶点
+/// - `branches`：已生成的分支
+/// - `available`：各配色槽的结束行
+/// - `start_at`：起始顶点下标
 fn determine_path(
     verts: &mut [Vertex],
     branches: &mut Vec<Branch>,
@@ -285,8 +355,8 @@ fn determine_path(
     let n = verts.len();
     let mut vertex = start_at;
     let mut parent = verts[vertex].get_next_parent();
-    // NOTE: `Parent::Exhausted` (a root commit with no parents) still goes through the normal
-    // path: like Git Graph, a root's line is drawn straight down to the last row of the page.
+    // 注意：Parent::Exhausted（没有父提交的根提交）仍走正常路径
+    // 与 Git Graph 一样，根提交的线一直画到页面最后一行
     let mut last_point = if verts[vertex].on_branch.is_none() {
         verts[vertex].get_next_point()
     } else {
@@ -306,8 +376,8 @@ fn determine_path(
         let Parent::Vertex(parent_index) = parent else {
             return;
         };
-        // A merge whose second parent already sits on a branch: route the line through rows
-        // below, reusing a reserved connection point if an earlier pass already made one.
+        // 第二个父提交已经在某条分支上：把连线经由下方各行绕过去
+        // 若先前已预留连接点则直接复用
         let parent_branch = verts[parent_index].on_branch.expect("checked above");
         let mut found = false;
         let mut i = start_at + 1;
@@ -342,8 +412,8 @@ fn determine_path(
         return;
     }
 
-    // Normal branch: walk down rows from the vertex to its parent, claiming the lowest free lane
-    // at every row and handing that polyline to the new branch.
+    // 普通分支：从顶点向下逐行走到父提交
+    // 每行占用最低的空闲泳道，并把折线交给新分支
     let colour = available_colour(available, start_at);
     let branch_id = branches.len();
     branches.push(Branch::new(colour));
@@ -369,7 +439,7 @@ fn determine_path(
         last_point = cur_point;
 
         if parent == Parent::Vertex(cur) {
-            // Reached the parent: continue building the same branch from the parent upward.
+            // 到达父提交：继续从父提交向上构建同一条分支
             verts[vertex].register_parent_processed();
             let parent_on_branch = verts[cur].on_branch.is_some();
             verts[cur].add_to_branch(branch_id, cur_point.x);
@@ -383,13 +453,20 @@ fn determine_path(
     }
 
     if i >= n && parent == Parent::OffGraph {
-        // The branch runs off the bottom of the loaded page for an off-graph parent.
+        // 父提交不在已加载分页内时，分支在页面底部离开图
         verts[vertex].register_parent_processed();
     }
     branches[branch_id].end = i;
     available[colour] = i;
 }
 
+/// 把父提交状态转换为顶点下标
+///
+/// # 参数
+/// - `parent`：父提交状态
+///
+/// # 返回值
+/// 已加载顶点返回下标，否则返回 None
 fn parent_vertex(parent: Parent) -> Option<usize> {
     match parent {
         Parent::Vertex(index) => Some(index),
@@ -401,6 +478,7 @@ fn parent_vertex(parent: Parent) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// 构造只含哈希与父提交的测试提交
     fn commit(hash: &str, parents: &[&str]) -> GitCommit {
         GitCommit {
             hash: hash.to_string(),
@@ -416,6 +494,7 @@ mod tests {
         }
     }
 
+    /// 验证线性历史只占一条泳道，且 HEAD 行被标记为当前提交
     #[test]
     fn linear_history_is_one_lane() {
         let commits = vec![commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])];
@@ -426,9 +505,10 @@ mod tests {
         assert_eq!(layout.branches.len(), 1);
     }
 
+    /// 验证合并与分叉占用两条泳道，每行都落在分支上
     #[test]
     fn merge_and_branch_use_two_lanes() {
-        // m (merge of a and b), a, b, base
+        // m（a 与 b 的合并）、a、b、base
         let commits = vec![
             commit("m", &["a", "b"]),
             commit("a", &["base"]),
@@ -442,10 +522,11 @@ mod tests {
         assert_eq!(layout.vertices[2].x, 1);
         assert_eq!(layout.vertices[3].x, 0);
         assert_eq!(layout.max_x, 2);
-        // All rows placed on a branch.
+        // 所有行都已落在分支上
         assert!(layout.vertices.iter().all(|v| v.on_branch));
     }
 
+    /// 验证两个互不相关的根提交各占一条泳道
     #[test]
     fn independent_roots_each_get_a_lane() {
         let commits = vec![commit("x", &[]), commit("y", &[])];
@@ -455,6 +536,7 @@ mod tests {
         assert_eq!(layout.max_x, 2);
     }
 
+    /// 验证未提交行使用灰色且不标记为当前提交，仍连接到 HEAD 所在泳道
     #[test]
     fn uncommitted_row_is_grey_and_attached_to_head() {
         let mut row = commit(UNCOMMITTED, &["c"]);
@@ -467,6 +549,7 @@ mod tests {
         assert!(layout.vertices.iter().all(|v| v.x == 0));
     }
 
+    /// 验证父提交不在分页内时布局正常结束，不会死循环
     #[test]
     fn off_page_parents_do_not_loop_forever() {
         let commits: Vec<GitCommit> = (0..20)
@@ -481,11 +564,12 @@ mod tests {
         assert!(layout.vertices.iter().all(|v| v.x == 0));
     }
 
+    /// 验证仅第一父模式下侧分支仍各自占一条泳道
     #[test]
     fn first_parent_only_ignores_side_branches() {
         let commits = vec![commit("m", &["a", "b"]), commit("a", &["x"]), commit("b", &["x"]), commit("x", &[])];
         let layout = GraphLayout::compute(&commits, Some("m"), true);
-        // "b" is not reachable from m's first parent so it becomes its own lane.
+        // b 不在 m 的第一父可达路径上，因此独占一条泳道
         assert_eq!(layout.vertices[0].x, 0);
         assert_eq!(layout.vertices[1].x, 0);
         assert_eq!(layout.vertices[2].x, 1);

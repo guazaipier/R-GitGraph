@@ -1,6 +1,5 @@
-//! The commit list: virtualised rows with the branch lanes painted on the left, ref labels,
-//! commit subject, author and relative date. Painting is immediate-mode with only the visible
-//! rows touched, so a 10k-commit page costs the same per frame as a 30-row one.
+//! 提交列表：虚拟化行，左侧绘制分支泳道，并显示引用标签、提交标题、作者与相对时间
+//! 采用即时模式绘制，只处理可见行，万级提交页面每帧开销与 30 行页面相同
 
 use egui::epaint::CubicBezierShape;
 use egui::{Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
@@ -33,11 +32,11 @@ pub enum GraphAction {
     Revert(String),
     ResetTo(String, ResetKind),
     CopyHash(String),
-    /// Marks this commit as comparison base A.
+    /// 把该提交设为比较基准 A
     SetCompareBase(String),
-    /// Opens the comparison view between the current base A and this commit.
+    /// 打开当前基准 A 与该提交的比较视图
     CompareWithBase(String),
-    /// Opens the interactive rebase plan for the commits that come after this commit.
+    /// 打开该提交之后各提交的交互式 rebase 计划
     InteractiveRebaseFrom(String),
 }
 
@@ -57,6 +56,16 @@ struct Chip {
     branch_colour: Color32,
 }
 
+/// 汇总一行要显示的引用标签：基准 A、stash、HEAD 与本地分支、远程分支、标签
+///
+/// # 参数
+/// - `session`：当前仓库会话，用于判断 HEAD 与当前分支
+/// - `commit`：提交行
+/// - `lane_colour`：提交所在泳道的配色
+/// - `compare_base`：当前比较基准 A 的哈希
+///
+/// # 返回值
+/// 按显示顺序排列的标签列表
 fn build_chips(
     session: &RepoSession,
     commit: &GitCommit,
@@ -97,7 +106,7 @@ fn build_chips(
         }
     }
     if is_head_commit && !head_added {
-        // Detached HEAD.
+        // 分离 HEAD 状态
         chips.insert(
             0,
             Chip {
@@ -124,6 +133,17 @@ fn build_chips(
     chips
 }
 
+/// 在最大宽度内排版文本，超出时按字符二分截断并追加省略号
+///
+/// # 参数
+/// - `painter`：绘制器
+/// - `text`：原始文本
+/// - `font`：字体
+/// - `color`：文字颜色
+/// - `max_width`：最大宽度
+///
+/// # 返回值
+/// 排版后的文本
 pub(crate) fn fit_text(
     painter: &egui::Painter,
     text: &str,
@@ -154,10 +174,29 @@ pub(crate) fn fit_text(
     painter.layout_no_wrap(candidate, font.clone(), color)
 }
 
+/// 计算行在画布上的中心 y 坐标
+///
+/// # 参数
+/// - `origin_y`：列表顶部 y 坐标
+/// - `range_start`：当前可见范围起始行
+/// - `row`：行号
+///
+/// # 返回值
+/// 该行中心 y 坐标
 fn row_y(origin_y: f32, range_start: usize, row: usize) -> f32 {
     origin_y + (row as f32 - range_start as f32) * ROW_H + ROW_H * 0.5
 }
 
+/// 绘制可见行范围内的分支折线、提交圆点与当前提交圆环
+///
+/// # 参数
+/// - `painter`：绘制器
+/// - `layout`：泳道布局
+/// - `origin`：列表左上角坐标
+/// - `range_start`：可见范围起始行
+/// - `range_end`：可见范围结束行
+/// - `graph_w`：泳道列总宽度
+/// - `selected_row`：当前选中行
 fn paint_graph(
     painter: &egui::Painter,
     layout: &GraphLayout,
@@ -197,8 +236,8 @@ fn paint_graph(
                 painter.line_segment([Pos2::new(x1, y1), Pos2::new(x2, y2)], shadow_stroke);
                 painter.line_segment([Pos2::new(x1, y1), Pos2::new(x2, y2)], line_stroke);
             } else {
-                // Same control-point convention as Git Graph's rounded style: vertical tangents
-                // at both ends, bulging 0.8 rows toward the transition's anchor.
+                // 与 Git Graph 圆角样式相同的控制点约定：两端垂直相切
+                // 向转移线的锚点一侧鼓出 0.8 行
                 let d = ROW_H * 0.8;
                 let points = [
                     Pos2::new(x1, y1),
@@ -252,8 +291,17 @@ fn paint_graph(
     }
 }
 
-/// Paint the virtualised commit list. `rows` maps display row → index into `session.commits`.
-/// Returns nothing; user intents are pushed into `actions` for the caller to apply.
+/// 绘制虚拟化提交列表
+///
+/// # 参数
+/// - `ui`：父界面
+/// - `session`：仓库会话
+/// - `layout`：泳道布局
+/// - `rows`：显示行到 session.commits 下标的映射
+/// - `selected`：当前选中的视图键
+/// - `scroll_to_row`：需要滚动到的行
+/// - `compare_base`：当前比较基准 A 的哈希
+/// - `actions`：用户意图追加到该列表，由调用方统一处理
 pub fn show(
     ui: &mut Ui,
     session: &RepoSession,
@@ -311,7 +359,7 @@ pub fn show(
                 painter.rect_filled(rect, 0, theme::BG_HOVER);
             }
 
-            // ---- Right-side metadata: author + relative date -------------------------------
+            // ---- 右侧元信息：作者与相对时间 ----
             let date_text = crate::format::relative_time(commit.date);
             let date_galley = painter.layout_no_wrap(date_text, meta_font.clone(), theme::FG_MUTED);
             let date_w = date_galley.size().x;
@@ -343,7 +391,7 @@ pub fn show(
                 );
             }
 
-            // ---- Chips + commit subject -----------------------------------------------------
+            // ---- 引用标签与提交标题 ----
             let mut x = rect.left() + graph_w + 4.0;
             let text_right = author_limit - author_w - 10.0;
             let lane_colour = layout.vertices.get(rows[row]).map(|vertex| {
@@ -423,7 +471,7 @@ pub fn show(
                 x += more_w + 5.0;
             }
 
-            // Subject, truncated to whatever space is left.
+            // 提交标题，按剩余宽度截断
             let msg_colour = if commit.hash == UNCOMMITTED {
                 theme::FG_SECONDARY
             } else if is_selected {
@@ -531,8 +579,8 @@ pub fn show(
             });
         }
 
-        // Lanes are painted after the rows so that row backgrounds stay underneath and the
-        // graph column is clipped to its own width.
+        // 泳道在各行之后绘制，让行背景保持在底层
+        // 同时把泳道列裁剪到自身宽度内
         paint_graph(&painter, layout, origin, range.start, range.end, graph_w, selected_row);
     });
 }

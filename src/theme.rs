@@ -1,4 +1,4 @@
-//! Colour palette and egui styling for the dark Sublime-Merge-inspired look.
+//! 深色主题配色与 egui 样式
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
 
@@ -24,7 +24,7 @@ pub const YELLOW: Color32 = Color32::from_rgb(0xe0, 0xb4, 0x4a);
 pub const PURPLE: Color32 = Color32::from_rgb(0xb4, 0x8c, 0xf0);
 pub const CYAN: Color32 = Color32::from_rgb(0x5c, 0xc8, 0xd6);
 
-/// The Git Graph extension's default branch palette (package.json `git-graph.graph.colours`).
+/// Git Graph 扩展默认分支调色板（package.json 的 git-graph.graph.colours）
 pub const GRAPH_PALETTE: [Color32; 12] = [
     Color32::from_rgb(0x00, 0x85, 0xd9),
     Color32::from_rgb(0xd9, 0x00, 0x8f),
@@ -42,7 +42,7 @@ pub const GRAPH_PALETTE: [Color32; 12] = [
 
 pub const GRAPH_UNCOMMITTED: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
 
-/// Diff view colours.
+/// 差异视图配色
 pub const DIFF_ADD_FG: Color32 = Color32::from_rgb(0x8c, 0xd9, 0x8c);
 pub const DIFF_ADD_BG: Color32 = Color32::from_rgb(0x1c, 0x33, 0x23);
 pub const DIFF_DEL_FG: Color32 = Color32::from_rgb(0xf0, 0x8a, 0x8a);
@@ -50,13 +50,24 @@ pub const DIFF_DEL_BG: Color32 = Color32::from_rgb(0x3d, 0x22, 0x25);
 pub const DIFF_HUNK_FG: Color32 = Color32::from_rgb(0x7a, 0xb4, 0xe8);
 pub const DIFF_HUNK_BG: Color32 = Color32::from_rgb(0x1f, 0x2a, 0x3a);
 pub const DIFF_META_FG: Color32 = Color32::from_rgb(0x88, 0x91, 0xa1);
-/// Filler cell in the side-by-side view where one side has no corresponding line.
+/// 并排视图里一侧没有对应行时的占位底色
 pub const DIFF_EMPTY_BG: Color32 = Color32::from_rgb(0x18, 0x1a, 0x1f);
 
+/// 按泳道序号循环取图配色
+///
+/// # 参数
+/// - `index`：泳道序号
+///
+/// # 返回值
+/// 调色板中对应的颜色
 pub fn graph_colour(index: usize) -> Color32 {
     GRAPH_PALETTE[index % GRAPH_PALETTE.len()]
 }
 
+/// 应用深色主题的配色、控件样式与文字规格
+///
+/// # 参数
+/// - `ctx`：egui 上下文
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
     visuals.override_text_color = Some(FG_PRIMARY);
@@ -120,7 +131,10 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
-/// Install a CJK-capable system font as a fallback so Chinese labels render on Windows.
+/// 安装支持中文的系统字体作为回退字体
+///
+/// # 参数
+/// - `ctx`：egui 上下文
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let candidates: [(&str, u32); 5] = [
@@ -145,8 +159,15 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// 按引用名生成稳定的徽标颜色
+///
+/// # 参数
+/// - `name`：分支、标签或远程引用名
+///
+/// # 返回值
+/// 由名称哈希选出的配色
 pub fn badge_colour(name: &str) -> Color32 {
-    // Deterministic pleasant colour per label name (for graphs without branch refs on screen).
+    // 按引用名哈希生成稳定的徽标颜色，供图中没有分支引用的标签使用
     let mut hash: u32 = 2166136261;
     for byte in name.as_bytes() {
         hash ^= *byte as u32;

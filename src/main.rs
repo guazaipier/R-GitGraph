@@ -11,9 +11,13 @@ mod rebase;
 mod repo;
 mod theme;
 
+/// 程序入口：作为 git 编辑器助手时处理参数后退出，否则启动桌面窗口
+///
+/// # 返回值
+/// eframe 运行结果
 fn main() -> eframe::Result {
-    // When git re-invokes this executable as its interactive-rebase sequence / commit editor,
-    // handle the request and exit without opening a window.
+    // git 以交互式 rebase 序列编辑器或提交信息编辑器身份重新调用本程序时，
+    // 处理请求后直接退出，不创建窗口
     let args: Vec<String> = std::env::args().collect();
     if let Some(code) = rebase::run_editor_helper(&args) {
         std::process::exit(code);
@@ -23,7 +27,7 @@ fn main() -> eframe::Result {
             .with_title("Git Graph Studio")
             .with_app_id("git-graph-studio")
             .with_min_inner_size([900.0, 560.0])
-            // Open maximized so the graph and the right-hand panel have the whole display.
+            // 启动即最大化，让提交图与右侧面板铺满屏幕
             .with_maximized(true),
         persist_window: false,
         ..Default::default()

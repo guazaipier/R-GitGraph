@@ -1,8 +1,7 @@
-//! Unified-diff parsing and side-by-side (old | new) row alignment.
+//! 统一差异解析与并排（修改前 | 修改后）行对齐
 //!
-//! `parse_diff` turns `git diff` output into flat lines with old/new line numbers; the renderer
-//! draws them one under another. `build_side_rows` folds the same lines into two-column rows:
-//! runs of deletions and additions are paired line by line, hunk/meta headers span both columns.
+//! parse_diff 把 git diff 输出解析成带旧、新行号的扁平行，单列差异视图逐行绘制；
+//! build_side_rows 再把同样的行折叠成两列行：连续删除与新增逐行配对，块头与元信息横跨两列
 
 pub const MAX_DIFF_LINES: usize = 6000;
 
@@ -23,32 +22,39 @@ pub struct DiffLine {
     pub text: String,
 }
 
-/// One cell in a side-by-side row.
+/// 并排行中的一个单元格
 #[derive(Clone, Debug)]
 pub struct SideCell {
-    /// Old-side line number (left column only).
+    /// 旧侧行号，仅左列使用
     pub old_no: Option<u32>,
-    /// New-side line number (right column only).
+    /// 新侧行号，仅右列使用
     pub new_no: Option<u32>,
-    /// `Context`, `Del` (left) or `Add` (right).
+    /// Context、左列 Del 或右列 Add
     pub kind: DiffKind,
     pub text: String,
 }
 
-/// A row of the side-by-side view.
+/// 并排视图中的一行
 #[derive(Clone, Debug)]
 pub enum SideRow {
-    /// Left = old version, right = new version; either side may be empty (filler cell).
+    /// 左列为修改前、右列为修改后，任一侧可为空（占位单元格）
     Pair {
         left: Option<SideCell>,
         right: Option<SideCell>,
     },
-    /// Hunk header or meta line, drawn across both columns.
+    /// 块头或元信息行，横跨两列绘制
     Span(DiffLine),
 }
 
+/// 从 `@@ -旧起点,行数 +新起点,行数 @@` 块头解析两侧起始行号
+///
+/// # 参数
+/// - `line`：块头行文本
+///
+/// # 返回值
+/// 元组 (旧文件起始行号, 新文件起始行号)，缺失时默认为 1
 pub fn parse_hunk_header(line: &str) -> (u32, u32) {
-    // "@@ -12,5 +14,7 @@ optional context"
+    // 块头示例："@@ -12,5 +14,7 @@ 可选的上下文标题"
     let mut old_start = 1u32;
     let mut new_start = 1u32;
     for token in line.split_whitespace() {
@@ -69,6 +75,13 @@ pub fn parse_hunk_header(line: &str) -> (u32, u32) {
     (old_start, new_start)
 }
 
+/// 把 `git diff` 输出解析为带行号与类型的差异行列表
+///
+/// # 参数
+/// - `text`：统一差异文本
+///
+/// # 返回值
+/// 差异行列表，超过 MAX_DIFF_LINES 时末尾追加截断提示行
 pub fn parse_diff(text: &str) -> Vec<DiffLine> {
     let mut lines: Vec<DiffLine> = Vec::new();
     let mut old_no = 0u32;
@@ -157,7 +170,13 @@ pub fn parse_diff(text: &str) -> Vec<DiffLine> {
     lines
 }
 
-/// Fold unified diff lines into aligned old | new rows.
+/// 把单列差异行折叠成按行对齐的并排行
+///
+/// # 参数
+/// - `lines`：已解析的差异行
+///
+/// # 返回值
+/// 并排行列表，连续删除与新增逐行配对，行宽取两侧较长者
 pub fn build_side_rows(lines: &[DiffLine]) -> Vec<SideRow> {
     let mut rows = Vec::new();
     let mut i = 0usize;
@@ -222,6 +241,7 @@ pub fn build_side_rows(lines: &[DiffLine]) -> Vec<SideRow> {
 mod tests {
     use super::*;
 
+    /// 验证解析器正确记录块头、上下文、删除与新增行的行号
     #[test]
     fn unified_parser_tracks_line_numbers() {
         let lines = parse_diff("@@ -3,2 +3,3 @@\n ctx\n-old\n+new\n+extra\n");
@@ -235,11 +255,12 @@ mod tests {
         assert_eq!(lines[4].new_no, Some(5));
     }
 
+    /// 验证并排对齐把连续删除与新增逐行配对，多出的一侧补占位
     #[test]
     fn side_by_side_pairs_deletions_and_additions() {
         let lines = parse_diff("@@ -1,4 +1,4 @@\n ctx\n-a\n-b\n+x\n+y\n+z\n tail\n");
         let rows = build_side_rows(&lines);
-        // hunk + 4 pairs (ctx, 2 replaced, 1 extra add, tail)
+        // 块头加 4 对：上下文、2 行替换、1 行额外新增、尾部
         assert_eq!(rows.len(), 6);
         assert!(matches!(&rows[0], SideRow::Span(line) if line.kind == DiffKind::Hunk));
         match &rows[1] {
@@ -270,6 +291,7 @@ mod tests {
         }
     }
 
+    /// 验证纯删除段只在左列出现，右列全部补占位
     #[test]
     fn side_by_side_handles_pure_deletion_run() {
         let lines = parse_diff("@@ -1,2 +1,1 @@\n kept\n-gone1\n-gone2\n");

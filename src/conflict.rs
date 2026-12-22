@@ -1,9 +1,8 @@
-//! Conflict marker parsing and reassembly for the interactive conflict resolver.
+//! 交互式冲突解决器的冲突标记解析与重组
 //!
-//! A conflicted file is split into plain text segments and conflict hunks
-//! (`<<<<<<< ours` / optional `||||||| base` / `=======` / `>>>>>>> theirs`). The user chooses
-//! per hunk: ours, theirs, both, or custom text; `render` writes the chosen content back out.
-//! Line endings are normalised to `\n` for editing and restored when the original used CRLF.
+//! 冲突文件拆成普通文本片段与冲突块（`<<<<<<< ours`、可选 `||||||| base`、`=======`、`>>>>>>> theirs`）
+//! 用户逐块选择保留当前、传入、两者或自定义文本，render 再把选择写回文件
+//! 编辑时换行统一为 `\n`，原文件使用 CRLF 时在输出阶段还原
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictHunk {
@@ -17,12 +16,12 @@ pub struct ConflictHunk {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Segment {
-    /// Untouched text before / between / after conflicts, line endings already `\n`.
+    /// 冲突前、冲突之间或冲突后的原始文本，换行已统一为 `\n`
     Plain(String),
     Conflict(ConflictHunk),
 }
 
-/// How one conflict hunk should be resolved.
+/// 单个冲突块的解决方式
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
     Ours,
@@ -32,21 +31,41 @@ pub enum Choice {
 }
 
 impl Default for Choice {
+    /// 默认保留当前侧
     fn default() -> Self {
         Choice::Ours
     }
 }
 
+/// 判断文本是否包含 CRLF 换行
+///
+/// # 参数
+/// - `text`：文件文本
+///
+/// # 返回值
+/// 含 `\r\n` 时返回 true
 pub fn had_crlf(text: &str) -> bool {
     text.contains("\r\n")
 }
 
+/// 把 CRLF 换行统一为 LF
+///
+/// # 参数
+/// - `text`：原始文本
+///
+/// # 返回值
+/// 换行统一后的文本
 fn normalized(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-/// Splits file text into plain segments and conflict hunks. Unterminated markers are kept as
-/// plain text so partially edited files never panic or lose content.
+/// 把文件文本拆分为普通片段与冲突块
+///
+/// # 参数
+/// - `text`：文件文本，CRLF 会统一为 LF
+///
+/// # 返回值
+/// 按原顺序排列的片段列表，未闭合的冲突块原样保留为普通文本
 pub fn parse(text: &str) -> Vec<Segment> {
     let normalized = normalized(text);
     let lines: Vec<&str> = normalized.split('\n').collect();
@@ -55,7 +74,7 @@ pub fn parse(text: &str) -> Vec<Segment> {
     let mut i = 0usize;
     while i < lines.len() {
         let line = lines[i];
-        // `split('\n')` leaves a final empty element when the text ends with a newline.
+        // 文本以换行结尾时 split('\n') 会留下一个末尾空元素
         if i + 1 == lines.len() && line.is_empty() {
             break;
         }
@@ -66,7 +85,7 @@ pub fn parse(text: &str) -> Vec<Segment> {
             let mut theirs: Vec<String> = Vec::new();
             let mut base_label = String::new();
             let mut theirs_label = String::new();
-            // 0 = ours, 1 = base (diff3), 2 = theirs
+            // 0 表示当前侧，1 表示基准段（diff3），2 表示传入侧
             let mut state = 0u8;
             let mut j = i + 1;
             let mut closed = false;
@@ -83,7 +102,7 @@ pub fn parse(text: &str) -> Vec<Segment> {
                         closed = true;
                         break;
                     }
-                    // Not a terminator we expect; fall through as content of the current side.
+                    // 不是预期的结束标记，按当前侧内容继续收集
                     match state {
                         0 => ours.push(current.to_string()),
                         1 => base.push(current.to_string()),
@@ -113,7 +132,7 @@ pub fn parse(text: &str) -> Vec<Segment> {
                 i = j + 1;
                 continue;
             }
-            // Unterminated marker: keep the whole block literally.
+            // 冲突块未闭合：整段按原样保留为普通文本
             for literal in &lines[i..=j.min(lines.len().saturating_sub(1))] {
                 plain.push_str(literal);
                 plain.push('\n');
@@ -131,7 +150,13 @@ pub fn parse(text: &str) -> Vec<Segment> {
     segments
 }
 
-/// Number of conflict hunks in parsed segments.
+/// 统计解析结果中的冲突块数量
+///
+/// # 参数
+/// - `segments`：解析后的片段列表
+///
+/// # 返回值
+/// 冲突块个数
 pub fn conflict_count(segments: &[Segment]) -> usize {
     segments
         .iter()
@@ -139,7 +164,14 @@ pub fn conflict_count(segments: &[Segment]) -> usize {
         .count()
 }
 
-/// Text one choice would produce for a hunk (without trailing newline handling concerns).
+/// 计算某个选择对单个冲突块产生的文本，每行以换行结尾
+///
+/// # 参数
+/// - `hunk`：冲突块
+/// - `choice`：解决方式
+///
+/// # 返回值
+/// 该选择对应的文本
 pub fn choice_text(hunk: &ConflictHunk, choice: &Choice) -> String {
     let join = |lines: &[String]| -> String {
         let mut text = lines.join("\n");
@@ -168,8 +200,14 @@ pub fn choice_text(hunk: &ConflictHunk, choice: &Choice) -> String {
     }
 }
 
-/// Reassembles the file from parsed segments and one choice per conflict hunk.
-/// Returns `\n`-separated text; callers re-apply CRLF when `had_crlf` was true.
+/// 按每个冲突块的选择把片段重新拼成完整文件
+///
+/// # 参数
+/// - `segments`：解析后的片段列表
+/// - `choices`：与冲突块顺序对应的选择，缺失时默认保留当前侧
+///
+/// # 返回值
+/// 以 `\n` 分隔的文本，调用方根据 had_crlf 决定是否还原 CRLF
 pub fn render(segments: &[Segment], choices: &[Choice]) -> String {
     let mut out = String::new();
     let mut index = 0usize;
@@ -186,7 +224,14 @@ pub fn render(segments: &[Segment], choices: &[Choice]) -> String {
     out
 }
 
-/// Restores CRLF line endings when the original file used them.
+/// 原文使用 CRLF 时把输出换行还原为 CRLF
+///
+/// # 参数
+/// - `text`：以 `\n` 分隔的文本
+/// - `crlf`：原文件是否使用 CRLF
+///
+/// # 返回值
+/// 还原换行后的文本
 pub fn apply_eol(text: &str, crlf: bool) -> String {
     if crlf {
         text.replace('\n', "\r\n")
@@ -201,6 +246,7 @@ mod tests {
 
     const SAMPLE: &str = "head\n<<<<<<< HEAD\nours 1\nours 2\n=======\ntheirs 1\n>>>>>>> feature\nmid\n<<<<<<< HEAD\nA\n=======\nB\n>>>>>>> feature\ntail\n";
 
+    /// 验证普通文本片段与多个冲突块按原顺序解析，标签与两侧内容正确
     #[test]
     fn parses_two_conflicts_and_plain_segments() {
         let segments = parse(SAMPLE);
@@ -224,6 +270,7 @@ mod tests {
         }
     }
 
+    /// 验证保留当前、传入、两者与自定义四种选择都能正确重组文本
     #[test]
     fn renders_each_choice_kind() {
         let segments = parse(SAMPLE);
@@ -240,6 +287,7 @@ mod tests {
         assert_eq!(custom, "head\nmerged\nmid\nB\ntail\n");
     }
 
+    /// 验证 diff3 基准段被解析保存，重组时只输出所选侧
     #[test]
     fn diff3_base_section_is_parsed_and_ignored_on_render() {
         let text = "<<<<<<< HEAD\nours\n||||||| base\nold\n=======\ntheirs\n>>>>>>> other\n";
@@ -256,6 +304,7 @@ mod tests {
         assert_eq!(render(&segments, &[Choice::Theirs]), "theirs\n");
     }
 
+    /// 验证未闭合的冲突标记整段按普通文本保留
     #[test]
     fn unterminated_marker_is_kept_as_plain_text() {
         let text = "before\n<<<<<<< HEAD\nbroken without end\n";
@@ -270,6 +319,7 @@ mod tests {
         }
     }
 
+    /// 验证 CRLF 文件解析后再按原换行还原能往返一致
     #[test]
     fn crlf_roundtrip() {
         let crlf_text = "a\r\n<<<<<<< HEAD\r\nx\r\n=======\r\ny\r\n>>>>>>> b\r\nz\r\n";

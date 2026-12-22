@@ -1,9 +1,8 @@
-//! Repository session: every read goes through `git` plumbing commands (log, for-each-ref,
-//! status, diff-tree, diff) and every write / network operation is a `git` command too.
+//! 仓库会话：所有读取都通过 `git` 管道命令完成（log、for-each-ref、status、diff-tree、diff），
+//! 写入与网络操作同样调用 `git` 命令
 //!
-//! The commit-graph data model mirrors the VS Code Git Graph extension's engine
-//! (`git-graph-core`): commits with parents and attached heads/tags/remotes, synthetic stash rows
-//! spliced above their base commit, and a synthetic `*` "Uncommitted Changes" row above HEAD.
+//! 提交图数据模型与 VS Code Git Graph 扩展的引擎一致：提交携带父提交及挂载的本地分支、标签与远程分支，
+//! stash 以合成行插在基提交正上方，HEAD 上方另有合成行 `*` 表示“未提交的更改”
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,15 +12,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const UNCOMMITTED: &str = "*";
 pub const PAGE_SIZE: u32 = 300;
 
-/// Prefix of the synthetic commit hash used by the two-commit comparison view.
+/// 两提交比较视图使用的合成提交哈希前缀
 pub const COMPARE_PREFIX: &str = "cmp:";
 
-/// Synthetic hash for "compare base → target".
+/// 生成两提交比较视图的合成哈希 `cmp:<base>..<target>`
+///
+/// # 参数
+/// - `base`：基准提交的完整哈希
+/// - `target`：目标提交的完整哈希
+///
+/// # 返回值
+/// 合成哈希
 pub fn compare_key(base: &str, target: &str) -> String {
     format!("{COMPARE_PREFIX}{base}..{target}")
 }
 
-/// Splits `cmp:<base>..<target>` back into its two revisions.
+/// 把 `cmp:<base>..<target>` 拆回两端提交
+///
+/// # 参数
+/// - `hash`：视图键
+///
+/// # 返回值
+/// 是合法比较键时返回 (基准哈希, 目标哈希)，否则返回 None
 pub fn compare_parts(hash: &str) -> Option<(&str, &str)> {
     let rest = hash.strip_prefix(COMPARE_PREFIX)?;
     let (base, target) = rest.split_once("..")?;
@@ -32,7 +44,7 @@ pub fn compare_parts(hash: &str) -> Option<(&str, &str)> {
     }
 }
 
-/* ---------- Data model ---------- */
+/* ---------- 数据模型 ---------- */
 
 #[derive(Clone, Debug)]
 pub struct GitCommit {
@@ -41,7 +53,7 @@ pub struct GitCommit {
     pub author: String,
     #[allow(dead_code)]
     pub email: String,
-    /// Committer timestamp, seconds since the Unix epoch.
+    /// 提交时间戳，单位为秒
     pub date: i64,
     pub message: String,
     pub heads: Vec<String>,
@@ -73,7 +85,7 @@ pub struct GitStash {
     pub message: String,
 }
 
-/// One path in the working tree, staged and unstaged halves kept apart.
+/// 工作区中的一个路径，已暂存与未暂存的改动分开记录
 #[derive(Clone, Debug)]
 pub struct ScmChange {
     pub path: String,
@@ -84,12 +96,12 @@ pub struct ScmChange {
     pub conflicted: bool,
 }
 
-/// One file changed between two revisions.
+/// 两个版本之间变更的一个文件
 #[derive(Clone, Debug)]
 pub struct FileChange {
     pub old_path: String,
     pub new_path: String,
-    /// `A` added, `M` modified, `D` deleted, `R` renamed, `U` untracked, `!` conflict.
+    /// A 新增、M 修改、D 删除、R 重命名、U 未跟踪、! 冲突
     pub kind: char,
     pub additions: Option<u32>,
     pub deletions: Option<u32>,
@@ -109,22 +121,22 @@ pub struct CommitDetails {
     pub file_changes: Vec<FileChange>,
 }
 
-/* ---------- Session ---------- */
+/* ---------- 仓库会话 ---------- */
 
 pub struct RepoSession {
     pub root: PathBuf,
     pub commits: Vec<GitCommit>,
-    /// Commit hash HEAD points at (`None` on an unborn branch).
+    /// HEAD 指向的提交哈希，未出生分支时为 None
     pub head_commit: Option<String>,
     pub branches: Vec<String>,
-    /// `(branch name, tip commit hash)`.
+    /// (分支名, 分支顶端提交哈希)
     pub branch_refs: Vec<(String, String)>,
     pub branch_head: Option<String>,
     pub upstream: Option<String>,
     pub tags: Vec<String>,
-    /// `(tag name, peeled commit hash)`.
+    /// (标签名, 解引用后的提交哈希)
     pub tag_refs: Vec<(String, String)>,
-    /// Remote-tracking branches as `(short name e.g. origin/main, commit hash)`.
+    /// 远程跟踪分支：(短名如 origin/main, 提交哈希)
     pub remote_branches: Vec<(String, String)>,
     pub remotes: Vec<String>,
     pub stashes: Vec<GitStash>,
@@ -135,16 +147,23 @@ pub struct RepoSession {
     pub show_remote_branches: bool,
     pub show_tags: bool,
     pub first_parent_only: bool,
-    /// Absolute path of the repository's git directory (`.git` or a worktree git dir).
+    /// 仓库 git 目录的绝对路径（.git 或工作树的 git 目录）
     pub git_dir: PathBuf,
-    /// Ongoing multi-step operation when the working tree is paused on conflicts:
-    /// `"rebase"`, `"merge"`, `"cherry-pick"` or `"revert"`.
+    /// 工作区因冲突暂停时正在进行的分步操作
+    /// 取值为 rebase、merge、cherry-pick 或 revert
     pub operation: Option<&'static str>,
 }
 
 const LOG_FORMAT: &str = "%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ct%x1f%s";
 
 impl RepoSession {
+    /// 打开仓库：定位工作区根目录与 git 目录并完成首次加载
+    ///
+    /// # 参数
+    /// - `path`：仓库目录或其任意子目录
+    ///
+    /// # 返回值
+    /// 已加载的仓库会话，失败返回中文错误
     pub fn open(path: &Path) -> Result<RepoSession, String> {
         let root = discover_root(path)?;
         let git_dir = git(&root, &["rev-parse", "--absolute-git-dir"])
@@ -179,7 +198,10 @@ impl RepoSession {
         Ok(session)
     }
 
-    /// Detects whether a merge / rebase / cherry-pick / revert is waiting for conflict resolution.
+    /// 检测工作区是否因合并、rebase、cherry-pick 或 revert 的冲突而暂停
+    ///
+    /// # 返回值
+    /// 对应的操作名，没有进行中的操作时返回 None
     fn detect_operation(&self) -> Option<&'static str> {
         let gd = &self.git_dir;
         if gd.join("rebase-merge").exists() || gd.join("rebase-apply").exists() {
@@ -195,6 +217,10 @@ impl RepoSession {
         }
     }
 
+    /// 取仓库目录名作为显示名称
+    ///
+    /// # 返回值
+    /// 目录名，取不到时返回完整路径
     pub fn name(&self) -> String {
         self.root
             .file_name()
@@ -202,7 +228,10 @@ impl RepoSession {
             .unwrap_or_else(|| self.root.display().to_string())
     }
 
-    /// Re-read refs, status, stashes and the commit page, then rebuild the lane layout.
+    /// 重新读取引用、工作区状态、stash 与提交分页，并重建泳道布局
+    ///
+    /// # 返回值
+    /// 成功返回 Ok，读取提交失败返回错误
     pub fn reload(&mut self) -> Result<(), String> {
         self.status = self.read_status().unwrap_or_default();
         self.operation = self.detect_operation();
@@ -214,9 +243,8 @@ impl RepoSession {
         self.tag_refs = refs.tags.clone();
         self.tags = refs.tags.iter().map(|(name, _)| name.clone()).collect();
         self.remote_branches = refs.remotes.clone();
-        // Configured remotes (git remote) rather than only those with fetched remote-tracking
-        // branches: a freshly added remote with no fetch yet must still count as configured,
-        // otherwise pushing asks the user to add a remote that already exists.
+        // 以 git remote 的已配置列表为准，而不只看已有远程跟踪分支的远程
+        // 新添加但尚未 fetch 的远程也必须视为已配置，否则推送时会误提示添加已存在的远程
         let configured: Vec<String> = git(&self.root, &["remote"])
             .unwrap_or_default()
             .lines()
@@ -250,6 +278,7 @@ impl RepoSession {
         Ok(())
     }
 
+    /// 按当前提交列表与视图开关重建泳道布局
     pub fn rebuild_layout(&mut self) {
         self.layout = crate::graph_layout::GraphLayout::compute(
             &self.commits,
@@ -258,11 +287,19 @@ impl RepoSession {
         );
     }
 
+    /// 将分页大小增加一页并重新加载提交
+    ///
+    /// # 返回值
+    /// 加载结果
     pub fn load_more(&mut self) -> Result<(), String> {
         self.page_size = self.page_size.saturating_add(PAGE_SIZE);
         self.reload()
     }
 
+    /// 用 for-each-ref 读取 HEAD、本地分支、标签与远程跟踪分支
+    ///
+    /// # 返回值
+    /// 引用集合，失败返回错误文本
     fn read_refs(&self) -> Result<RefsRead, String> {
         let out = git(
             &self.root,
@@ -307,6 +344,10 @@ impl RepoSession {
         Ok(read)
     }
 
+    /// 读取 stash 列表，包括哈希、基提交、选择器、作者、时间与信息
+    ///
+    /// # 返回值
+    /// 按 stash 顺序排列的列表
     fn read_stashes(&self) -> Result<Vec<GitStash>, String> {
         let out = git(
             &self.root,
@@ -340,6 +381,13 @@ impl RepoSession {
         Ok(stashes)
     }
 
+    /// 读取当前分页的提交日志，把引用与 stash 挂到对应提交并生成合成行
+    ///
+    /// # 参数
+    /// - `refs`：已读取的引用集合
+    ///
+    /// # 返回值
+    /// 显示顺序的提交列表，新的在前
     fn read_commits(&mut self, refs: &RefsRead) -> Result<Vec<GitCommit>, String> {
         let refs_read = refs;
         let has_any = !refs_read.branches.is_empty()
@@ -360,7 +408,7 @@ impl RepoSession {
             args.push("--first-parent".to_string());
         }
         if refs_read.branches.is_empty() {
-            // Nothing local to walk from: only remote refs / tags.
+            // 没有可遍历的本地分支：只使用远程引用与标签
             if self.show_remote_branches {
                 args.push("--remotes".to_string());
             }
@@ -380,7 +428,7 @@ impl RepoSession {
         let out = match git(&self.root, &arg_refs) {
             Ok(out) => out,
             Err(error) => {
-                // An unborn HEAD with no other refs is an empty repository, not an error.
+                // 未出生 HEAD 且没有其他引用时是空仓库，不算错误
                 if error.contains("does not have any commits yet") || error.contains("bad default revision") {
                     return Ok(Vec::new());
                 }
@@ -422,7 +470,7 @@ impl RepoSession {
             commits.truncate(self.page_size as usize);
         }
 
-        // Attach refs to the commits on this page.
+        // 把引用挂到本页的提交上
         let index_of = |commits: &[GitCommit], hash: &str| -> Option<usize> {
             commits.iter().position(|commit| commit.hash == hash)
         };
@@ -448,8 +496,8 @@ impl RepoSession {
             }
         }
 
-        // Stashes: mark a stash commit that is on the page, otherwise splice a synthetic row
-        // directly above the stash's base commit (the Git Graph behaviour).
+        // stash：stash 提交在本页时直接标记，否则在基提交正上方插入合成行
+        // 与 Git Graph 的行为保持一致
         let mut to_insert: Vec<(usize, &GitStash)> = Vec::new();
         for stash in &self.stashes {
             if let Some(index) = index_of(&commits, &stash.hash) {
@@ -483,7 +531,7 @@ impl RepoSession {
             );
         }
 
-        // "Uncommitted Changes" row above HEAD when the working tree is dirty.
+        // 工作区有改动时在 HEAD 上方显示“未提交的更改”行
         if !self.status.is_empty() {
             if let Some(head_hash) = &self.head_commit {
                 if index_of(&commits, head_hash).is_some() {
@@ -509,10 +557,14 @@ impl RepoSession {
         Ok(commits)
     }
 
+    /// 解析 git status 输出，得到工作区每个文件在暂存区与工作树中的状态
+    ///
+    /// # 返回值
+    /// 工作区变更列表
     fn read_status(&self) -> Result<Vec<ScmChange>, String> {
         let out = git(
             &self.root,
-            &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            &["status", "--porcelain", "-z", "--untracked-files=normal"],
         )?;
         let mut changes = Vec::new();
         let mut tokens = out.split('\0');
@@ -557,8 +609,15 @@ impl RepoSession {
         Ok(changes)
     }
 
-    /* ---------- Details and diffs ---------- */
+    /* ---------- 详情与差异 ---------- */
 
+    /// 读取某个视图键对应的提交详情：普通提交、未提交快照或合成比较
+    ///
+    /// # 参数
+    /// - `hash`：提交哈希、未提交合成键或比较键
+    ///
+    /// # 返回值
+    /// 提交详情，包含作者、时间、提交信息与变更文件列表
     pub fn commit_details(&self, hash: &str) -> Result<CommitDetails, String> {
         if hash == UNCOMMITTED {
             let mut changes = Vec::new();
@@ -624,6 +683,14 @@ impl RepoSession {
         })
     }
 
+    /// 读取某提交相对第一父提交（根提交相对空树）的变更文件与增删行数
+    ///
+    /// # 参数
+    /// - `parents`：提交的父提交哈希列表
+    /// - `hash`：提交哈希
+    ///
+    /// # 返回值
+    /// 变更文件列表
     fn commit_file_changes(&self, parents: &[String], hash: &str) -> Result<Vec<FileChange>, String> {
         let (name_status, numstat) = if let Some(parent) = parents.first() {
             (
@@ -657,7 +724,13 @@ impl RepoSession {
         Ok(changes)
     }
 
-    /// Reads a conflicted working-tree file as lossy UTF-8 for the conflict resolver.
+    /// 以 lossy UTF-8 读取工作区中的冲突文件，供冲突解决器使用
+    ///
+    /// # 参数
+    /// - `path`：相对仓库根目录的文件路径
+    ///
+    /// # 返回值
+    /// 文件文本，二进制或文件缺失时返回中文错误
     pub fn read_conflict_file(&self, path: &str) -> Result<String, String> {
         let full = self.root.join(path);
         match std::fs::read(&full) {
@@ -674,12 +747,16 @@ impl RepoSession {
         }
     }
 
-    /* ---------- Comparing any two commits ---------- */
+    /* ---------- 任意两提交比较 ---------- */
 
-    /// Synthetic commit details whose file changes describe `base → target` (a direct tree diff).
-    /// The synthetic hash is `cmp:<base>..<target>`; `file_diff` recognises it and diffs the two
-    /// revisions directly, so every existing diff view (all-files, single file, side-by-side)
-    /// works unchanged for comparisons.
+    /// 为 base → target 的直接树差异构造合成提交详情
+    ///
+    /// # 参数
+    /// - `base`：基准提交哈希
+    /// - `target`：目标提交哈希
+    ///
+    /// # 返回值
+    /// 合成详情，哈希为 `cmp:<base>..<target>`，file_diff 识别该前缀并直接比较两端提交
     pub fn compare_details(&self, base: &str, target: &str) -> Result<CommitDetails, String> {
         let name_status = git(
             &self.root,
@@ -720,9 +797,15 @@ impl RepoSession {
         })
     }
 
-    /* ---------- Interactive rebase plan ---------- */
+    /* ---------- 交互式 rebase 计划 ---------- */
 
-    /// Lists the commits that `git rebase -i <base>` would replay, oldest first.
+    /// 列出 `git rebase -i <base>` 会重放的提交，旧的在前
+    ///
+    /// # 参数
+    /// - `base`：基准提交哈希
+    ///
+    /// # 返回值
+    /// 计划条目列表，默认动作均为 pick
     pub fn rebase_plan(&self, base: &str) -> Result<Vec<crate::rebase::RebaseItem>, String> {
         let out = git(
             &self.root,
@@ -753,7 +836,14 @@ impl RepoSession {
         Ok(items)
     }
 
-    /// Unified diff of one file of a commit (its first parent for non-root commits).
+    /// 读取某提交中单个文件的统一差异
+    ///
+    /// # 参数
+    /// - `details`：提交详情或合成比较详情
+    /// - `change`：变更文件
+    ///
+    /// # 返回值
+    /// 差异文本，比较键直接对两端提交做 diff，未提交键与 HEAD 或空树比较并回退到未跟踪文件差异
     pub fn file_diff(&self, details: &CommitDetails, change: &FileChange) -> String {
         let path = display_path(change);
         if let Some((base, target)) = compare_parts(&details.hash) {
@@ -791,7 +881,7 @@ impl RepoSession {
             args.push(parent.as_str());
             args.push(details.hash.as_str());
         } else {
-            // Root commit: diff against the empty tree via `show`.
+            // 根提交：通过 show 与空树比较
             args = vec!["show", "--format=", "--no-color", "--no-ext-diff", details.hash.as_str()];
         }
         args.push("--");
@@ -809,6 +899,13 @@ struct RefsRead {
     remote_names: Vec<String>,
 }
 
+/// 把 git 状态字母映射为界面显示的英文状态词
+///
+/// # 参数
+/// - `letter`：状态字母（A、M、D、R、C、T 等）
+///
+/// # 返回值
+/// 状态词
 fn status_word(letter: char) -> &'static str {
     match letter {
         'A' => "added",
@@ -821,6 +918,13 @@ fn status_word(letter: char) -> &'static str {
     }
 }
 
+/// 解析 git diff --name-status -z 输出
+///
+/// # 参数
+/// - `out`：以 NUL 分隔的输出文本
+///
+/// # 返回值
+/// 变更文件列表，复制记录按新增处理
 fn parse_name_status(out: &str) -> Vec<FileChange> {
     let mut changes = Vec::new();
     let mut tokens = out.split('\0');
@@ -861,6 +965,13 @@ fn parse_name_status(out: &str) -> Vec<FileChange> {
 
 type Numstat = HashMap<String, (Option<u32>, Option<u32>)>;
 
+/// 解析 git diff --numstat -z 输出
+///
+/// # 参数
+/// - `out`：以 NUL 分隔的输出文本
+///
+/// # 返回值
+/// 新路径到 (新增行数, 删除行数) 的映射，二进制文件的计数为 None
 fn parse_numstat(out: &str) -> Numstat {
     let mut map = HashMap::new();
     let mut tokens = out.split('\0');
@@ -877,7 +988,7 @@ fn parse_numstat(out: &str) -> Numstat {
             del.parse::<u32>().ok(),
         );
         if path.is_empty() {
-            // Rename/copy: the next two NUL tokens are the old and new paths.
+            // 重命名或复制：接下来两个 NUL 分隔词是旧路径与新路径
             let _old = tokens.next();
             let new = tokens.next().unwrap_or("");
             if !new.is_empty() {
@@ -890,8 +1001,15 @@ fn parse_numstat(out: &str) -> Numstat {
     map
 }
 
-/* ---------- git command helpers ---------- */
+/* ---------- git 命令辅助函数 ---------- */
 
+/// 通过 git rev-parse --show-toplevel 定位仓库工作区根目录
+///
+/// # 参数
+/// - `path`：任意目录路径
+///
+/// # 返回值
+/// 仓库根目录，失败返回中文错误
 fn discover_root(path: &Path) -> Result<PathBuf, String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(path).args(["rev-parse", "--show-toplevel"]);
@@ -919,13 +1037,27 @@ fn discover_root(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Run a git command in `root`; returns raw stdout on success, the best error text on failure.
+/// 在指定目录执行 git 命令
+///
+/// # 参数
+/// - `root`：仓库工作区根目录
+/// - `args`：git 子命令与参数
+///
+/// # 返回值
+/// 成功返回标准输出，失败返回错误文本
 pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     git_env(root, args, &[])
 }
 
-/// Like `git`, but with additional environment variables (e.g. `GIT_SSH_COMMAND`,
-/// `GIT_SEQUENCE_EDITOR`, `GIT_EDITOR`).
+/// 执行 git 命令并附加环境变量（如 GIT_SSH_COMMAND、GIT_SEQUENCE_EDITOR、GIT_EDITOR）
+///
+/// # 参数
+/// - `root`：仓库工作区根目录
+/// - `args`：git 子命令与参数
+/// - `envs`：要附加的环境变量键值对
+///
+/// # 返回值
+/// 成功返回标准输出，失败返回错误文本
 pub fn git_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
     let mut command = Command::new("git");
     command
@@ -943,7 +1075,7 @@ pub fn git_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Stri
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: don't flash a console window for every git invocation.
+        // CREATE_NO_WINDOW：避免每次调用 git 都闪出控制台窗口
         command.creation_flags(0x0800_0000);
     }
     let output = command
@@ -967,6 +1099,10 @@ pub fn git_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Stri
     }
 }
 
+/// 取当前 Unix 时间戳
+///
+/// # 返回值
+/// 秒级时间戳
 pub fn now_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -974,11 +1110,25 @@ pub fn now_seconds() -> i64 {
         .unwrap_or(0)
 }
 
+/// 通过前 8000 字节是否含 NUL 判断内容是否为二进制
+///
+/// # 参数
+/// - `bytes`：文件字节
+///
+/// # 返回值
+/// 含 NUL 时返回 true
 fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8000).any(|&b| b == 0)
 }
 
-/// Build a unified diff for an untracked file by reading it from disk (capped at 400 KiB).
+/// 读取磁盘上的未跟踪文件并生成统一差异文本
+///
+/// # 参数
+/// - `root`：仓库工作区根目录
+/// - `path`：相对仓库根目录的文件路径
+///
+/// # 返回值
+/// 差异文本，最多读取前 400 KiB，二进制文件返回提示文本
 pub fn untracked_diff(root: &Path, path: &str) -> String {
     let full = root.join(path);
     let Ok(bytes) = std::fs::read(&full) else {
@@ -1006,6 +1156,13 @@ pub fn untracked_diff(root: &Path, path: &str) -> String {
     out
 }
 
+/// 取文件变更的显示路径，新路径为空时退回旧路径
+///
+/// # 参数
+/// - `change`：文件变更
+///
+/// # 返回值
+/// 用于显示的路径
 pub fn display_path(change: &FileChange) -> &str {
     if change.new_path.is_empty() {
         &change.old_path
@@ -1014,7 +1171,14 @@ pub fn display_path(change: &FileChange) -> &str {
     }
 }
 
-/// Remote-tracking branch short local name: `origin/feature/x` → `feature/x`.
+/// 把远程跟踪分支短名转换为本地分支名，如 origin/feature/x 转为 feature/x
+///
+/// # 参数
+/// - `remote_branch`：远程跟踪分支短名
+/// - `remotes`：已知远程名列表
+///
+/// # 返回值
+/// 本地分支名，无法匹配时去掉第一段前缀
 pub fn local_name_of_remote(remote_branch: &str, remotes: &[String]) -> String {
     for remote in remotes {
         if let Some(rest) = remote_branch.strip_prefix(remote.as_str()) {
