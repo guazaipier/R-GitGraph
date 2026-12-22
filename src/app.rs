@@ -3613,6 +3613,21 @@ impl Workspace {
         }
     }
 
+    /// 绘制顶部菜单栏面板，位于仓库标签栏之上
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `ctx`：egui 上下文
+    fn menu_bar_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        egui::Panel::top(Id::new("ggs_menu_bar"))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_ROOT)
+                    .inner_margin(Margin::symmetric(6, 2)),
+            )
+            .show(ui, |ui| self.menu_bar(ui, ctx));
+    }
+
     /// 绘制顶部菜单栏
     ///
     /// # 参数
@@ -5548,14 +5563,6 @@ impl Workspace {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
-        egui::Panel::top(Id::new("ggs_menu_bar"))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::BG_ROOT)
-                    .inner_margin(Margin::symmetric(6, 2)),
-            )
-            .show(ui, |ui| self.menu_bar(ui, &ctx));
-
         egui::Panel::top(Id::new("ggs_toolbar"))
             .frame(
                 egui::Frame::NONE
@@ -6206,7 +6213,7 @@ fn paint_repo_add_button(ui: &mut Ui) -> bool {
 }
 
 impl eframe::App for GitGraphApp {
-    /// 每帧更新界面：轮询全部工作区并绘制仓库标签栏与当前仓库
+    /// 每帧更新界面：轮询全部工作区，依次绘制菜单栏、仓库标签栏与当前仓库
     ///
     /// # 参数
     /// - `ui`：当前界面
@@ -6221,7 +6228,6 @@ impl eframe::App for GitGraphApp {
         if self.workspaces.iter().any(|ws| ws.busy.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        self.repo_tab_bar(ui, &ctx);
         if self.workspaces.is_empty() {
             return;
         }
@@ -6231,6 +6237,11 @@ impl eframe::App for GitGraphApp {
         let active = self.active;
         self.inject_shared(active);
         let key = self.workspaces[active].ui_key;
+        // 菜单栏在仓库标签栏之上，先绘制以占据窗口最顶部
+        ui.push_id(("ggs_workspace_menu", key), |ui| {
+            self.workspaces[active].menu_bar_panel(ui, &ctx);
+        });
+        self.repo_tab_bar(ui, &ctx);
         ui.push_id(("ggs_workspace", key), |ui| {
             self.workspaces[active].ui(ui, frame);
         });
