@@ -50,6 +50,8 @@ pub const DIFF_DEL_BG: Color32 = Color32::from_rgb(0x3d, 0x22, 0x25);
 pub const DIFF_HUNK_FG: Color32 = Color32::from_rgb(0x7a, 0xb4, 0xe8);
 pub const DIFF_HUNK_BG: Color32 = Color32::from_rgb(0x1f, 0x2a, 0x3a);
 pub const DIFF_META_FG: Color32 = Color32::from_rgb(0x88, 0x91, 0xa1);
+/// Filler cell in the side-by-side view where one side has no corresponding line.
+pub const DIFF_EMPTY_BG: Color32 = Color32::from_rgb(0x18, 0x1a, 0x1f);
 
 pub fn graph_colour(index: usize) -> Color32 {
     GRAPH_PALETTE[index % GRAPH_PALETTE.len()]

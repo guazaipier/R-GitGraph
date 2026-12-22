@@ -12,6 +12,7 @@ use egui::{
     RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 
+use crate::diff::{self, parse_diff, DiffKind, DiffLine, SideRow, MAX_DIFF_LINES};
 use crate::format;
 use crate::graph_view::{self, fit_text, GraphAction, ResetKind};
 use crate::repo::{self, CommitDetails, RepoSession, UNCOMMITTED};
@@ -327,6 +328,8 @@ struct FileDiffSection {
     index: usize,
     change: repo::FileChange,
     lines: Vec<DiffLine>,
+    /// Aligned old | new rows for the side-by-side presentation of this file.
+    side: Vec<SideRow>,
     note: Option<String>,
 }
 
@@ -334,6 +337,8 @@ struct FileDiffSection {
 enum AllRow {
     Header(usize),
     Line { section: usize, line: usize },
+    /// One aligned old | new row in side-by-side mode.
+    SideLine { section: usize, row: usize },
     Note(usize),
     Truncated(usize),
 }
@@ -341,134 +346,7 @@ enum AllRow {
 struct AllDiff {
     sections: Vec<FileDiffSection>,
     rows: Vec<AllRow>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiffKind {
-    Add,
-    Del,
-    Hunk,
-    Meta,
-    Context,
-}
-
-struct DiffLine {
-    kind: DiffKind,
-    old_no: Option<u32>,
-    new_no: Option<u32>,
-    text: String,
-}
-
-const MAX_DIFF_LINES: usize = 6000;
-
-fn parse_hunk_header(line: &str) -> (u32, u32) {
-    // "@@ -12,5 +14,7 @@ optional context"
-    let mut old_start = 1u32;
-    let mut new_start = 1u32;
-    for token in line.split_whitespace() {
-        if let Some(rest) = token.strip_prefix('-') {
-            old_start = rest
-                .split(',')
-                .next()
-                .and_then(|n| n.parse::<u32>().ok())
-                .unwrap_or(1);
-        } else if let Some(rest) = token.strip_prefix('+') {
-            new_start = rest
-                .split(',')
-                .next()
-                .and_then(|n| n.parse::<u32>().ok())
-                .unwrap_or(1);
-        }
-    }
-    (old_start, new_start)
-}
-
-fn parse_diff(text: &str) -> Vec<DiffLine> {
-    let mut lines: Vec<DiffLine> = Vec::new();
-    let mut old_no = 0u32;
-    let mut new_no = 0u32;
-    let mut in_hunk = false;
-    let mut truncated = false;
-    for raw in text.lines() {
-        if lines.len() >= MAX_DIFF_LINES {
-            truncated = true;
-            break;
-        }
-        let cleaned: String = raw
-            .replace('\t', "    ")
-            .chars()
-            .filter(|c| *c == '\n' || !c.is_control())
-            .take(1200)
-            .collect();
-        if cleaned.starts_with("@@") {
-            let (o, n) = parse_hunk_header(&cleaned);
-            old_no = o;
-            new_no = n;
-            in_hunk = true;
-            lines.push(DiffLine {
-                kind: DiffKind::Hunk,
-                old_no: None,
-                new_no: None,
-                text: cleaned,
-            });
-            continue;
-        }
-        if !in_hunk {
-            if cleaned.trim().is_empty() && lines.is_empty() {
-                continue;
-            }
-            lines.push(DiffLine {
-                kind: DiffKind::Meta,
-                old_no: None,
-                new_no: None,
-                text: cleaned,
-            });
-            continue;
-        }
-        if let Some(rest) = cleaned.strip_prefix('+') {
-            lines.push(DiffLine {
-                kind: DiffKind::Add,
-                old_no: None,
-                new_no: Some(new_no),
-                text: rest.to_string(),
-            });
-            new_no += 1;
-        } else if let Some(rest) = cleaned.strip_prefix('-') {
-            lines.push(DiffLine {
-                kind: DiffKind::Del,
-                old_no: Some(old_no),
-                new_no: None,
-                text: rest.to_string(),
-            });
-            old_no += 1;
-        } else if cleaned.starts_with('\\') {
-            lines.push(DiffLine {
-                kind: DiffKind::Meta,
-                old_no: None,
-                new_no: None,
-                text: cleaned,
-            });
-        } else {
-            let content = cleaned.strip_prefix(' ').unwrap_or(&cleaned).to_string();
-            lines.push(DiffLine {
-                kind: DiffKind::Context,
-                old_no: Some(old_no),
-                new_no: Some(new_no),
-                text: content,
-            });
-            old_no += 1;
-            new_no += 1;
-        }
-    }
-    if truncated {
-        lines.push(DiffLine {
-            kind: DiffKind::Meta,
-            old_no: None,
-            new_no: None,
-            text: format!("… （差异过长，仅显示前 {MAX_DIFF_LINES} 行）"),
-        });
-    }
-    lines
+    side_rows: Vec<AllRow>,
 }
 
 /* ============================================================================================
@@ -481,6 +359,8 @@ struct Config {
     recent: Vec<String>,
     #[serde(default = "default_true")]
     show_details: bool,
+    #[serde(default)]
+    side_by_side: bool,
 }
 
 fn default_true() -> bool {
@@ -516,8 +396,11 @@ pub struct GitGraphApp {
     details_key: Option<String>,
     selected_file: Option<usize>,
     diff_cache: Option<(String, Vec<DiffLine>)>,
+    /// Side-by-side rows aligned from `diff_cache` (single-file mode).
+    side_cache: Option<(String, Vec<SideRow>)>,
     all_diff_cache: Option<(String, AllDiff)>,
     diff_mode: DiffMode,
+    side_by_side: bool,
     show_details: bool,
     reload_counter: u64,
     commit_message: String,
@@ -539,6 +422,7 @@ impl GitGraphApp {
             .and_then(|text| serde_json::from_str::<Config>(&text).ok());
         let recent = config.as_ref().map(|c| c.recent.clone()).unwrap_or_default();
         let show_details = config.as_ref().map(|c| c.show_details).unwrap_or(true);
+        let side_by_side = config.as_ref().map(|c| c.side_by_side).unwrap_or(false);
         let mut app = GitGraphApp {
             session: None,
             selected: None,
@@ -550,8 +434,10 @@ impl GitGraphApp {
             details_key: None,
             selected_file: None,
             diff_cache: None,
+            side_cache: None,
             all_diff_cache: None,
             diff_mode: DiffMode::All,
+            side_by_side,
             show_details,
             reload_counter: 0,
             commit_message: String::new(),
@@ -593,6 +479,7 @@ impl GitGraphApp {
         let config = Config {
             recent: self.recent.clone(),
             show_details: self.show_details,
+            side_by_side: self.side_by_side,
         };
         if let Ok(text) = serde_json::to_string_pretty(&config) {
             let _ = std::fs::write(path, text);
@@ -630,6 +517,7 @@ impl GitGraphApp {
                 self.details_key = None;
                 self.selected_file = None;
                 self.diff_cache = None;
+                self.side_cache = None;
                 self.all_diff_cache = None;
                 self.commit_message.clear();
                 self.amend = false;
@@ -717,6 +605,7 @@ impl GitGraphApp {
         self.details = loaded;
         self.details_key = Some(key);
         self.diff_cache = None;
+        self.side_cache = None;
         self.all_diff_cache = None;
     }
 
@@ -888,6 +777,28 @@ impl GitGraphApp {
             session.file_diff(details, change)
         };
         self.diff_cache = Some((key, parse_diff(&text)));
+    }
+
+    /// Aligns the cached single-file diff into old | new rows for side-by-side display.
+    fn ensure_side_diff(&mut self) {
+        if !self.side_by_side {
+            return;
+        }
+        let key = match &self.diff_cache {
+            Some((key, _)) => key.clone(),
+            None => return,
+        };
+        if self
+            .side_cache
+            .as_ref()
+            .map(|(cached, _)| cached == &key)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some((_, lines)) = &self.diff_cache else { return };
+        let rows = diff::build_side_rows(lines);
+        self.side_cache = Some((key, rows));
     }
 
     /// Builds the combined diff for every changed file of the selected commit / working tree.
@@ -1957,6 +1868,14 @@ impl GitGraphApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
+                            .selectable_label(self.side_by_side, "并排")
+                            .on_hover_text("并排显示：左列旧版本，右列新版本")
+                            .clicked()
+                        {
+                            self.side_by_side = !self.side_by_side;
+                            self.save_config();
+                        }
+                        if ui
                             .selectable_label(self.diff_mode == DiffMode::Single, "单文件")
                             .on_hover_text("先在上方列表中选择文件，再查看它的差异")
                             .clicked()
@@ -1996,7 +1915,15 @@ impl GitGraphApp {
                     );
                 });
             } else if let Some((_, diff)) = &self.all_diff_cache {
-                render_all_diffs(ui, diff, &statuses, uncommitted, idle, &mut acts);
+                render_all_diffs(
+                    ui,
+                    diff,
+                    &statuses,
+                    uncommitted,
+                    idle,
+                    self.side_by_side,
+                    &mut acts,
+                );
             }
         } else {
         let file_row_h = 24.0;
@@ -2209,6 +2136,11 @@ impl GitGraphApp {
                 };
                 ui.label(RichText::new(text).size(12.0).color(theme::FG_MUTED));
             });
+        } else if self.side_by_side {
+            self.ensure_side_diff();
+            if let Some((_, rows)) = &self.side_cache {
+                render_diff_side(ui, rows);
+            }
         } else if let Some((_, lines)) = &self.diff_cache {
             render_diff(ui, lines);
         }
@@ -2975,6 +2907,7 @@ fn build_all_diff(session: &RepoSession, details: &CommitDetails) -> AllDiff {
 
     let mut sections: Vec<FileDiffSection> = Vec::new();
     let mut rows: Vec<AllRow> = Vec::new();
+    let mut side_rows: Vec<AllRow> = Vec::new();
     let mut budget = MAX_DIFF_LINES;
     let mut processed = 0usize;
     for (index, change) in details.file_changes.iter().enumerate() {
@@ -2998,27 +2931,42 @@ fn build_all_diff(session: &RepoSession, details: &CommitDetails) -> AllDiff {
         budget = budget.saturating_sub(lines.len());
         let section_index = sections.len();
         rows.push(AllRow::Header(section_index));
+        side_rows.push(AllRow::Header(section_index));
         for line in 0..lines.len() {
             rows.push(AllRow::Line {
                 section: section_index,
                 line,
             });
         }
+        let side = diff::build_side_rows(&lines);
+        for row in 0..side.len() {
+            side_rows.push(AllRow::SideLine {
+                section: section_index,
+                row,
+            });
+        }
         if note.is_some() {
             rows.push(AllRow::Note(section_index));
+            side_rows.push(AllRow::Note(section_index));
         }
         sections.push(FileDiffSection {
             index,
             change: change.clone(),
             lines,
+            side,
             note,
         });
     }
     let hidden = details.file_changes.len().saturating_sub(processed);
     if hidden > 0 {
         rows.push(AllRow::Truncated(hidden));
+        side_rows.push(AllRow::Truncated(hidden));
     }
-    AllDiff { sections, rows }
+    AllDiff {
+        sections,
+        rows,
+        side_rows,
+    }
 }
 
 fn paint_diff_line(
@@ -3079,6 +3027,153 @@ fn paint_diff_line(
     }
 }
 
+/// Paints one side-by-side row: two independently coloured columns split by a thin divider.
+fn paint_side_row(
+    painter: &egui::Painter,
+    rect: Rect,
+    row: &SideRow,
+    font: &FontId,
+    gutter_font: &FontId,
+    gutter_w: f32,
+) {
+    match row {
+        SideRow::Span(line) => {
+            let (fg, bg) = match line.kind {
+                DiffKind::Hunk => (theme::DIFF_HUNK_FG, Some(theme::DIFF_HUNK_BG)),
+                DiffKind::Meta => (theme::DIFF_META_FG, None),
+                DiffKind::Add => (theme::DIFF_ADD_FG, Some(theme::DIFF_ADD_BG)),
+                DiffKind::Del => (theme::DIFF_DEL_FG, Some(theme::DIFF_DEL_BG)),
+                DiffKind::Context => (theme::FG_PRIMARY, None),
+            };
+            if let Some(bg) = bg {
+                painter.rect_filled(rect, 0, bg);
+            }
+            let galley = fit_text(
+                painter,
+                &line.text,
+                font.clone(),
+                fg,
+                (rect.width() - 20.0).max(40.0),
+            );
+            painter.galley(
+                Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                fg,
+            );
+        }
+        SideRow::Pair { left, right } => {
+            let mid = rect.center().x;
+            let left_rect = Rect::from_min_max(rect.left_top(), Pos2::new(mid, rect.bottom()));
+            let right_rect = Rect::from_min_max(Pos2::new(mid, rect.top()), rect.right_bottom());
+            paint_side_cell(painter, left_rect, left.as_ref(), true, font, gutter_font, gutter_w);
+            paint_side_cell(painter, right_rect, right.as_ref(), false, font, gutter_font, gutter_w);
+            painter.line_segment(
+                [Pos2::new(mid, rect.top()), Pos2::new(mid, rect.bottom())],
+                Stroke::new(1.0, theme::BORDER),
+            );
+        }
+    }
+}
+
+fn paint_side_cell(
+    painter: &egui::Painter,
+    rect: Rect,
+    cell: Option<&crate::diff::SideCell>,
+    is_left: bool,
+    font: &FontId,
+    gutter_font: &FontId,
+    gutter_w: f32,
+) {
+    let Some(cell) = cell else {
+        painter.rect_filled(rect, 0, theme::DIFF_EMPTY_BG);
+        return;
+    };
+    let (fg, bg) = match cell.kind {
+        DiffKind::Del => (theme::DIFF_DEL_FG, Some(theme::DIFF_DEL_BG)),
+        DiffKind::Add => (theme::DIFF_ADD_FG, Some(theme::DIFF_ADD_BG)),
+        _ => (theme::FG_PRIMARY, None),
+    };
+    if let Some(bg) = bg {
+        painter.rect_filled(rect, 0, bg);
+    }
+    let number = if is_left { cell.old_no } else { cell.new_no };
+    if let Some(n) = number {
+        painter.text(
+            Pos2::new(rect.left() + 24.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            n.to_string(),
+            gutter_font.clone(),
+            theme::FG_MUTED,
+        );
+    }
+    let text_x = rect.left() + gutter_w + 2.0;
+    if !cell.text.is_empty() && text_x < rect.right() - 6.0 {
+        let galley = fit_text(
+            painter,
+            &cell.text,
+            font.clone(),
+            fg,
+            (rect.right() - text_x - 6.0).max(10.0),
+        );
+        painter.galley(
+            Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+}
+
+fn paint_side_header(ui: &mut Ui, old_label: &str, new_label: &str) {
+    let width = ui.available_width().max(280.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, 0, theme::BG_ROOT);
+    let mid = rect.center().x;
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        old_label,
+        FontId::new(11.0, FontFamily::Proportional),
+        theme::FG_MUTED,
+    );
+    painter.text(
+        Pos2::new(mid + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        new_label,
+        FontId::new(11.0, FontFamily::Proportional),
+        theme::FG_MUTED,
+    );
+    painter.line_segment(
+        [Pos2::new(mid, rect.top()), Pos2::new(mid, rect.bottom())],
+        Stroke::new(1.0, theme::BORDER),
+    );
+    painter.line_segment(
+        [Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.right(), rect.bottom())],
+        Stroke::new(1.0, theme::BORDER_SOFT),
+    );
+}
+
+fn render_diff_side(ui: &mut Ui, rows: &[SideRow]) {
+    const ROW_H: f32 = 20.0;
+    const GUTTER: f32 = 22.0;
+    let gutter_w = GUTTER * 2.0 + 4.0;
+    paint_side_header(ui, "旧版本", "新版本");
+    ScrollArea::vertical()
+        .id_salt("diff_side_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let width = ui.available_width().max(280.0);
+            let painter = ui.painter().clone();
+            let font = FontId::new(12.0, FontFamily::Monospace);
+            let gutter_font = FontId::new(10.5, FontFamily::Monospace);
+            for index in range {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
+                paint_side_row(&painter, rect, &rows[index], &font, &gutter_font, gutter_w);
+            }
+        });
+}
+
 fn render_diff(ui: &mut Ui, lines: &[DiffLine]) {
     const ROW_H: f32 = 18.0;
     const GUTTER: f32 = 22.0;
@@ -3109,22 +3204,31 @@ fn render_all_diffs(
     statuses: &[repo::ScmChange],
     uncommitted: bool,
     idle: bool,
+    side_by_side: bool,
     acts: &mut Vec<DetailAction>,
 ) {
     const ROW_H: f32 = 20.0;
     const GUTTER: f32 = 22.0;
     let gutter_w = GUTTER * 2.0 + 4.0;
+    let rows = if side_by_side {
+        &diff.side_rows
+    } else {
+        &diff.rows
+    };
+    if side_by_side {
+        paint_side_header(ui, "旧版本", "新版本");
+    }
     ScrollArea::vertical()
         .id_salt("all_diff_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, ROW_H, diff.rows.len(), |ui, range| {
+        .show_rows(ui, ROW_H, rows.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width().max(280.0);
             let painter = ui.painter().clone();
             let font = FontId::new(12.0, FontFamily::Monospace);
             let gutter_font = FontId::new(10.5, FontFamily::Monospace);
             for row_index in range {
-                match &diff.rows[row_index] {
+                match &rows[row_index] {
                     AllRow::Header(section_index) => {
                         let section = &diff.sections[*section_index];
                         let (rect, response) =
@@ -3297,6 +3401,12 @@ fn render_all_diffs(
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
                         paint_diff_line(&painter, rect, line_ref, &font, &gutter_font, gutter_w);
+                    }
+                    AllRow::SideLine { section, row } => {
+                        let row_ref = &diff.sections[*section].side[*row];
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
+                        paint_side_row(&painter, rect, row_ref, &font, &gutter_font, gutter_w);
                     }
                     AllRow::Note(section_index) => {
                         let section = &diff.sections[*section_index];
