@@ -59,6 +59,8 @@ enum Op {
     AbortOperation(&'static str),
     /// 写入冲突文件的解决结果并暂存该文件
     ResolveFile { path: String, content: String },
+    /// 重写 HEAD 提交的提交信息（要求工作区干净）
+    AmendCommitMessage(String),
 }
 
 /// 取当前可执行文件路径，供 git 反向调用时作为编辑器命令
@@ -390,6 +392,15 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
                 .map_err(|e| format!("已写入 {path}，但暂存失败：{e}"))?;
             Ok(format!("已保存并暂存 {path}"))
         }
+        Op::AmendCommitMessage(message) => {
+            let message = message.trim();
+            if message.is_empty() {
+                return Err("提交信息不能为空".to_string());
+            }
+            git(root, &["commit", "--amend", "-m", message])
+                .map_err(|e| format!("更改提交信息失败：{e}"))?;
+            Ok("已更改提交信息".to_string())
+        }
     }
 }
 
@@ -455,6 +466,13 @@ enum Modal {
         base: String,
         base_subject: String,
         items: Vec<RebaseItem>,
+        error: String,
+    },
+    /// 更改某个提交的完整提交信息
+    CommitMessage {
+        hash: String,
+        short: String,
+        message: String,
         error: String,
     },
 }
@@ -911,6 +929,37 @@ pub struct GitGraphApp {
     about: bool,
     load_more: bool,
     conflict_editor: Option<ConflictUi>,
+}
+
+/// 为更改某个非 HEAD 提交的提交信息生成 rebase 计划
+///
+/// # 参数
+/// - `session`：当前仓库会话
+/// - `hash`：目标提交哈希
+/// - `message`：新的完整提交信息
+///
+/// # 返回值
+/// 成功返回基准提交与重放计划，目标不是当前分支上的普通提交时返回错误原因
+fn reword_plan_for(
+    session: &RepoSession,
+    hash: &str,
+    message: &str,
+) -> Result<(String, Vec<RebaseItem>), String> {
+    let Some(commit) = session.commits.iter().find(|commit| commit.hash == hash) else {
+        return Err("找不到该提交，请刷新仓库后重试".to_string());
+    };
+    if commit.parents.len() != 1 {
+        return Err("只能更改普通提交的信息：合并提交与根提交请使用交互式 rebase".to_string());
+    }
+    let base = commit.parents[0].clone();
+    let mut items = session.rebase_plan(&base)?;
+    let Some(item) = items.iter_mut().find(|item| item.hash == hash) else {
+        return Err("该提交不在当前分支上，暂不支持更改其提交信息".to_string());
+    };
+    item.action = RebaseAction::Reword;
+    item.message = message.to_string();
+    rebase::validate(&items)?;
+    Ok((base, items))
 }
 
 impl GitGraphApp {
@@ -1826,8 +1875,101 @@ impl GitGraphApp {
             }
             GraphAction::SetCompareBase(hash) => self.set_compare_base(hash),
             GraphAction::CompareWithBase(hash) => self.compare_with_base(hash),
+            GraphAction::EditCommitMessage(hash) => self.open_commit_message_modal(hash),
             GraphAction::InteractiveRebaseFrom(base) => self.open_rebase_modal(base),
         }
+    }
+
+    /// 打开更改提交信息弹窗并载入该提交的完整信息
+    ///
+    /// # 参数
+    /// - `hash`：要修改的提交哈希
+    fn open_commit_message_modal(&mut self, hash: String) {
+        if self.busy.is_some() {
+            self.set_toast("有操作正在执行，请稍候再试".to_string(), true);
+            return;
+        }
+        let outcome = {
+            let Some(session) = &self.session else { return };
+            if let Some(operation) = session.operation {
+                Err(format!(
+                    "当前有未完成的{}，请先继续或中止它",
+                    operation_label(operation).trim()
+                ))
+            } else if !session.status.is_empty() {
+                Err("工作区有未提交的更改：请先提交或暂存，再更改提交信息".to_string())
+            } else if session.head_commit.as_deref() == Some(hash.as_str()) {
+                session
+                    .commit_message(&hash)
+                    .map(|message| message.trim_end().to_string())
+                    .map_err(|error| format!("无法读取提交信息：{error}"))
+            } else {
+                match reword_plan_for(session, &hash, "") {
+                    Ok(_) => session
+                        .commit_message(&hash)
+                        .map(|message| message.trim_end().to_string())
+                        .map_err(|error| format!("无法读取提交信息：{error}")),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        match outcome {
+            Ok(message) => {
+                let short = format::short_hash(&hash);
+                self.modal = Some(Modal::CommitMessage {
+                    hash,
+                    short,
+                    message,
+                    error: String::new(),
+                });
+            }
+            Err(error) => self.set_toast(error, true),
+        }
+    }
+
+    /// 应用更改提交信息：HEAD 直接 amend，其余提交通过交互式 rebase 重写
+    ///
+    /// # 参数
+    /// - `hash`：目标提交哈希
+    /// - `message`：新的完整提交信息
+    /// - `ctx`：egui 上下文
+    ///
+    /// # 返回值
+    /// 已启动后台任务时返回 Ok，校验失败返回错误原因
+    fn apply_commit_message_edit(
+        &mut self,
+        hash: &str,
+        message: String,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        let message = message.trim().to_string();
+        if message.is_empty() {
+            return Err("提交信息不能为空".to_string());
+        }
+        if self.busy.is_some() {
+            return Err("有操作正在执行，请稍候再试".to_string());
+        }
+        let Some(session) = &self.session else {
+            return Err("尚未打开仓库".to_string());
+        };
+        if let Some(operation) = session.operation {
+            return Err(format!(
+                "当前有未完成的{}，请先继续或中止它",
+                operation_label(operation).trim()
+            ));
+        }
+        if !session.status.is_empty() {
+            return Err("工作区有未提交的更改：请先提交或暂存，再更改提交信息".to_string());
+        }
+        if session.head_commit.as_deref() == Some(hash) {
+            let op = Op::AmendCommitMessage(message);
+            self.start_op(op, "更改提交信息", ctx);
+            return Ok(());
+        }
+        let (base, items) = reword_plan_for(session, hash, &message)?;
+        let op = Op::InteractiveRebase { base, items };
+        self.start_op(op, "更改提交信息", ctx);
+        Ok(())
     }
 
     /// 打开交互式 rebase 计划弹窗
@@ -4826,6 +4968,82 @@ impl GitGraphApp {
                     });
                 }
             }
+            Modal::CommitMessage {
+                hash,
+                short,
+                mut message,
+                error,
+            } => {
+                let mut confirmed = false;
+                let mut cancelled = false;
+                let short_text = short.clone();
+                let error_text = error.clone();
+                let resp = egui::Modal::new(Id::new("ggs_commit_message")).show(ctx, |ui| {
+                    ui.set_min_width(520.0);
+                    ui.set_max_width(680.0);
+                    ui.label(
+                        RichText::new(format!("更改提交信息 {short_text}"))
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(
+                            "第一行是提交标题，空行之后是正文；保存后会重写该提交及其后代的哈希，文件内容保持不变",
+                        )
+                        .size(11.5)
+                        .color(theme::FG_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut message)
+                            .desired_rows(8)
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::new(12.5, FontFamily::Monospace)),
+                    );
+                    if !error_text.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&error_text).size(12.0).color(theme::RED));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancelled = true;
+                            ui.close();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("保存").color(Color32::WHITE))
+                                    .fill(theme::ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                            ui.close();
+                        }
+                    });
+                });
+                if confirmed {
+                    if let Err(message_error) =
+                        self.apply_commit_message_edit(&hash, message.clone(), ctx)
+                    {
+                        self.modal = Some(Modal::CommitMessage {
+                            hash,
+                            short,
+                            message,
+                            error: message_error,
+                        });
+                    }
+                } else if !(cancelled || resp.should_close()) {
+                    self.modal = Some(Modal::CommitMessage {
+                        hash,
+                        short,
+                        message,
+                        error,
+                    });
+                }
+            }
             Modal::Input {
                 title,
                 hint,
@@ -7779,6 +7997,81 @@ mod tests {
         assert!(list.contains("stash@{0}"));
         execute_op(&dir, Op::StashDrop("stash@{0}".into())).unwrap();
         assert!(repo::git(&dir, &["stash", "list"]).unwrap().trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证更改提交信息：HEAD 直接 amend 保留文件内容，非 HEAD 生成 reword 计划
+    #[test]
+    fn commit_message_editing_amends_head_and_builds_reword_plan() {
+        let dir = test_repo("message");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "first"]).unwrap();
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        repo::git(&dir, &["add", "b.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "second"]).unwrap();
+        std::fs::write(dir.join("c.txt"), "three\n").unwrap();
+        repo::git(&dir, &["add", "c.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "third"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "-b", "side"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "--allow-empty", "-m", "side work"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "main"]).unwrap();
+
+        let head_before = repo::git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let tree_before = repo::git(&dir, &["rev-parse", "HEAD^{tree}"]).unwrap().trim().to_string();
+        execute_op(
+            &dir,
+            Op::AmendCommitMessage("third subject\n\nthird body".into()),
+        )
+        .unwrap();
+        let head_after = repo::git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        assert_ne!(head_before, head_after);
+        assert_eq!(
+            repo::git(&dir, &["rev-parse", "HEAD^{tree}"]).unwrap().trim(),
+            tree_before
+        );
+        let message = repo::git(&dir, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(message.contains("third subject"));
+        assert!(message.contains("third body"));
+        assert!(execute_op(&dir, Op::AmendCommitMessage("   ".into())).is_err());
+
+        let session = RepoSession::open(&dir).unwrap();
+        let second = session
+            .commits
+            .iter()
+            .find(|commit| commit.message == "second")
+            .unwrap()
+            .hash
+            .clone();
+        let first = session
+            .commits
+            .iter()
+            .find(|commit| commit.message == "first")
+            .unwrap()
+            .hash
+            .clone();
+        let side = session
+            .commits
+            .iter()
+            .find(|commit| commit.message == "side work")
+            .unwrap()
+            .hash
+            .clone();
+        let head = session.head_commit.clone().unwrap();
+        let full = session.commit_message(&head).unwrap();
+        assert!(full.contains("third subject"));
+        assert!(full.contains("third body"));
+
+        let (base, items) = reword_plan_for(&session, &second, "second reworded\n\nbody").unwrap();
+        assert_eq!(base, first);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].hash, second);
+        assert_eq!(items[0].action, RebaseAction::Reword);
+        assert_eq!(items[0].message, "second reworded\n\nbody");
+        assert_eq!(items[1].hash, head);
+        assert_eq!(items[1].action, RebaseAction::Pick);
+        let error = reword_plan_for(&session, &side, "x").unwrap_err();
+        assert!(error.contains("不在当前分支"), "error was {error:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -36,6 +36,8 @@ pub enum GraphAction {
     SetCompareBase(String),
     /// 打开当前基准 A 与该提交的比较视图
     CompareWithBase(String),
+    /// 打开更改提交信息弹窗
+    EditCommitMessage(String),
     /// 打开该提交之后各提交的交互式 rebase 计划
     InteractiveRebaseFrom(String),
 }
@@ -568,6 +570,14 @@ pub fn show(
                     }
                 });
                 ui.separator();
+                if ui
+                    .button("更改提交信息…")
+                    .on_hover_text("修改此提交的完整提交信息：HEAD 直接 amend，其余提交用 rebase 重写")
+                    .clicked()
+                {
+                    actions.push(GraphAction::EditCommitMessage(hash.clone()));
+                    ui.close();
+                }
                 if ui
                     .button("交互式 rebase：重放此提交之后的提交…")
                     .on_hover_text("编辑（排序 / 改信息 / 合并 / 丢弃）此提交之后直到 HEAD 的提交")

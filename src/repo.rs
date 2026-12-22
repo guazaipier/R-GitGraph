@@ -611,6 +611,17 @@ impl RepoSession {
 
     /* ---------- 详情与差异 ---------- */
 
+    /// 读取一个提交的完整提交信息
+    ///
+    /// # 参数
+    /// - `hash`：提交哈希
+    ///
+    /// # 返回值
+    /// 完整提交信息，读取失败时返回错误文本
+    pub fn commit_message(&self, hash: &str) -> Result<String, String> {
+        git(&self.root, &["show", "-s", "--no-color", "--format=%B", hash])
+    }
+
     /// 读取某个视图键对应的提交详情：普通提交、未提交快照或合成比较
     ///
     /// # 参数
