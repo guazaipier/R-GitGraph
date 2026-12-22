@@ -422,8 +422,13 @@ enum DetailAction {
     Unstage(String),
     Discard { path: String, untracked: bool },
     SelectCommit(String),
-    SelectFile(usize),
+    /// Show the pinned "全部更改" overview page instead of a file tab.
+    ShowOverview,
+    /// Focus the tab of the file at this index (opening it when needed).
     OpenFile(usize),
+    CloseTab(usize),
+    CloseOtherTabs(usize),
+    CloseAllTabs,
     CopyHash,
     ResolveConflict(String),
 }
@@ -512,13 +517,84 @@ enum CredAction {
 }
 
 
-/// How the right-hand pane presents changed files.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiffMode {
-    /// Every file's diff rendered one after another in a single scroll view.
-    All,
-    /// The classic file list on top plus the selected file's diff below.
-    Single,
+/// One open file-diff tab in the right-hand panel (Sublime Merge style page tab).
+#[derive(Clone, Debug)]
+struct DetailTab {
+    /// Index into `CommitDetails::file_changes`.
+    index: usize,
+    /// `display_path` of the file, used as the tab identity across refreshes.
+    path: String,
+}
+
+/// Upper bound on the tabs opened automatically for one commit.
+const MAX_AUTO_TABS: usize = 48;
+
+/// Reconciles the open tabs with a freshly loaded file list.
+///
+/// With `same_commit` the user's open / closed / active choices are kept and tabs are only
+/// re-anchored by path; for a new commit every changed file is auto-opened (up to
+/// `MAX_AUTO_TABS`) and the first file becomes the active page.
+fn sync_detail_tabs(
+    tabs: &mut Vec<DetailTab>,
+    selected: &mut Option<usize>,
+    paths: &[String],
+    same_commit: bool,
+    previous_active: Option<&str>,
+) {
+    let index_of = |path: &str| paths.iter().position(|candidate| candidate == path);
+    let mut next: Vec<DetailTab> = Vec::new();
+    if same_commit {
+        for tab in tabs.iter() {
+            if let Some(index) = index_of(&tab.path) {
+                if !next.iter().any(|kept| kept.index == index) {
+                    next.push(DetailTab { index, path: paths[index].clone() });
+                }
+            }
+        }
+    } else {
+        for index in 0..paths.len().min(MAX_AUTO_TABS) {
+            next.push(DetailTab { index, path: paths[index].clone() });
+        }
+    }
+    *selected = match (same_commit, previous_active) {
+        (true, Some(path)) => next.iter().find(|tab| tab.path == path).map(|tab| tab.index),
+        (true, None) => None,
+        (false, _) => next.first().map(|tab| tab.index),
+    };
+    *tabs = next;
+}
+
+/// Opens the file at `index` in a new tab on the right when it has none, then focuses it.
+fn open_detail_tab(
+    tabs: &mut Vec<DetailTab>,
+    selected: &mut Option<usize>,
+    paths: &[String],
+    index: usize,
+) {
+    let Some(path) = paths.get(index) else { return };
+    if !tabs.iter().any(|tab| tab.index == index) {
+        tabs.push(DetailTab { index, path: path.clone() });
+    }
+    *selected = Some(index);
+}
+
+/// Closes the tab of `index`; if it was active the tab sliding into its slot takes over,
+/// otherwise the tab on the left, otherwise the overview page.
+fn close_detail_tab(tabs: &mut Vec<DetailTab>, selected: &mut Option<usize>, index: usize) {
+    let Some(position) = tabs.iter().position(|tab| tab.index == index) else { return };
+    tabs.remove(position);
+    if *selected == Some(index) {
+        let next = tabs
+            .get(position)
+            .or_else(|| position.checked_sub(1).and_then(|left| tabs.get(left)));
+        *selected = next.map(|tab| tab.index);
+    }
+}
+
+/// Keeps only the tab of `index` and makes it the active page.
+fn close_other_detail_tabs(tabs: &mut Vec<DetailTab>, selected: &mut Option<usize>, index: usize) {
+    tabs.retain(|tab| tab.index == index);
+    *selected = if tabs.is_empty() { None } else { Some(index) };
 }
 
 /// One file's parsed diff inside the combined ("全部文件") view.
@@ -605,7 +681,10 @@ pub struct GitGraphApp {
     /// Side-by-side rows aligned from `diff_cache` (single-file mode).
     side_cache: Option<(String, Vec<SideRow>)>,
     all_diff_cache: Option<(String, AllDiff)>,
-    diff_mode: DiffMode,
+    /// Open file tabs for the current commit / comparison, in tab-strip order.
+    tabs: Vec<DetailTab>,
+    /// Set when the active tab should be scrolled into view on the next frame.
+    reveal_tab: bool,
     side_by_side: bool,
     show_details: bool,
     /// Selected SSH key for fetch / pull / push (also persisted in the config file).
@@ -649,7 +728,8 @@ impl GitGraphApp {
             diff_cache: None,
             side_cache: None,
             all_diff_cache: None,
-            diff_mode: DiffMode::All,
+            tabs: Vec::new(),
+            reveal_tab: false,
             side_by_side,
             show_details,
             ssh_key,
@@ -738,6 +818,8 @@ impl GitGraphApp {
                 self.diff_cache = None;
                 self.side_cache = None;
                 self.all_diff_cache = None;
+                self.tabs.clear();
+                self.reveal_tab = false;
                 self.commit_message.clear();
                 self.amend = false;
                 self.modal = None;
@@ -793,6 +875,8 @@ impl GitGraphApp {
         if self.session.is_none() {
             self.details = None;
             self.details_key = None;
+            self.tabs.clear();
+            self.selected_file = None;
             return;
         }
         if let Some((base, target)) = self.compare.clone() {
@@ -806,16 +890,8 @@ impl GitGraphApp {
                 .and_then(|session| session.compare_details(&base, &target).ok());
             match loaded {
                 Some(details) => {
-                    let keep = self.selected_file;
-                    self.selected_file = match keep {
-                        Some(index) if index < details.file_changes.len() => Some(index),
-                        _ => (!details.file_changes.is_empty()).then_some(0),
-                    };
-                    self.details = Some(details);
-                    self.details_key = Some(key);
-                    self.diff_cache = None;
-                    self.side_cache = None;
-                    self.all_diff_cache = None;
+                    let previous = self.previous_details_hash();
+                    self.install_details(Some(details), key, previous);
                     return;
                 }
                 None => {
@@ -834,7 +910,8 @@ impl GitGraphApp {
             }
         }
         let Some(hash) = self.selected.clone() else {
-            self.details = None;
+            let previous = self.previous_details_hash();
+            self.install_details(None, String::new(), previous);
             self.details_key = None;
             return;
         };
@@ -852,19 +929,60 @@ impl GitGraphApp {
                 true,
             );
         }
-        let keep = self.selected_file;
-        self.selected_file = match &loaded {
-            Some(details) => match keep {
-                Some(index) if index < details.file_changes.len() => Some(index),
-                _ => (!details.file_changes.is_empty()).then_some(0),
-            },
-            None => None,
+        let previous = self.previous_details_hash();
+        self.install_details(loaded, key, previous);
+    }
+
+    fn previous_details_hash(&self) -> Option<String> {
+        self.details.as_ref().map(|details| details.hash.clone())
+    }
+
+    /// Installs freshly loaded details and reconciles the right-hand page tabs.
+    ///
+    /// Refreshing the same commit keeps the user's tabs and active page; switching to another
+    /// commit, comparison or working-tree snapshot auto-opens that change set's files as tabs.
+    fn install_details(
+        &mut self,
+        details: Option<CommitDetails>,
+        key: String,
+        previous_hash: Option<String>,
+    ) {
+        let previous_active: Option<String> = match (&self.details, self.selected_file) {
+            (Some(old), Some(index)) => old
+                .file_changes
+                .get(index)
+                .map(|change| repo::display_path(change).to_string()),
+            _ => None,
         };
-        self.details = loaded;
+        let same_commit = match (&details, &previous_hash) {
+            (Some(new), Some(old)) => new.hash == *old,
+            _ => false,
+        };
+        if !same_commit {
+            self.diff_cache = None;
+            self.side_cache = None;
+            self.all_diff_cache = None;
+        }
+        let paths: Vec<String> = details
+            .as_ref()
+            .map(|details| {
+                details
+                    .file_changes
+                    .iter()
+                    .map(|change| repo::display_path(change).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        sync_detail_tabs(
+            &mut self.tabs,
+            &mut self.selected_file,
+            &paths,
+            same_commit,
+            previous_active.as_deref(),
+        );
+        self.details = details;
         self.details_key = Some(key);
-        self.diff_cache = None;
-        self.side_cache = None;
-        self.all_diff_cache = None;
+        self.reveal_tab = true;
     }
 
     fn reload_repo(&mut self) {
@@ -921,9 +1039,13 @@ impl GitGraphApp {
 
     fn select_commit(&mut self, hash: &str, scroll: bool) {
         // Clicking a commit leaves the comparison view and shows that commit's own details.
+        // Re-selecting the commit that is already shown keeps its open tabs and active page.
+        let same_as_current = self.compare.is_none() && self.selected.as_deref() == Some(hash);
         self.compare = None;
         self.selected = Some(hash.to_string());
-        self.selected_file = None;
+        if !same_as_current {
+            self.selected_file = None;
+        }
         self.details_key = None;
         // Selecting a commit / branch / uncommitted row opens the right-hand file drawer
         // (it can still be collapsed manually to give the graph the whole window).
@@ -3250,10 +3372,6 @@ impl GitGraphApp {
             return;
         }
         self.operation_banner(ui, ctx);
-        match self.diff_mode {
-            DiffMode::All => self.ensure_all_diff(),
-            DiffMode::Single => self.ensure_diff(),
-        }
         let Some(details) = self.details.clone() else {
             ui.add_space(50.0);
             ui.vertical_centered(|ui| {
@@ -3501,7 +3619,7 @@ impl GitGraphApp {
 
         ui.separator();
 
-        // ---- changed files ----
+        // ---- changed files: info row, page tabs, active page ----
         let total_add: u32 = details
             .file_changes
             .iter()
@@ -3512,7 +3630,6 @@ impl GitGraphApp {
             .iter()
             .filter_map(|c| c.deletions)
             .sum();
-        let selected_file = self.selected_file;
         let idle = self.busy.is_none();
         // For the synthetic "uncommitted" row, `file_changes[i]` mirrors `session.status[i]`,
         // which carries the staged/unstaged halves needed by the staging buttons.
@@ -3555,25 +3672,37 @@ impl GitGraphApp {
                             self.side_by_side = !self.side_by_side;
                             self.save_config();
                         }
-                        if ui
-                            .selectable_label(self.diff_mode == DiffMode::Single, "单文件")
-                            .on_hover_text("先在上方列表中选择文件，再查看它的差异")
-                            .clicked()
-                        {
-                            self.diff_mode = DiffMode::Single;
-                        }
-                        if ui
-                            .selectable_label(self.diff_mode == DiffMode::All, "全部文件")
-                            .on_hover_text("在一个滚动视图里依次展开所有更改文件的差异")
-                            .clicked()
-                        {
-                            self.diff_mode = DiffMode::All;
-                        }
                     });
                 });
             });
 
-        if self.diff_mode == DiffMode::All {
+        let paths: Vec<String> = details
+            .file_changes
+            .iter()
+            .map(|change| repo::display_path(change).to_string())
+            .collect();
+        // A file page is shown only while its tab is open; anything else falls back to the overview.
+        let active_file = self.selected_file.filter(|index| {
+            *index < paths.len() && self.tabs.iter().any(|tab| tab.index == *index)
+        });
+
+        if !details.file_changes.is_empty() {
+            let reveal = std::mem::take(&mut self.reveal_tab);
+            self.detail_tab_bar(
+                ui,
+                &details,
+                &statuses,
+                uncommitted,
+                active_file,
+                reveal,
+                &mut acts,
+            );
+        }
+
+        if let Some(index) = active_file {
+            self.render_file_page(ui, &details, index, &statuses, uncommitted, idle, &mut acts);
+        } else {
+            // ---- overview page: every changed file's diff stacked in one scroll view ----
             self.ensure_all_diff();
             let ready = self
                 .all_diff_cache
@@ -3594,237 +3723,34 @@ impl GitGraphApp {
                             .color(theme::FG_MUTED),
                     );
                 });
-            } else if let Some((_, diff)) = &self.all_diff_cache {
-                render_all_diffs(
-                    ui,
-                    diff,
-                    &statuses,
-                    uncommitted,
-                    idle,
-                    self.side_by_side,
-                    &mut acts,
-                );
-            }
-        } else {
-        let file_row_h = 24.0;
-        let list_h = (details.file_changes.len() as f32 * file_row_h + 2.0).clamp(26.0, 200.0);
-        ScrollArea::vertical()
-            .id_salt("files_scroll")
-            .max_height(list_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (index, change) in details.file_changes.iter().enumerate() {
-                    let width = ui.available_width();
-                    let (rect, response) =
-                        ui.allocate_exact_size(Vec2::new(width, file_row_h), Sense::click());
-                    let painter = ui.painter().clone();
-                    let is_selected = selected_file == Some(index);
-                    if is_selected {
-                        painter.rect_filled(rect, 0, theme::BG_SELECTED);
-                    } else if response.hovered() {
-                        painter.rect_filled(rect, 0, theme::BG_HOVER);
-                    }
-
-                    // Reserve space for staging buttons on uncommitted rows.
-                    let scm = statuses.get(index);
-                    let can_stage = scm
-                        .map(|c| c.untracked || c.conflicted || c.unstaged.is_some() || c.staged.is_none())
-                        .unwrap_or(false);
-                    let can_unstage = scm.map(|c| c.staged.is_some()).unwrap_or(false);
-                    let file_path = repo::display_path(change).to_string();
-                    let mut right = rect.right() - 8.0;
-                    let mut stats_right = right;
-                    if uncommitted {
-                        if can_unstage {
-                            let btn = Rect::from_min_size(
-                                Pos2::new(right - 42.0, rect.center().y - 8.5),
-                                Vec2::new(42.0, 17.0),
-                            );
-                            right -= 46.0;
-                            if paint_mini_button(
-                                ui,
-                                btn,
-                                "取消",
-                                idle,
-                                ui.id().with(("unstage", index)),
-                                theme::FG_SECONDARY,
-                            ) {
-                                acts.push(DetailAction::Unstage(file_path.clone()));
-                            }
-                        }
-                        if can_stage {
-                            let btn = Rect::from_min_size(
-                                Pos2::new(right - 42.0, rect.center().y - 8.5),
-                                Vec2::new(42.0, 17.0),
-                            );
-                            right -= 46.0;
-                            if paint_mini_button(
-                                ui,
-                                btn,
-                                "暂存",
-                                idle,
-                                ui.id().with(("stage", index)),
-                                theme::ACCENT,
-                            ) {
-                                acts.push(DetailAction::Stage(file_path.clone()));
-                            }
-                        }
-                        stats_right = right - 4.0;
-                    }
-
-                    // Line counts (right aligned).
-                    if let (Some(add), Some(del)) = (change.additions, change.deletions) {
-                        let font = FontId::new(11.0, FontFamily::Monospace);
-                        let mut x = stats_right;
-                        let del_text = format!("-{del}");
-                        let del_galley = painter.layout_no_wrap(del_text, font.clone(), theme::DIFF_DEL_FG);
-                        x -= del_galley.size().x;
-                        painter.galley(
-                            Pos2::new(x, rect.center().y - del_galley.size().y * 0.5),
-                            del_galley,
-                            theme::DIFF_DEL_FG,
-                        );
-                        x -= 6.0;
-                        let add_text = format!("+{add}");
-                        let add_galley = painter.layout_no_wrap(add_text, font, theme::DIFF_ADD_FG);
-                        x -= add_galley.size().x;
-                        painter.galley(
-                            Pos2::new(x, rect.center().y - add_galley.size().y * 0.5),
-                            add_galley,
-                            theme::DIFF_ADD_FG,
-                        );
-                    }
-
-                    // Status badge.
-                    let (badge_colour, badge_letter) = match change.kind {
-                        'A' => (theme::GREEN, "A"),
-                        'M' => (theme::YELLOW, "M"),
-                        'D' => (theme::RED, "D"),
-                        'R' => (theme::CYAN, "R"),
-                        'U' => (theme::FG_MUTED, "U"),
-                        '!' => (theme::PURPLE, "!"),
-                        _ => (theme::FG_SECONDARY, "?"),
-                    };
-                    let badge_rect = Rect::from_min_size(
-                        Pos2::new(rect.left() + 10.0, rect.center().y - 8.0),
-                        Vec2::new(16.0, 16.0),
-                    );
-                    painter.rect_filled(
-                        badge_rect,
-                        CornerRadius::same(3),
-                        badge_colour.gamma_multiply(0.25),
-                    );
-                    let badge_galley = painter.layout_no_wrap(
-                        badge_letter.to_string(),
-                        FontId::new(10.5, FontFamily::Monospace),
-                        badge_colour,
-                    );
-                    painter.galley(
-                        Pos2::new(
-                            badge_rect.center().x - badge_galley.size().x * 0.5,
-                            badge_rect.center().y - badge_galley.size().y * 0.5,
-                        ),
-                        badge_galley,
-                        badge_colour,
-                    );
-
-                    // Path.
-                    let path_text = if change.kind == 'R' && !change.old_path.is_empty() {
-                        format!("{} → {}", change.old_path, change.new_path)
-                    } else {
-                        repo::display_path(change).to_string()
-                    };
-                    let path_x = rect.left() + 32.0;
-                    let fg = if is_selected {
-                        Color32::WHITE
-                    } else {
-                        theme::FG_PRIMARY
-                    };
-                    let galley = fit_text(
-                        &painter,
-                        &path_text,
-                        FontId::new(12.0, FontFamily::Proportional),
-                        fg,
-                        (stats_right - path_x - 12.0).max(30.0),
-                    );
-                    painter.galley(
-                        Pos2::new(path_x, rect.center().y - galley.size().y * 0.5),
-                        galley,
-                        fg,
-                    );
-
-                    if response.clicked() {
-                        acts.push(DetailAction::SelectFile(index));
-                    }
-                    if let Some(scm) = scm {
-                        resp_context_file(&response, &mut acts, scm, &file_path);
-                    }
-                }
-            });
-
-        ui.separator();
-
-        // ---- diff ----
-        let file_name = details
-            .file_changes
-            .get(self.selected_file.unwrap_or(usize::MAX))
-            .map(|change| {
-                if change.kind == 'R' && !change.old_path.is_empty() {
-                    format!("{} → {}", change.old_path, change.new_path)
-                } else {
-                    repo::display_path(change).to_string()
-                }
-            });
-        egui::Frame::NONE
-            .fill(theme::BG_ROOT)
-            .inner_margin(Margin::symmetric(12, 4))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("差异")
-                            .size(11.0)
-                            .strong()
-                            .color(theme::FG_MUTED),
-                    );
-                    if let Some(name) = &file_name {
-                        ui.label(
-                            RichText::new(name)
+            } else {
+                if details.file_changes.len() > MAX_AUTO_TABS {
+                    egui::Frame::NONE
+                        .inner_margin(Margin::symmetric(12, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "已自动打开前 {MAX_AUTO_TABS} 个文件标签；点击下方任意文件标题可在新标签页中打开其余文件"
+                                ))
                                 .size(11.0)
-                                .color(theme::FG_SECONDARY)
-                                .font(FontId::new(11.0, FontFamily::Monospace)),
-                        );
-                    }
-                });
-            });
-        self.ensure_diff();
-        let has_diff = self
-            .diff_cache
-            .as_ref()
-            .map(|(_, lines)| !lines.is_empty())
-            .unwrap_or(false);
-        if !has_diff {
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| {
-                let text = if file_name.is_none() {
-                    "没有选中的文件"
-                } else if self.selected_file.is_none() {
-                    "选择一个文件查看差异"
-                } else {
-                    "没有可显示的差异（可能是二进制文件、空文件或仅修改了文件模式）"
-                };
-                ui.label(RichText::new(text).size(12.0).color(theme::FG_MUTED));
-            });
-        } else if self.side_by_side {
-            self.ensure_side_diff();
-            if let Some((_, rows)) = &self.side_cache {
-                render_diff_side(ui, rows);
+                                .color(theme::FG_MUTED),
+                            );
+                        });
+                }
+                if let Some((_, diff)) = &self.all_diff_cache {
+                    render_all_diffs(
+                        ui,
+                        diff,
+                        &statuses,
+                        uncommitted,
+                        idle,
+                        self.side_by_side,
+                        &mut acts,
+                    );
+                }
             }
-        } else if let Some((_, lines)) = &self.diff_cache {
-            render_diff(ui, lines);
         }
-        }
+
 
         // ---- apply actions ----
         for act in acts {
@@ -3862,12 +3788,35 @@ impl GitGraphApp {
                     });
                 }
                 DetailAction::SelectCommit(hash) => self.select_commit(&hash, true),
-                DetailAction::SelectFile(index) => {
-                    self.selected_file = Some(index);
+                DetailAction::ShowOverview => {
+                    self.selected_file = None;
+                    self.reveal_tab = true;
                 }
                 DetailAction::OpenFile(index) => {
-                    self.selected_file = Some(index);
-                    self.diff_mode = DiffMode::Single;
+                    let paths: Vec<String> = self
+                        .details
+                        .as_ref()
+                        .map(|details| {
+                            details
+                                .file_changes
+                                .iter()
+                                .map(|change| repo::display_path(change).to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    open_detail_tab(&mut self.tabs, &mut self.selected_file, &paths, index);
+                    self.reveal_tab = true;
+                }
+                DetailAction::CloseTab(index) => {
+                    close_detail_tab(&mut self.tabs, &mut self.selected_file, index);
+                }
+                DetailAction::CloseOtherTabs(index) => {
+                    close_other_detail_tabs(&mut self.tabs, &mut self.selected_file, index);
+                    self.reveal_tab = true;
+                }
+                DetailAction::CloseAllTabs => {
+                    self.tabs.clear();
+                    self.selected_file = None;
                 }
                 DetailAction::CopyHash => {
                     let hash = details.hash.clone();
@@ -3878,6 +3827,263 @@ impl GitGraphApp {
                     self.open_conflict_editor(Some(&path));
                 }
             }
+        }
+    }
+
+    /// Sublime-Merge-style page strip above the diff: a pinned "全部更改" overview tab plus one
+    /// closable tab per auto-opened changed file.
+    fn detail_tab_bar(
+        &mut self,
+        ui: &mut Ui,
+        details: &CommitDetails,
+        statuses: &[repo::ScmChange],
+        uncommitted: bool,
+        active: Option<usize>,
+        reveal: bool,
+        acts: &mut Vec<DetailAction>,
+    ) {
+        let tab_count = self.tabs.len();
+        let tabs = &self.tabs;
+        egui::Frame::NONE
+            .fill(theme::BG_PANEL)
+            .inner_margin(Margin {
+                left: 8,
+                right: 8,
+                top: 3,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.scope(|ui| {
+                    // Horizontal-only strip: the plain mouse wheel scrolls the tabs sideways.
+                    ui.style_mut().always_scroll_the_only_direction = true;
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                    ScrollArea::horizontal()
+                        .id_salt("detail_tabs_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                            ui.horizontal(|ui| {
+                                let overview_label =
+                                    format!("全部更改 ({})", details.file_changes.len());
+                                let (response, _) = paint_detail_tab(
+                                    ui,
+                                    Id::new("ggs_tab_overview"),
+                                    active.is_none(),
+                                    None,
+                                    &overview_label,
+                                    false,
+                                );
+                                let response = response
+                                    .on_hover_text("在一个滚动视图里按顺序查看全部更改文件的差异");
+                                if reveal && active.is_none() {
+                                    ui.scroll_to_rect(response.rect, Some(Align::Center));
+                                }
+                                if response.clicked() {
+                                    acts.push(DetailAction::ShowOverview);
+                                }
+                                for tab in tabs.iter() {
+                                    let Some(change) = details.file_changes.get(tab.index) else {
+                                        continue;
+                                    };
+                                    let (colour, letter) = change_badge(change.kind);
+                                    let label =
+                                        tab.path.rsplit('/').next().unwrap_or(tab.path.as_str());
+                                    let (response, close_rect) = paint_detail_tab(
+                                        ui,
+                                        Id::new(("ggs_tab", tab.path.as_str())),
+                                        active == Some(tab.index),
+                                        Some((letter, colour)),
+                                        label,
+                                        true,
+                                    );
+                                    let full_path =
+                                        if change.kind == 'R' && !change.old_path.is_empty() {
+                                            format!("{} → {}", change.old_path, change.new_path)
+                                        } else {
+                                            tab.path.clone()
+                                        };
+                                    let stats = match (change.additions, change.deletions) {
+                                        (Some(add), Some(del)) => format!(" · +{add} -{del}"),
+                                        _ => String::new(),
+                                    };
+                                    let response = response.on_hover_text(format!(
+                                        "{full_path}\n{letter}{stats} · 中键或 × 关闭标签页"
+                                    ));
+                                    if reveal && active == Some(tab.index) {
+                                        ui.scroll_to_rect(response.rect, Some(Align::Center));
+                                    }
+                                    if response.clicked() {
+                                        let on_close = response
+                                            .interact_pointer_pos()
+                                            .map(|pos| {
+                                                close_rect
+                                                    .map(|rect| rect.contains(pos))
+                                                    .unwrap_or(false)
+                                            })
+                                            .unwrap_or(false);
+                                        if on_close {
+                                            acts.push(DetailAction::CloseTab(tab.index));
+                                        } else {
+                                            acts.push(DetailAction::OpenFile(tab.index));
+                                        }
+                                    }
+                                    if response.clicked_by(egui::PointerButton::Middle) {
+                                        acts.push(DetailAction::CloseTab(tab.index));
+                                    }
+                                    let scm = if uncommitted {
+                                        statuses.get(tab.index)
+                                    } else {
+                                        None
+                                    };
+                                    let path = tab.path.clone();
+                                    let file_index = tab.index;
+                                    response.context_menu(|ui| {
+                                        ui.set_min_width(180.0);
+                                        if let Some(scm) = scm {
+                                            file_context_items(ui, acts, scm, &path);
+                                            ui.separator();
+                                        }
+                                        if ui.button("关闭标签页").clicked() {
+                                            acts.push(DetailAction::CloseTab(file_index));
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                tab_count > 1,
+                                                egui::Button::new("关闭其他标签页"),
+                                            )
+                                            .clicked()
+                                        {
+                                            acts.push(DetailAction::CloseOtherTabs(file_index));
+                                            ui.close();
+                                        }
+                                        if ui.button("关闭全部标签页").clicked() {
+                                            acts.push(DetailAction::CloseAllTabs);
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                });
+            });
+    }
+
+    /// Draws one open file tab page: a compact file header with staging actions, then the diff.
+    fn render_file_page(
+        &mut self,
+        ui: &mut Ui,
+        details: &CommitDetails,
+        index: usize,
+        statuses: &[repo::ScmChange],
+        uncommitted: bool,
+        idle: bool,
+        acts: &mut Vec<DetailAction>,
+    ) {
+        let Some(change) = details.file_changes.get(index) else {
+            return;
+        };
+        let path = repo::display_path(change).to_string();
+        let title = if change.kind == 'R' && !change.old_path.is_empty() {
+            format!("{} → {}", change.old_path, change.new_path)
+        } else {
+            path.clone()
+        };
+        let (badge_colour, badge_letter) = change_badge(change.kind);
+        let scm = statuses.get(index);
+        egui::Frame::NONE
+            .fill(theme::BG_ROOT)
+            .inner_margin(Margin::symmetric(12, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    paint_change_badge(ui, badge_colour, badge_letter);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&title)
+                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                .color(theme::FG_PRIMARY),
+                        )
+                        .truncate(),
+                    );
+                    if let (Some(add), Some(del)) = (change.additions, change.deletions) {
+                        ui.label(
+                            RichText::new(format!("+{add}"))
+                                .size(11.0)
+                                .color(theme::DIFF_ADD_FG),
+                        );
+                        ui.label(
+                            RichText::new(format!("-{del}"))
+                                .size(11.0)
+                                .color(theme::DIFF_DEL_FG),
+                        );
+                    }
+                    if uncommitted {
+                        if let Some(scm) = scm {
+                            let can_unstage = scm.staged.is_some();
+                            let can_stage = scm.untracked
+                                || scm.conflicted
+                                || scm.unstaged.is_some()
+                                || (scm.staged.is_none() && !scm.conflicted);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        idle && can_unstage,
+                                        egui::Button::new("取消暂存").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    acts.push(DetailAction::Unstage(path.clone()));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        idle && can_stage,
+                                        egui::Button::new("暂存").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    acts.push(DetailAction::Stage(path.clone()));
+                                }
+                                if scm.conflicted
+                                    && ui.add(egui::Button::new("解决冲突…").small()).clicked()
+                                {
+                                    acts.push(DetailAction::ResolveConflict(path.clone()));
+                                }
+                                if ui.add(egui::Button::new("放弃更改…").small()).clicked() {
+                                    acts.push(DetailAction::Discard {
+                                        path: path.clone(),
+                                        untracked: scm.untracked,
+                                    });
+                                }
+                            });
+                        }
+                    }
+                });
+            });
+        self.ensure_diff();
+        let has_diff = self
+            .diff_cache
+            .as_ref()
+            .map(|(_, lines)| !lines.is_empty())
+            .unwrap_or(false);
+        let salt = (details.hash.as_str(), index);
+        if !has_diff {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("没有可显示的差异（可能是二进制文件、空文件或仅修改了文件模式）")
+                        .size(12.0)
+                        .color(theme::FG_MUTED),
+                );
+            });
+        } else if self.side_by_side {
+            self.ensure_side_diff();
+            if let Some((_, rows)) = &self.side_cache {
+                render_diff_side(ui, rows, salt);
+            }
+        } else if let Some((_, lines)) = &self.diff_cache {
+            render_diff(ui, lines, salt);
         }
     }
 
@@ -4715,8 +4921,9 @@ fn paint_mini_button(
     response.clicked() && enabled
 }
 
-fn resp_context_file(
-    response: &egui::Response,
+/// Working-tree actions for one file (also reused inside the page-tab context menu).
+fn file_context_items(
+    ui: &mut Ui,
     acts: &mut Vec<DetailAction>,
     change: &repo::ScmChange,
     path: &str,
@@ -4729,38 +4936,214 @@ fn resp_context_file(
     let can_unstage = change.staged.is_some();
     let untracked = change.untracked;
     let conflicted = change.conflicted;
-    response.context_menu(|ui| {
-        ui.set_min_width(150.0);
-        if conflicted {
-            if ui.button("解决冲突…").clicked() {
-                acts.push(DetailAction::ResolveConflict(path.clone()));
-                ui.close();
-            }
-            ui.separator();
-        }
-        if ui
-            .add_enabled(can_stage, egui::Button::new("暂存"))
-            .clicked()
-        {
-            acts.push(DetailAction::Stage(path.clone()));
-            ui.close();
-        }
-        if ui
-            .add_enabled(can_unstage, egui::Button::new("取消暂存"))
-            .clicked()
-        {
-            acts.push(DetailAction::Unstage(path.clone()));
+    if conflicted {
+        if ui.button("解决冲突…").clicked() {
+            acts.push(DetailAction::ResolveConflict(path.clone()));
             ui.close();
         }
         ui.separator();
-        if ui.button("放弃更改…").clicked() {
-            acts.push(DetailAction::Discard {
-                path: path.clone(),
-                untracked,
-            });
-            ui.close();
-        }
+    }
+    if ui
+        .add_enabled(can_stage, egui::Button::new("暂存"))
+        .clicked()
+    {
+        acts.push(DetailAction::Stage(path.clone()));
+        ui.close();
+    }
+    if ui
+        .add_enabled(can_unstage, egui::Button::new("取消暂存"))
+        .clicked()
+    {
+        acts.push(DetailAction::Unstage(path.clone()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("放弃更改…").clicked() {
+        acts.push(DetailAction::Discard {
+            path: path.clone(),
+            untracked,
+        });
+        ui.close();
+    }
+}
+
+fn resp_context_file(
+    response: &egui::Response,
+    acts: &mut Vec<DetailAction>,
+    change: &repo::ScmChange,
+    path: &str,
+) {
+    let path = path.to_string();
+    response.context_menu(|ui| {
+        ui.set_min_width(150.0);
+        file_context_items(ui, acts, change, &path);
     });
+}
+
+/// Status badge colour and letter for a `FileChange::kind` / `ScmChange` kind.
+fn change_badge(kind: char) -> (Color32, &'static str) {
+    match kind {
+        'A' => (theme::GREEN, "A"),
+        'M' => (theme::YELLOW, "M"),
+        'D' => (theme::RED, "D"),
+        'R' => (theme::CYAN, "R"),
+        'U' => (theme::FG_MUTED, "U"),
+        '!' => (theme::PURPLE, "!"),
+        _ => (theme::FG_SECONDARY, "?"),
+    }
+}
+
+/// Small coloured 16×16 status badge used in file headers and page tabs.
+fn paint_change_badge(ui: &mut Ui, colour: Color32, letter: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), colour.gamma_multiply(0.25));
+    let galley = painter.layout_no_wrap(
+        letter.to_string(),
+        FontId::new(10.5, FontFamily::Monospace),
+        colour,
+    );
+    painter.galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        colour,
+    );
+}
+
+/// Paints one right-panel page tab (Sublime Merge style) and returns its response together with
+/// the hit rectangle of the close button (when the tab is closable).
+fn paint_detail_tab(
+    ui: &mut Ui,
+    id: Id,
+    active: bool,
+    badge: Option<(&str, Color32)>,
+    label: &str,
+    closable: bool,
+) -> (egui::Response, Option<Rect>) {
+    const TAB_H: f32 = 28.0;
+    let font = FontId::new(12.0, FontFamily::Proportional);
+    let fg = if active {
+        Color32::from_rgb(0xf0, 0xf3, 0xf8)
+    } else {
+        theme::FG_SECONDARY
+    };
+    let label_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), fg)
+        .size()
+        .x
+        .min(176.0)
+        .max(20.0);
+    let pad_left = 10.0;
+    let pad_right = if closable { 5.0 } else { 12.0 };
+    let badge_w = if badge.is_some() { 16.0 + 6.0 } else { 0.0 };
+    let close_w = if closable { 16.0 + 8.0 } else { 0.0 };
+    let width = pad_left + badge_w + label_w + close_w + pad_right;
+    let (rect, response) = ui
+        .push_id(id, |ui| {
+            ui.allocate_exact_size(Vec2::new(width, TAB_H), Sense::click())
+        })
+        .inner;
+    let painter = ui.painter();
+    let radius = CornerRadius {
+        nw: 6,
+        ne: 6,
+        sw: 0,
+        se: 0,
+    };
+    if active {
+        // The active tab visually merges with the diff body below it.
+        painter.rect_filled(rect, radius, theme::BG_ROOT);
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.left() + 1.0, rect.bottom() - 2.0),
+                Pos2::new(rect.right() - 1.0, rect.bottom()),
+            ),
+            0,
+            theme::BG_ROOT,
+        );
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 7.0, rect.top() + 1.0),
+                Vec2::new((rect.width() - 14.0).max(6.0), 2.0),
+            ),
+            CornerRadius::same(1),
+            theme::ACCENT,
+        );
+    } else if response.hovered() {
+        painter.rect_filled(rect, radius, theme::BG_HOVER);
+    } else {
+        painter.rect_filled(rect, radius, theme::BG_PANEL_ALT);
+    }
+    let mut x = rect.left() + pad_left;
+    if let Some((letter, colour)) = badge {
+        let badge_rect =
+            Rect::from_min_size(Pos2::new(x, rect.center().y - 8.0), Vec2::new(16.0, 16.0));
+        painter.rect_filled(badge_rect, CornerRadius::same(3), colour.gamma_multiply(0.25));
+        let galley = painter.layout_no_wrap(
+            letter.to_string(),
+            FontId::new(10.5, FontFamily::Monospace),
+            colour,
+        );
+        painter.galley(
+            Pos2::new(
+                badge_rect.center().x - galley.size().x * 0.5,
+                badge_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            colour,
+        );
+        x += badge_w;
+    }
+    let galley = fit_text(painter, label, font, fg, label_w);
+    painter.galley(Pos2::new(x, rect.center().y - galley.size().y * 0.5), galley, fg);
+    let close_rect = if closable {
+        let close = Rect::from_min_size(
+            Pos2::new(x + label_w + 8.0, rect.center().y - 8.0),
+            Vec2::new(16.0, 16.0),
+        );
+        let close_hovered = ui
+            .input(|input| input.pointer.hover_pos())
+            .map(|pos| close.contains(pos))
+            .unwrap_or(false);
+        if close_hovered {
+            painter.rect_filled(close, CornerRadius::same(4), theme::BG_HOVER);
+        }
+        let colour = if close_hovered {
+            Color32::WHITE
+        } else {
+            theme::FG_MUTED
+        };
+        let centre = close.center();
+        let stroke = Stroke::new(1.3, colour);
+        painter.line_segment(
+            [
+                Pos2::new(centre.x - 3.5, centre.y - 3.5),
+                Pos2::new(centre.x + 3.5, centre.y + 3.5),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(centre.x - 3.5, centre.y + 3.5),
+                Pos2::new(centre.x + 3.5, centre.y - 3.5),
+            ],
+            stroke,
+        );
+        Some(close)
+    } else {
+        None
+    };
+    (response, close_rect)
 }
 
 
@@ -5041,13 +5424,17 @@ fn paint_side_header(ui: &mut Ui, old_label: &str, new_label: &str) {
     );
 }
 
-fn render_diff_side(ui: &mut Ui, rows: &[SideRow]) {
+fn render_diff_side(
+    ui: &mut Ui,
+    rows: &[SideRow],
+    salt: impl std::hash::Hash + std::fmt::Debug,
+) {
     const ROW_H: f32 = 20.0;
     const GUTTER: f32 = 22.0;
     let gutter_w = GUTTER * 2.0 + 4.0;
     paint_side_header(ui, "旧版本", "新版本");
     ScrollArea::vertical()
-        .id_salt("diff_side_scroll")
+        .id_salt(("diff_side_scroll", salt))
         .auto_shrink([false, false])
         .show_rows(ui, ROW_H, rows.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -5062,12 +5449,16 @@ fn render_diff_side(ui: &mut Ui, rows: &[SideRow]) {
         });
 }
 
-fn render_diff(ui: &mut Ui, lines: &[DiffLine]) {
+fn render_diff(
+    ui: &mut Ui,
+    lines: &[DiffLine],
+    salt: impl std::hash::Hash + std::fmt::Debug,
+) {
     const ROW_H: f32 = 18.0;
     const GUTTER: f32 = 22.0;
     let gutter_w = GUTTER * 2.0 + 4.0;
     ScrollArea::vertical()
-        .id_salt("diff_scroll")
+        .id_salt(("diff_scroll", salt))
         .auto_shrink([false, false])
         .show_rows(ui, ROW_H, lines.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -5136,15 +5527,7 @@ fn render_all_diffs(
                             theme::BORDER,
                         );
 
-                        let (badge_colour, badge_letter) = match section.change.kind {
-                            'A' => (theme::GREEN, "A"),
-                            'M' => (theme::YELLOW, "M"),
-                            'D' => (theme::RED, "D"),
-                            'R' => (theme::CYAN, "R"),
-                            'U' => (theme::FG_MUTED, "U"),
-                            '!' => (theme::PURPLE, "!"),
-                            _ => (theme::FG_SECONDARY, "?"),
-                        };
+                        let (badge_colour, badge_letter) = change_badge(section.change.kind);
                         let badge_rect = Rect::from_min_size(
                             Pos2::new(rect.left() + 8.0, rect.center().y - 8.0),
                             Vec2::new(16.0, 16.0),
@@ -5271,6 +5654,7 @@ fn render_all_diffs(
                             theme::FG_PRIMARY,
                         );
 
+                        let response = response.on_hover_text("点击在标签页中打开此文件的差异");
                         if response.clicked() {
                             let on_button = response
                                 .interact_pointer_pos()
@@ -5725,5 +6109,100 @@ mod tests {
             "main\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tab_paths(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn new_commit_auto_opens_tabs_and_activates_first() {
+        let paths = tab_paths(&["a.txt", "b.txt", "c.txt"]);
+        let mut tabs = Vec::new();
+        let mut selected = None;
+        sync_detail_tabs(&mut tabs, &mut selected, &paths, false, None);
+        assert_eq!(
+            tabs.iter().map(|tab| tab.path.as_str()).collect::<Vec<_>>(),
+            ["a.txt", "b.txt", "c.txt"]
+        );
+        assert_eq!(selected, Some(0));
+
+        // A commit without changes leaves no tabs and falls back to the overview page.
+        sync_detail_tabs(&mut tabs, &mut selected, &[], false, Some("a.txt"));
+        assert!(tabs.is_empty());
+        assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn auto_open_is_bounded_and_later_files_open_on_demand() {
+        let paths: Vec<String> = (0..MAX_AUTO_TABS + 12).map(|i| format!("f{i}.txt")).collect();
+        let mut tabs = Vec::new();
+        let mut selected = None;
+        sync_detail_tabs(&mut tabs, &mut selected, &paths, false, None);
+        assert_eq!(tabs.len(), MAX_AUTO_TABS);
+        assert_eq!(selected, Some(0));
+
+        let extra = MAX_AUTO_TABS + 3;
+        open_detail_tab(&mut tabs, &mut selected, &paths, extra);
+        assert_eq!(selected, Some(extra));
+        assert_eq!(tabs.len(), MAX_AUTO_TABS + 1);
+        assert_eq!(tabs.last().unwrap().path, format!("f{extra}.txt"));
+        // Opening an already-open file only focuses it.
+        open_detail_tab(&mut tabs, &mut selected, &paths, 0);
+        assert_eq!(selected, Some(0));
+        assert_eq!(tabs.len(), MAX_AUTO_TABS + 1);
+    }
+
+    #[test]
+    fn same_commit_refresh_keeps_closed_tabs_and_remaps_order() {
+        let first = tab_paths(&["a.txt", "b.txt", "c.txt"]);
+        let mut tabs = Vec::new();
+        let mut selected = None;
+        sync_detail_tabs(&mut tabs, &mut selected, &first, false, None);
+        // Close b.txt and make c.txt the active page.
+        close_detail_tab(&mut tabs, &mut selected, 1);
+        selected = Some(2);
+        // After a refresh the list is reordered: tabs are re-anchored by path, b.txt stays closed
+        // and the active page follows c.txt to its new index.
+        let reordered = tab_paths(&["c.txt", "a.txt", "b.txt"]);
+        sync_detail_tabs(&mut tabs, &mut selected, &reordered, true, Some("c.txt"));
+        assert_eq!(
+            tabs.iter().map(|tab| (tab.index, tab.path.as_str())).collect::<Vec<_>>(),
+            [(1, "a.txt"), (0, "c.txt")]
+        );
+        assert_eq!(selected, Some(0));
+    }
+
+    #[test]
+    fn closing_active_tab_activates_neighbour_then_overview() {
+        let paths = tab_paths(&["a.txt", "b.txt", "c.txt"]);
+        let mut tabs = Vec::new();
+        let mut selected = None;
+        sync_detail_tabs(&mut tabs, &mut selected, &paths, false, None);
+        selected = Some(1);
+        close_detail_tab(&mut tabs, &mut selected, 1);
+        // c.txt slides into the closed slot and becomes active.
+        assert_eq!(tabs.iter().map(|tab| tab.index).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(selected, Some(2));
+        close_detail_tab(&mut tabs, &mut selected, 2);
+        assert_eq!(selected, Some(0));
+        // Closing a background tab keeps the active page.
+        close_detail_tab(&mut tabs, &mut selected, 2);
+        assert_eq!(selected, Some(0));
+        // Closing the last tab returns to the overview page.
+        close_detail_tab(&mut tabs, &mut selected, 0);
+        assert_eq!(selected, None);
+        assert!(tabs.is_empty());
+    }
+
+    #[test]
+    fn close_other_tabs_keeps_only_the_chosen_page() {
+        let paths = tab_paths(&["a.txt", "b.txt", "c.txt"]);
+        let mut tabs = Vec::new();
+        let mut selected = None;
+        sync_detail_tabs(&mut tabs, &mut selected, &paths, false, None);
+        close_other_detail_tabs(&mut tabs, &mut selected, 2);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(selected, Some(2));
     }
 }
