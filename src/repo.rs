@@ -13,6 +13,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const UNCOMMITTED: &str = "*";
 pub const PAGE_SIZE: u32 = 300;
 
+/// Prefix of the synthetic commit hash used by the two-commit comparison view.
+pub const COMPARE_PREFIX: &str = "cmp:";
+
+/// Synthetic hash for "compare base → target".
+pub fn compare_key(base: &str, target: &str) -> String {
+    format!("{COMPARE_PREFIX}{base}..{target}")
+}
+
+/// Splits `cmp:<base>..<target>` back into its two revisions.
+pub fn compare_parts(hash: &str) -> Option<(&str, &str)> {
+    let rest = hash.strip_prefix(COMPARE_PREFIX)?;
+    let (base, target) = rest.split_once("..")?;
+    if base.is_empty() || target.is_empty() {
+        None
+    } else {
+        Some((base, target))
+    }
+}
+
 /* ---------- Data model ---------- */
 
 #[derive(Clone, Debug)]
@@ -593,9 +612,65 @@ impl RepoSession {
         Ok(changes)
     }
 
+    /* ---------- Comparing any two commits ---------- */
+
+    /// Synthetic commit details whose file changes describe `base → target` (a direct tree diff).
+    /// The synthetic hash is `cmp:<base>..<target>`; `file_diff` recognises it and diffs the two
+    /// revisions directly, so every existing diff view (all-files, single file, side-by-side)
+    /// works unchanged for comparisons.
+    pub fn compare_details(&self, base: &str, target: &str) -> Result<CommitDetails, String> {
+        let name_status = git(
+            &self.root,
+            &["diff", "-M", "--name-status", "-z", base, target],
+        )?;
+        let numstat = git(&self.root, &["diff", "-M", "--numstat", "-z", base, target]).unwrap_or_default();
+        let mut changes = parse_name_status(&name_status);
+        let counts = parse_numstat(&numstat);
+        for change in &mut changes {
+            if let Some(&(add, del)) = counts.get(&change.new_path) {
+                change.additions = add;
+                change.deletions = del;
+            }
+        }
+        let subject_of = |hash: &str| -> String {
+            git(&self.root, &["show", "-s", "--no-color", "--format=%s", hash])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let short_base = crate::format::short_hash(base);
+        let short_target = crate::format::short_hash(target);
+        let subject_base = subject_of(base);
+        let subject_target = subject_of(target);
+        let body = format!(
+            "比较 {short_base} → {short_target}\n\nA（基准）：{short_base}  {subject_base}\nB（目标）：{short_target}  {subject_target}"
+        );
+        Ok(CommitDetails {
+            hash: compare_key(base, target),
+            parents: vec![base.to_string(), target.to_string()],
+            author: String::new(),
+            author_email: String::new(),
+            author_date: 0,
+            committer: String::new(),
+            committer_email: String::new(),
+            committer_date: 0,
+            body,
+            file_changes: changes,
+        })
+    }
+
     /// Unified diff of one file of a commit (its first parent for non-root commits).
     pub fn file_diff(&self, details: &CommitDetails, change: &FileChange) -> String {
         let path = display_path(change);
+        if let Some((base, target)) = compare_parts(&details.hash) {
+            let mut args: Vec<&str> =
+                vec!["diff", "--no-color", "--no-ext-diff", base, target, "--"];
+            if change.old_path != change.new_path && !change.old_path.is_empty() {
+                args.push(change.old_path.as_str());
+            }
+            args.push(path);
+            return git(&self.root, &args)
+                .unwrap_or_else(|error| format!("无法读取差异：{error}"));
+        }
         if details.hash == UNCOMMITTED {
             let mut text = if self.head_commit.is_some() {
                 git(

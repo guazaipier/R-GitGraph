@@ -388,6 +388,10 @@ fn config_path() -> Option<PathBuf> {
 pub struct GitGraphApp {
     session: Option<RepoSession>,
     selected: Option<String>,
+    /// Commit marked as comparison base "A" (context menu: 设为比较基准 A).
+    compare_base: Option<String>,
+    /// Active comparison view: `(base A, target B)`.
+    compare: Option<(String, String)>,
     rows: Vec<usize>,
     filter: String,
     focus_search: bool,
@@ -426,6 +430,8 @@ impl GitGraphApp {
         let mut app = GitGraphApp {
             session: None,
             selected: None,
+            compare_base: None,
+            compare: None,
             rows: Vec::new(),
             filter: String::new(),
             focus_search: false,
@@ -510,6 +516,8 @@ impl GitGraphApp {
                 let root = session.root.clone();
                 self.session = Some(session);
                 self.selected = None;
+                self.compare_base = None;
+                self.compare = None;
                 self.filter.clear();
                 self.rows.clear();
                 self.scroll_to_row = None;
@@ -574,6 +582,44 @@ impl GitGraphApp {
             self.details = None;
             self.details_key = None;
             return;
+        }
+        if let Some((base, target)) = self.compare.clone() {
+            let key = format!("cmp:{base}..{target}#{}", self.reload_counter);
+            if self.details_key.as_deref() == Some(key.as_str()) {
+                return;
+            }
+            let loaded = self
+                .session
+                .as_ref()
+                .and_then(|session| session.compare_details(&base, &target).ok());
+            match loaded {
+                Some(details) => {
+                    let keep = self.selected_file;
+                    self.selected_file = match keep {
+                        Some(index) if index < details.file_changes.len() => Some(index),
+                        _ => (!details.file_changes.is_empty()).then_some(0),
+                    };
+                    self.details = Some(details);
+                    self.details_key = Some(key);
+                    self.diff_cache = None;
+                    self.side_cache = None;
+                    self.all_diff_cache = None;
+                    return;
+                }
+                None => {
+                    // One of the two commits no longer exists (e.g. after a reset or rebase).
+                    self.compare = None;
+                    self.details_key = None;
+                    self.set_toast(
+                        format!(
+                            "无法比较 {} 与 {}：提交可能已不存在",
+                            format::short_hash(&base),
+                            format::short_hash(&target)
+                        ),
+                        true,
+                    );
+                }
+            }
         }
         let Some(hash) = self.selected.clone() else {
             self.details = None;
@@ -662,6 +708,8 @@ impl GitGraphApp {
     }
 
     fn select_commit(&mut self, hash: &str, scroll: bool) {
+        // Clicking a commit leaves the comparison view and shows that commit's own details.
+        self.compare = None;
         self.selected = Some(hash.to_string());
         self.selected_file = None;
         self.details_key = None;
@@ -1096,10 +1144,180 @@ impl GitGraphApp {
                     label: "重置".to_string(),
                 });
             }
+            GraphAction::SetCompareBase(hash) => self.set_compare_base(hash),
+            GraphAction::CompareWithBase(hash) => self.compare_with_base(hash),
+        }
+    }
+
+    /* ---------- comparing two commits ---------- */
+
+    fn commit_subject(&self, hash: &str) -> String {
+        self.session
+            .as_ref()
+            .and_then(|session| session.commits.iter().find(|c| c.hash == hash))
+            .map(|commit| commit.message.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_compare_base(&mut self, hash: String) {
+        let short = format::short_hash(&hash);
+        self.compare_base = Some(hash.clone());
+        // Keep an active comparison when a different base is chosen: A changes, B stays.
+        if let Some((_, target)) = self.compare.clone() {
+            if target != hash {
+                self.compare = Some((hash, target));
+                self.details_key = None;
+                self.show_details = true;
+                self.refresh_details();
+            }
+        }
+        self.set_toast(
+            format!("已选择比较基准 A：{short}（右键另一个提交选择“与基准比较”）"),
+            false,
+        );
+    }
+
+    fn compare_with_base(&mut self, target: String) {
+        let Some(base) = self.compare_base.clone() else {
+            self.set_toast("请先右键一个提交，选择“设为比较基准 A”".to_string(), true);
+            return;
+        };
+        if base == target {
+            self.set_toast("不能把同一个提交与自身比较".to_string(), true);
+            return;
+        }
+        self.start_compare(base, target);
+    }
+
+    fn start_compare(&mut self, base: String, target: String) {
+        self.compare = Some((base, target.clone()));
+        self.selected = Some(target);
+        self.selected_file = None;
+        self.details_key = None;
+        self.diff_cache = None;
+        self.side_cache = None;
+        self.all_diff_cache = None;
+        self.show_details = true;
+        self.refresh_details();
+    }
+
+    fn exit_compare_view(&mut self) {
+        self.compare = None;
+        self.details_key = None;
+        self.diff_cache = None;
+        self.side_cache = None;
+        self.all_diff_cache = None;
+        self.refresh_details();
+    }
+
+    fn swap_compare(&mut self) {
+        let Some((base, target)) = self.compare.clone() else { return };
+        self.compare_base = Some(target.clone());
+        self.start_compare(target, base);
+    }
+
+    fn clear_compare_base(&mut self) {
+        self.compare_base = None;
+        if self.compare.is_some() {
+            self.exit_compare_view();
         }
     }
 
     /* ---------- panels ---------- */
+
+    fn compare_bar(&mut self, ui: &mut Ui, _ctx: &egui::Context) {
+        let Some(base) = self.compare_base.clone() else { return };
+        let mut swap = false;
+        let mut exit = false;
+        let mut clear = false;
+        let shorten = |text: &str| -> String {
+            let mut chars = text.chars();
+            let head: String = chars.by_ref().take(34).collect();
+            if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            }
+        };
+        let base_text = format!(
+            "A {} {}",
+            format::short_hash(&base),
+            shorten(&self.commit_subject(&base))
+        );
+        let active = self.compare.as_ref().map(|(_, target)| {
+            (
+                format!(
+                    "B {} {}",
+                    format::short_hash(target),
+                    shorten(&self.commit_subject(target))
+                ),
+                format::short_hash(target),
+            )
+        });
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(0x21, 0x28, 0x34))
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("比较")
+                            .size(11.0)
+                            .strong()
+                            .color(theme::ACCENT),
+                    );
+                    if let Some((target_text, _)) = &active {
+                        ui.label(
+                            RichText::new(&base_text)
+                                .size(11.5)
+                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                .color(theme::FG_PRIMARY),
+                        )
+                        .on_hover_text("基准 A（旧）");
+                        ui.label(RichText::new("→").size(11.5).color(theme::FG_MUTED));
+                        ui.label(
+                            RichText::new(target_text)
+                                .size(11.5)
+                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                .color(theme::FG_PRIMARY),
+                        )
+                        .on_hover_text("目标 B（新）");
+                    } else {
+                        ui.label(
+                            RichText::new(&base_text)
+                                .size(11.5)
+                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                .color(theme::FG_PRIMARY),
+                        )
+                        .on_hover_text("比较基准 A（旧）");
+                        ui.label(
+                            RichText::new("· 右键另一个提交，选择“与基准比较”")
+                                .size(11.0)
+                                .color(theme::FG_MUTED),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("清除基准").clicked() {
+                            clear = true;
+                        }
+                        if active.is_some() {
+                            if ui.small_button("退出比较").clicked() {
+                                exit = true;
+                            }
+                            if ui.small_button("交换 A ↔ B").clicked() {
+                                swap = true;
+                            }
+                        }
+                    });
+                });
+            });
+        if swap {
+            self.swap_compare();
+        } else if exit {
+            self.exit_compare_view();
+        } else if clear {
+            self.clear_compare_base();
+        }
+    }
 
     fn menu_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let has_repo = self.session.is_some();
@@ -1714,6 +1932,41 @@ impl GitGraphApp {
                             }
                         });
                     });
+                } else if let Some((base, target)) = repo::compare_parts(&details.hash) {
+                    let (_, body) = format::split_message(&details.body);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "比较 {} → {}",
+                                format::short_hash(base),
+                                format::short_hash(target)
+                            ))
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                        );
+                        chip_label(
+                            ui,
+                            "比较视图",
+                            theme::ACCENT_SOFT,
+                            theme::ACCENT,
+                            Color32::WHITE,
+                        );
+                    });
+                    if !body.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(body)
+                                .size(12.0)
+                                .color(theme::FG_SECONDARY),
+                        );
+                    }
+                    ui.add_space(5.0);
+                    ui.label(
+                        RichText::new("右侧展示从基准 A（旧）到目标 B（新）的全部文件差异；可在上方切换并排/行内与全部文件/单文件。")
+                            .size(11.0)
+                            .color(theme::FG_MUTED),
+                    );
                 } else {
                     let (subject, body) = format::split_message(&details.body);
                     ui.horizontal_wrapped(|ui| {
@@ -2600,6 +2853,12 @@ impl eframe::App for GitGraphApp {
             )
             .show(ui, |ui| self.toolbar(ui, &ctx));
 
+        if self.session.is_some() && (self.compare_base.is_some() || self.compare.is_some()) {
+            egui::Panel::top(Id::new("ggs_compare_bar")).show(ui, |ui| {
+                self.compare_bar(ui, &ctx);
+            });
+        }
+
         egui::Panel::bottom(Id::new("ggs_status_bar"))
             .frame(
                 egui::Frame::NONE
@@ -2645,6 +2904,7 @@ impl eframe::App for GitGraphApp {
                             &self.rows,
                             self.selected.as_deref(),
                             scroll_to,
+                            self.compare_base.as_deref(),
                             &mut actions,
                         );
                     }
@@ -3702,6 +3962,50 @@ mod tests {
         let diff = build_all_diff(&session, &details);
         assert_eq!(diff.sections.len(), 60);
         assert!(matches!(diff.rows.last(), Some(AllRow::Truncated(5))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_two_commits_produces_tree_diff() {
+        let dir = test_repo("compare");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "."]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        repo::git(&dir, &["add", "."]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "second"]).unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        let log = repo::git(&dir, &["log", "--format=%H"]).unwrap();
+        let mut lines = log.lines();
+        let second = lines.next().unwrap().to_string();
+        let base = lines.next().unwrap().to_string();
+
+        let cmp = session.compare_details(&base, &second).unwrap();
+        assert!(cmp.hash.starts_with(repo::COMPARE_PREFIX));
+        assert_eq!(repo::compare_parts(&cmp.hash), Some((base.as_str(), second.as_str())));
+        assert_eq!(cmp.file_changes.len(), 2);
+        let a_change = cmp.file_changes.iter().find(|c| c.new_path == "a.txt").unwrap();
+        assert_eq!(a_change.additions, Some(1));
+        let diff = session.file_diff(&cmp, a_change);
+        assert!(diff.contains("+two"), "diff was {diff:?}");
+
+        let built = build_all_diff(&session, &cmp);
+        assert_eq!(built.sections.len(), 2);
+        assert!(built
+            .side_rows
+            .iter()
+            .any(|row| matches!(row, AllRow::SideLine { .. })));
+        assert_eq!(built.rows.len(), built.side_rows.len());
+
+        // Comparing a commit with itself yields no changes.
+        let same = session.compare_details(&second, &second).unwrap();
+        assert!(same.file_changes.is_empty());
+
+        // Without a side-by-side cache the single-file path still works.
+        let text = session.file_diff(&cmp, &cmp.file_changes[0]);
+        assert!(text.contains("diff --git"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

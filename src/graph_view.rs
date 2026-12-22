@@ -33,6 +33,10 @@ pub enum GraphAction {
     Revert(String),
     ResetTo(String, ResetKind),
     CopyHash(String),
+    /// Marks this commit as comparison base A.
+    SetCompareBase(String),
+    /// Opens the comparison view between the current base A and this commit.
+    CompareWithBase(String),
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +46,7 @@ enum ChipKind {
     Remote,
     Tag,
     Stash,
+    CompareBase,
 }
 
 struct Chip {
@@ -50,8 +55,20 @@ struct Chip {
     branch_colour: Color32,
 }
 
-fn build_chips(session: &RepoSession, commit: &GitCommit, lane_colour: Option<Color32>) -> Vec<Chip> {
+fn build_chips(
+    session: &RepoSession,
+    commit: &GitCommit,
+    lane_colour: Option<Color32>,
+    compare_base: Option<&str>,
+) -> Vec<Chip> {
     let mut chips = Vec::new();
+    if compare_base == Some(commit.hash.as_str()) {
+        chips.push(Chip {
+            text: "基准 A".to_string(),
+            kind: ChipKind::CompareBase,
+            branch_colour: theme::ACCENT,
+        });
+    }
     if let Some(stash) = &commit.stash {
         chips.push(Chip {
             text: stash.selector.clone(),
@@ -242,6 +259,7 @@ pub fn show(
     rows: &[usize],
     selected: Option<&str>,
     scroll_to_row: Option<usize>,
+    compare_base: Option<&str>,
     actions: &mut Vec<GraphAction>,
 ) {
     if rows.is_empty() {
@@ -333,7 +351,7 @@ pub fn show(
                     theme::GRAPH_UNCOMMITTED
                 }
             });
-            let chips = build_chips(session, commit, lane_colour);
+            let chips = build_chips(session, commit, lane_colour, compare_base);
             let mut hidden_chips = 0usize;
             for (index, chip) in chips.iter().enumerate() {
                 let (fill, stroke, fg) = match chip.kind {
@@ -359,6 +377,11 @@ pub fn show(
                         Color32::from_rgba_unmultiplied(0x90, 0x99, 0xa8, 34),
                         Color32::from_rgb(0x5f, 0x67, 0x74),
                         Color32::from_rgb(0xc0, 0xc6, 0xd0),
+                    ),
+                    ChipKind::CompareBase => (
+                        Color32::from_rgba_unmultiplied(0x4c, 0x9a, 0xff, 56),
+                        theme::ACCENT,
+                        Color32::WHITE,
                     ),
                 };
                 let galley = painter.layout_no_wrap(chip.text.clone(), chip_font.clone(), fg);
@@ -428,6 +451,31 @@ pub fn show(
                 }
                 if is_uncommitted {
                     return;
+                }
+                ui.separator();
+                if ui.button("设为比较基准 A").clicked() {
+                    actions.push(GraphAction::SetCompareBase(hash.clone()));
+                    ui.close();
+                }
+                match compare_base {
+                    Some(base) if base != hash.as_str() => {
+                        if ui
+                            .button(format!(
+                                "与基准 {} 比较（A → 此提交）",
+                                crate::format::short_hash(base)
+                            ))
+                            .clicked()
+                        {
+                            actions.push(GraphAction::CompareWithBase(hash.clone()));
+                            ui.close();
+                        }
+                    }
+                    Some(_) => {
+                        ui.add_enabled(false, egui::Button::new("此提交已是比较基准 A"));
+                    }
+                    None => {
+                        ui.add_enabled(false, egui::Button::new("与比较基准比较（先右键设为基准 A）"));
+                    }
                 }
                 ui.separator();
                 if ui.button("检出此提交（分离 HEAD）").clicked() {
