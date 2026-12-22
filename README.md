@@ -50,14 +50,15 @@
 - 左侧列出所有冲突文件，右侧按冲突块并排显示「当前（ours）」与「传入（theirs）」，逐块选择保留当前 / 传入 / 两者 / 自定义文本（支持 diff3 的 `|||||||` 基准段、CRLF 还原），可一键“全部采用当前/传入”。
 - “保存并暂存此文件”会写回工作区并 `git add`；全部冲突解决后在编辑器或顶部状态条点“继续 rebase/合并/…”，或“中止”恢复操作前状态（二次确认）。
 
-**身份、SSH 与远程地址管理**（菜单 设置 → 身份、SSH 与远程地址…）
+**仓库配置与凭据**（菜单 设置 → 身份、远程、分支跟踪与凭据…；左侧分类导航 + 右侧内容区）
 
-- Git 身份（分仓库 / 全局）：顶部显示此仓库当前生效的 `name <email>`；分别提供「仅此仓库（`git config --local`）」与「全局（`git config --global`）」两块编辑区，本仓库设置优先于全局。可为单个仓库单独设置身份并「清除本仓库设置（改用全局）」，便于工作仓库与个人仓库在同一台机器上使用不同作者。
+- 配置作用域互相独立：本仓库写入 `.git/config`（`--local`），全局写入 `~/.gitconfig`（`--global`），系统级（`--system`）只读展示。保存任一层都不会覆盖或改动其他层；本仓库设置优先于全局，清除本仓库覆盖后自动回退到全局 / 系统。
+- Git 身份：顶部显示此仓库当前生效的 `user.name` / `user.email` 及每个值来自哪一层（本仓库 / 全局 / 系统）；「本仓库」与「全局默认」各有独立编辑区与保存按钮，可「清除本仓库设置（回退全局）」，便于工作仓库与个人仓库在同一台机器上使用不同作者；全局区会提示本仓库已覆盖时修改全局不会影响本仓库。
+- 远程地址（remote，仅本仓库）：每个 remote 一张卡片，可直接编辑地址后点「保存地址」（`git remote set-url`），或一键在 HTTPS 与 SSH 形式间转换（保留 GitLab 子组路径）；下方可填写名称与地址「添加远程」（`git remote add`），每行还可「删除远程」（`git remote remove`，需二次确认）。增删后侧栏的 fetch / pull / push 远程菜单与分支跟踪列表会立即同步。若仓库尚未配置 remote 就点工具栏「推送」，会先弹出「配置远程仓库」小窗，可直接「保存并推送」或「仅保存远程」。
+- 本地分支上游跟踪（仅本仓库）：每个本地分支一张卡片，显示当前跟踪的 `origin/main`（或「未设置上游」）；通过「远程」与「远程分支」两个下拉框选择目标后点「保存上游」，等价于 `git branch --set-upstream-to=<远程>/<分支> <本地分支>`，写入 `branch.<name>.remote` 与 `branch.<name>.merge`；「取消跟踪」等价于 `git branch --unset-upstream`。远程分支候选来自已拉取的 `refs/remotes/*` 并始终包含本地分支同名项；尚未拉取的远程分支也可先保存，首次 `push -u` / `fetch` 后自动出现。修改后侧栏 HEAD 卡片的“跟踪 …”立即更新。
 - SSH 密钥：列出 `~/.ssh` 中的密钥对、复制公钥、生成无口令 ed25519 密钥、在后台线程测试 `ssh -T git@主机`；选定“网络操作使用的密钥”后，fetch / pull / push 会通过 `GIT_SSH_COMMAND` 仅使用该密钥（选择持久化到配置）。
 - HTTPS 凭据助手：查看 / 设置 / 清除全局 `credential.helper`（`manager`、`manager-core`、`store`、`cache` 等，含明文 `store` 风险提示）。
-- 远程地址（remote）：每个 remote 一行，可直接编辑地址后点「保存地址」（`git remote set-url`）；同名远程已存在时「配置远程仓库」小窗会直接更新其地址而不是报错，或一键在 HTTPS 与 SSH 形式间转换（保留 GitLab 子组路径）；下方可填写名称与地址「添加远程」（`git remote add`），每行还可「删除远程」（`git remote remove`，需二次确认）。增删后侧栏的 fetch / pull / push 远程菜单会立即同步。
-- 远程地址区块紧跟在身份区之后（打开弹窗即可看到，无需滚动）；若仓库尚未配置 remote 就点工具栏「推送」，会先弹出「配置远程仓库」小窗填写远程名称与地址，可直接「保存并推送」或「仅保存远程」，不再直接报“没有配置远程”。
-- Git 网络代理：凭据弹窗里可查看 / 设置 / 清除全局 `http.proxy` / `https.proxy`（支持 `host:port` 自动补 `http://`、`socks5://`）；Git 未配置代理且环境变量也没有代理时，fetch / pull / push 会自动沿用 Windows 系统代理（注册表 `Internet Settings` 的 ProxyEnable / ProxyServer），桌面直接启动也能连上。推送 / 拉取遇到 Connection was reset、超时或认证失败时，失败提示末尾会给出对应的中文处理建议。
+- Git 网络代理：查看 / 设置 / 清除全局 `http.proxy` / `https.proxy`（支持 `host:port` 自动补 `http://`、`socks5://`），并展示当前 Windows 系统代理；Git 未配置代理且环境变量也没有代理时，fetch / pull / push 会自动沿用 Windows 系统代理（注册表 `Internet Settings` 的 ProxyEnable / ProxyServer），桌面直接启动也能连上。推送 / 拉取遇到 Connection was reset、超时或认证失败时，失败提示末尾会给出对应的中文处理建议。
 
 **快捷键**
 
@@ -71,7 +72,7 @@
 | 双击分支 | 检出分支 |
 | 右键提交 / 文件 / 分支 | 上下文菜单（比较基准、交互式 rebase、解决冲突等） |
 | 差异区“并排”开关 | 行内统一差异 ↔ 旧/新两列并排 |
-| 菜单 设置 | 身份、SSH 与远程地址管理 |
+| 菜单 设置 | 身份、远程地址、分支跟踪、SSH、HTTPS 凭据与网络代理管理 |
 
 ## 构建
 
@@ -112,7 +113,7 @@ src/
   diff.rs          统一差异解析与并排（old | new）行对齐
   rebase.rs        交互式 rebase 计划、todo 生成与 git 编辑器助手
   conflict.rs      冲突标记解析与按选择重组文件
-  creds.rs         SSH 密钥、凭据助手、分仓库/全局身份与远程增删改
+  creds.rs         SSH 密钥、凭据助手、分仓库/全局身份、远程增删改与本地分支上游跟踪
   graph_layout.rs  泳道布局算法（移植自 Git Graph）
   graph_view.rs    提交列表虚拟化绘制与分支线/节点/徽标
   theme.rs         深色主题配色与中文字体回退
