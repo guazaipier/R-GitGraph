@@ -75,6 +75,14 @@
 | 差异区“并排”开关 | 行内统一差异 ↔ 修改前/修改后两列并排 |
 | 菜单 设置 | 身份、远程地址、分支跟踪、SSH、HTTPS 凭据与网络代理管理 |
 
+## 版本包
+
+发布标签与预编译版本包见 GitHub Releases：
+
+<https://github.com/guazaipier/R-GitGraph/releases>
+
+Windows 版本包 `git-graph-studio-<版本>-windows-x86_64.zip` 内含单文件 `git-graph-studio.exe` 与 `README.md`，解压后双击即可运行。
+
 ## 构建
 
 需要 Rust 工具链，依赖已在本地缓存时可直接离线编译：
