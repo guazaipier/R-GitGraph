@@ -66,6 +66,7 @@ fn editor_exe() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
+#[cfg(test)]
 fn execute_op(root: &Path, op: Op) -> Result<String, String> {
     execute_op_env(root, op, &[])
 }
