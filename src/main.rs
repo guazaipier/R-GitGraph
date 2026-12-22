@@ -26,9 +26,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Git Graph Studio")
             .with_app_id("git-graph-studio")
-            .with_min_inner_size([900.0, 560.0])
-            // 启动即最大化，让提交图与右侧面板铺满屏幕
-            .with_maximized(true),
+            .with_min_inner_size([900.0, 560.0]),
         persist_window: false,
         ..Default::default()
     };

@@ -44,7 +44,13 @@ enum Op {
     StashDrop(String),
     Fetch,
     Pull,
-    Push { branch: String, has_upstream: bool, remote: String },
+    /// 推送当前分支，`force` 为真时使用 --force-with-lease 覆盖远程分支
+    Push {
+        branch: String,
+        has_upstream: bool,
+        remote: String,
+        force: bool,
+    },
     Stage(String),
     Unstage(String),
     Discard { path: String, untracked: bool },
@@ -128,7 +134,36 @@ fn git_error_hint(stderr: &str) -> &'static str {
     if AUTH.iter().any(|needle| lower.contains(needle)) {
         return "。认证失败：HTTPS 推送需用访问令牌（或 credential.helper），也可在「设置 → 身份、远程、分支跟踪与凭据…」选择 SSH 密钥并把远程转为 SSH";
     }
+    if lower.contains("non-fast-forward")
+        || lower.contains("fetch first")
+        || (lower.contains("rejected") && lower.contains("fast-forward"))
+    {
+        return "。远程分支有本地没有的提交：若分叉来自本地改写提交（更改提交信息或交互式 rebase），再次点击推送可按提示强制推送覆盖远程；否则请先拉取合并";
+    }
+    if lower.contains("stale info") {
+        return "。远程分支在本地获取之后又有更新，强制推送被拒绝：请先获取或拉取远程更新后再决定是否覆盖";
+    }
     ""
+}
+
+/// 统计本地 HEAD 相对上游分支的落后与领先提交数
+///
+/// # 参数
+/// - `root`：仓库根目录
+/// - `upstream`：上游分支引用（如 origin/main）
+///
+/// # 返回值
+/// (落后数, 领先数)，上游引用不存在时返回 None
+fn upstream_divergence(root: &Path, upstream: &str) -> Option<(usize, usize)> {
+    let out = repo::git(
+        root,
+        &["rev-list", "--left-right", "--count", &format!("{upstream}...HEAD")],
+    )
+    .ok()?;
+    let mut parts = out.split_whitespace();
+    let behind = parts.next()?.parse().ok()?;
+    let ahead = parts.next()?.parse().ok()?;
+    Some((behind, ahead))
 }
 
 /// 在指定环境变量下执行写入或网络操作并返回结果消息
@@ -248,20 +283,40 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             git(root, &["pull"]).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
             Ok("拉取完成".to_string())
         }
-        Op::Push { branch, has_upstream, remote } => {
+        Op::Push {
+            branch,
+            has_upstream,
+            remote,
+            force,
+        } => {
             if has_upstream {
-                git(root, &["push"]).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
+                let mut args = vec!["push"];
+                if force {
+                    args.push("--force-with-lease");
+                }
+                git(root, &args).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
             } else if remote.is_empty() {
                 return Err("这个仓库没有配置远程（remote），无法推送".to_string());
             } else {
-                git(root, &["push", "-u", remote.as_str(), branch.as_str()]).map_err(|e| {
+                let mut args = vec!["push"];
+                if force {
+                    args.push("--force-with-lease");
+                }
+                args.push("-u");
+                args.push(remote.as_str());
+                args.push(branch.as_str());
+                git(root, &args).map_err(|e| {
                     format!(
                         "已尝试推送并设置 {remote}/{branch}：{e}{}",
                         git_error_hint(&e)
                     )
                 })?;
             }
-            Ok("推送完成".to_string())
+            Ok(if force {
+                "已强制推送，远程分支已更新为本地历史".to_string()
+            } else {
+                "推送完成".to_string()
+            })
         }
         Op::Stage(path) => {
             git(root, &["add", "--", path.as_str()])?;
@@ -929,6 +984,8 @@ pub struct GitGraphApp {
     about: bool,
     load_more: bool,
     conflict_editor: Option<ConflictUi>,
+    /// 首帧绘制后是否已发送最大化指令（创建窗口时直接最大化会先显示再隐藏而闪烁）
+    maximize_sent: bool,
 }
 
 /// 为更改某个非 HEAD 提交的提交信息生成 rebase 计划
@@ -1012,6 +1069,7 @@ impl GitGraphApp {
             about: false,
             load_more: false,
             conflict_editor: None,
+            maximize_sent: false,
         };
         // 命令行参数优先于当前目录
         let start = std::env::args()
@@ -1023,6 +1081,22 @@ impl GitGraphApp {
             app.open_repo(&path, &cc.egui_ctx, false);
         }
         app
+    }
+
+    /// 请求窗口最大化，只发送一次
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    ///
+    /// # 说明
+    /// 放到首帧发送而不是创建窗口时设置，创建时直接最大化会让窗口先显示一帧再隐藏而闪烁
+    fn request_maximize_once(&mut self, ctx: &egui::Context) {
+        if !self.maximize_sent {
+            self.maximize_sent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            // 尽快唤醒事件循环，让窗口在首次显示后立即完成最大化
+            ctx.request_repaint();
+        }
     }
 
     /* ---------- 状态辅助 ---------- */
@@ -1600,7 +1674,9 @@ impl GitGraphApp {
                     return;
                 };
                 let has_upstream = session.upstream.is_some();
-                let remote = match session.upstream.as_deref() {
+                let upstream = session.upstream.clone();
+                let root = session.root.clone();
+                let remote = match upstream.as_deref() {
                     Some(upstream) => upstream.split('/').next().unwrap_or("").to_string(),
                     None => session.remotes.first().cloned().unwrap_or_default(),
                 };
@@ -1609,7 +1685,45 @@ impl GitGraphApp {
                     self.open_remote_prompt(branch);
                     return;
                 }
-                self.start_op(Op::Push { branch, has_upstream, remote }, "推送", ctx);
+                if let Some(upstream) = upstream {
+                    if let Some((behind, ahead)) = upstream_divergence(&root, &upstream) {
+                        if behind > 0 && ahead == 0 {
+                            self.set_toast(
+                                format!("本地分支落后于 {upstream} {behind} 个提交，请先拉取再推送"),
+                                true,
+                            );
+                            return;
+                        }
+                        if behind > 0 {
+                            self.modal = Some(Modal::Confirm {
+                                title: "强制推送".to_string(),
+                                message: format!(
+                                    "本地 {branch} 与 {upstream} 已分叉（本地领先 {ahead} 个提交、落后 {behind} 个提交）。\n如果分叉来自本地改写提交（更改提交信息或交互式 rebase），可以强制推送用本地历史覆盖远程；如果远程有他人新提交，请先取消并拉取合并。"
+                                ),
+                                confirm: "强制推送（--force-with-lease）".to_string(),
+                                danger: true,
+                                op: Op::Push {
+                                    branch,
+                                    has_upstream,
+                                    remote,
+                                    force: true,
+                                },
+                                label: "强制推送".to_string(),
+                            });
+                            return;
+                        }
+                    }
+                }
+                self.start_op(
+                    Op::Push {
+                        branch,
+                        has_upstream,
+                        remote,
+                        force: false,
+                    },
+                    "推送",
+                    ctx,
+                );
             }
             BarAction::ToggleFirstParent => {
                 if let Some(session) = &mut self.session {
@@ -2890,6 +3004,7 @@ impl GitGraphApp {
                             branch,
                             has_upstream: false,
                             remote: clean_name,
+                            force: false,
                         },
                         "推送",
                         ctx,
@@ -5403,6 +5518,7 @@ impl eframe::App for GitGraphApp {
     /// - `_frame`：eframe 帧
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.request_maximize_once(&ctx);
         self.poll_job(&ctx);
         self.poll_cred_test(&ctx);
 
@@ -8459,6 +8575,7 @@ mod tests {
                 branch: "main".into(),
                 has_upstream: false,
                 remote: String::new(),
+                force: false,
             },
         )
         .unwrap_err();
@@ -8471,10 +8588,73 @@ mod tests {
                 branch: "main".into(),
                 has_upstream: false,
                 remote: "origin".into(),
+                force: false,
             },
         )
         .unwrap();
         assert!(repo::git(&bare, &["rev-parse", "--verify", "refs/heads/main"]).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// 验证改写提交信息后普通推送被拒且强制推送可更新远程
+    #[test]
+    fn force_push_after_rewriting_commit_message_updates_remote() {
+        let dir = test_repo("push_force");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        execute_op(&dir, Op::Stage("a.txt".into())).unwrap();
+        execute_op(
+            &dir,
+            Op::Commit {
+                message: "first".into(),
+                amend: false,
+            },
+        )
+        .unwrap();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let bare = std::env::temp_dir().join(format!("ggs_test_bare_force_{unique}"));
+        std::fs::create_dir_all(&bare).unwrap();
+        repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        execute_op(
+            &dir,
+            Op::Push {
+                branch: "main".into(),
+                has_upstream: false,
+                remote: "origin".into(),
+                force: false,
+            },
+        )
+        .unwrap();
+        // 改写 HEAD 提交信息后与远程分叉：1 个提交领先且 1 个提交落后
+        execute_op(&dir, Op::AmendCommitMessage("rewritten subject".into())).unwrap();
+        assert_eq!(upstream_divergence(&dir, "origin/main"), Some((1, 1)));
+        let err = execute_op(
+            &dir,
+            Op::Push {
+                branch: "main".into(),
+                has_upstream: true,
+                remote: "origin".into(),
+                force: false,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("远程分支有本地没有的提交"), "{err}");
+        execute_op(
+            &dir,
+            Op::Push {
+                branch: "main".into(),
+                has_upstream: true,
+                remote: "origin".into(),
+                force: true,
+            },
+        )
+        .unwrap();
+        let subject = repo::git(&bare, &["log", "-1", "--format=%s", "main"]).unwrap();
+        assert_eq!(subject.trim(), "rewritten subject");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
     }
@@ -8496,6 +8676,7 @@ mod tests {
                 branch: "main".into(),
                 has_upstream: false,
                 remote: session.remotes[0].clone(),
+                force: false,
             },
         )
         .unwrap_err();
