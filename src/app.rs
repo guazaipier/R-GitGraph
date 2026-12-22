@@ -467,8 +467,8 @@ enum DetailAction {
     Unstage(String),
     Discard { path: String, untracked: bool },
     SelectCommit(String),
-    /// Show the pinned "全部更改" overview page instead of a file tab.
-    ShowOverview,
+    /// Show the summary page (view header plus every changed file's diff) instead of a file tab.
+    ShowSummary,
     /// Focus the tab of the file at this index (opening it when needed).
     OpenFile(usize),
     CloseTab(usize),
@@ -647,7 +647,7 @@ const MAX_AUTO_TABS: usize = 48;
 ///
 /// With `same_commit` the user's open / closed / active choices are kept and tabs are only
 /// re-anchored by path; for a new commit every changed file is auto-opened (up to
-/// `MAX_AUTO_TABS`) and the first file becomes the active page.
+/// `MAX_AUTO_TABS`) and the summary page becomes active, like Sublime Merge's "Summary" tab.
 fn sync_detail_tabs(
     tabs: &mut Vec<DetailTab>,
     selected: &mut Option<usize>,
@@ -673,7 +673,7 @@ fn sync_detail_tabs(
     *selected = match (same_commit, previous_active) {
         (true, Some(path)) => next.iter().find(|tab| tab.path == path).map(|tab| tab.index),
         (true, None) => None,
-        (false, _) => next.first().map(|tab| tab.index),
+        (false, _) => None,
     };
     *tabs = next;
 }
@@ -709,6 +709,17 @@ fn close_detail_tab(tabs: &mut Vec<DetailTab>, selected: &mut Option<usize>, ind
 fn close_other_detail_tabs(tabs: &mut Vec<DetailTab>, selected: &mut Option<usize>, index: usize) {
     tabs.retain(|tab| tab.index == index);
     *selected = if tabs.is_empty() { None } else { Some(index) };
+}
+
+/// Label of the pinned first page tab: commit summary, uncommitted snapshot, or comparison.
+fn summary_tab_label(hash: &str) -> String {
+    if hash == UNCOMMITTED {
+        "未提交的更改".to_string()
+    } else if let Some((base, target)) = repo::compare_parts(hash) {
+        format!("比较 {} → {}", format::short_hash(base), format::short_hash(target))
+    } else {
+        "摘要".to_string()
+    }
 }
 
 /// One file's parsed diff inside the combined ("全部文件") view.
@@ -1056,7 +1067,8 @@ impl GitGraphApp {
     /// Installs freshly loaded details and reconciles the right-hand page tabs.
     ///
     /// Refreshing the same commit keeps the user's tabs and active page; switching to another
-    /// commit, comparison or working-tree snapshot auto-opens that change set's files as tabs.
+    /// commit, comparison or working-tree snapshot auto-opens that change set's files as tabs
+    /// after the summary tab and activates the summary page.
     fn install_details(
         &mut self,
         details: Option<CommitDetails>,
@@ -1098,7 +1110,9 @@ impl GitGraphApp {
         );
         self.details = details;
         self.details_key = Some(key);
-        self.reveal_tab = true;
+        if !same_commit {
+            self.reveal_tab = true;
+        }
     }
 
     fn reload_repo(&mut self) {
@@ -3672,219 +3686,6 @@ impl GitGraphApp {
 
         let mut acts: Vec<DetailAction> = Vec::new();
 
-        // ---- header / commit form ----
-        egui::Frame::NONE
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                if uncommitted {
-                    ui.label(
-                        RichText::new("提交更改")
-                            .strong()
-                            .size(13.5)
-                            .color(Color32::WHITE),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "已暂存 {staged_n} 项 · 未暂存 {unstaged_n} 项 · 未跟踪 {untracked_n} 项 · 冲突 {conflicted_n} 项"
-                        ))
-                        .size(11.0)
-                        .color(theme::FG_MUTED),
-                    );
-                    ui.add_space(5.0);
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.commit_message)
-                            .hint_text("提交信息（第一行为标题，空一行后可写正文）")
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.amend, "修改上次提交 (amend)");
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let idle = self.busy.is_none();
-                            let can_commit = idle && !self.commit_message.trim().is_empty();
-                            if ui
-                                .add_enabled(
-                                    can_commit,
-                                    egui::Button::new(
-                                        RichText::new("提交已暂存的更改")
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(theme::ACCENT_SOFT),
-                                )
-                                .clicked()
-                            {
-                                acts.push(DetailAction::Submit);
-                            }
-                            if ui
-                                .add_enabled(idle, egui::Button::new("暂存全部"))
-                                .clicked()
-                            {
-                                acts.push(DetailAction::StageAll);
-                            }
-                            if ui
-                                .add_enabled(idle, egui::Button::new("取消暂存全部"))
-                                .clicked()
-                            {
-                                acts.push(DetailAction::UnstageAll);
-                            }
-                        });
-                    });
-                } else if let Some((base, target)) = repo::compare_parts(&details.hash) {
-                    let (_, body) = format::split_message(&details.body);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "比较 {} → {}",
-                                format::short_hash(base),
-                                format::short_hash(target)
-                            ))
-                            .size(15.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                        );
-                        chip_label(
-                            ui,
-                            "比较视图",
-                            theme::ACCENT_SOFT,
-                            theme::ACCENT,
-                            Color32::WHITE,
-                        );
-                    });
-                    if !body.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(body)
-                                .size(12.0)
-                                .color(theme::FG_SECONDARY),
-                        );
-                    }
-                    ui.add_space(5.0);
-                    ui.label(
-                        RichText::new("右侧展示从基准 A（旧）到目标 B（新）的全部文件差异；可在上方切换并排/行内与全部文件/单文件。")
-                            .size(11.0)
-                            .color(theme::FG_MUTED),
-                    );
-                } else {
-                    let (subject, body) = format::split_message(&details.body);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(subject)
-                                .size(15.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        if is_head {
-                            chip_label(ui, "HEAD", theme::ACCENT_SOFT, theme::ACCENT, Color32::WHITE);
-                        }
-                        if details.parents.len() > 1 {
-                            chip_label(
-                                ui,
-                                "合并提交",
-                                Color32::from_rgba_unmultiplied(0xb4, 0x8c, 0xf0, 40),
-                                theme::PURPLE,
-                                Color32::from_rgb(0xdc, 0xc8, 0xff),
-                            );
-                        }
-                    });
-                    if !body.is_empty() {
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(body)
-                                .size(12.5)
-                                .color(theme::FG_SECONDARY),
-                        );
-                    }
-                    ui.add_space(7.0);
-                    meta_row(ui, "提交", |ui| {
-                        ui.label(
-                            RichText::new(&details.hash)
-                                .font(FontId::new(11.5, FontFamily::Monospace))
-                                .color(theme::FG_SECONDARY),
-                        );
-                        if ui.small_button("复制").clicked() {
-                            acts.push(DetailAction::CopyHash);
-                        }
-                    });
-                    meta_row(ui, "作者", |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} <{}>",
-                                details.author, details.author_email
-                            ))
-                            .size(12.0)
-                            .color(theme::FG_PRIMARY),
-                        );
-                    });
-                    meta_row(ui, "日期", |ui| {
-                        let relative = format::relative_time(details.author_date);
-                        let text = if relative.is_empty() {
-                            format::absolute_time(details.author_date)
-                        } else {
-                            format!(
-                                "{}（{}）",
-                                format::absolute_time(details.author_date),
-                                relative
-                            )
-                        };
-                        ui.label(RichText::new(text).size(12.0).color(theme::FG_PRIMARY))
-                            .on_hover_text("作者时间");
-                    });
-                    if details.committer != details.author
-                        || details.committer_email != details.author_email
-                    {
-                        meta_row(ui, "提交者", |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} <{}> · {}",
-                                    details.committer,
-                                    details.committer_email,
-                                    format::absolute_time(details.committer_date)
-                                ))
-                                .size(12.0)
-                                .color(theme::FG_SECONDARY),
-                            );
-                        });
-                    }
-                    meta_row(ui, "父提交", |ui| {
-                        if details.parents.is_empty() {
-                            ui.label(
-                                RichText::new("（根提交，没有父提交）")
-                                    .size(11.5)
-                                    .color(theme::FG_MUTED),
-                            );
-                        }
-                        for parent in &details.parents {
-                            let short = format::short_hash(parent);
-                            let button = egui::Button::new(
-                                RichText::new(short)
-                                    .font(FontId::new(11.5, FontFamily::Monospace))
-                                    .color(theme::ACCENT),
-                            )
-                            .frame(false);
-                            if ui.add(button).on_hover_text(parent).clicked() {
-                                acts.push(DetailAction::SelectCommit(parent.clone()));
-                            }
-                        }
-                    });
-                }
-            });
-
-        ui.separator();
-
-        // ---- changed files: info row, page tabs, active page ----
-        let total_add: u32 = details
-            .file_changes
-            .iter()
-            .filter_map(|c| c.additions)
-            .sum();
-        let total_del: u32 = details
-            .file_changes
-            .iter()
-            .filter_map(|c| c.deletions)
-            .sum();
         let idle = self.busy.is_none();
         // For the synthetic "uncommitted" row, `file_changes[i]` mirrors `session.status[i]`,
         // which carries the staged/unstaged halves needed by the staging buttons.
@@ -3896,6 +3697,40 @@ impl GitGraphApp {
         } else {
             Vec::new()
         };
+        let paths: Vec<String> = details
+            .file_changes
+            .iter()
+            .map(|change| repo::display_path(change).to_string())
+            .collect();
+        // A file page is shown only while its tab is open; anything else falls back to the summary page.
+        let active_file = self.selected_file.filter(|index| {
+            *index < paths.len() && self.tabs.iter().any(|tab| tab.index == *index)
+        });
+
+        // ---- page strip: pinned summary tab + one tab per opened changed file ----
+        let reveal = std::mem::take(&mut self.reveal_tab);
+        self.detail_tab_bar(
+            ui,
+            &details,
+            &statuses,
+            uncommitted,
+            active_file,
+            reveal,
+            &mut acts,
+        );
+        ui.separator();
+
+        // ---- changed-files info row: count, totals, side-by-side toggle ----
+        let total_add: u32 = details
+            .file_changes
+            .iter()
+            .filter_map(|c| c.additions)
+            .sum();
+        let total_del: u32 = details
+            .file_changes
+            .iter()
+            .filter_map(|c| c.deletions)
+            .sum();
         egui::Frame::NONE
             .inner_margin(Margin::symmetric(12, 5))
             .show(ui, |ui| {
@@ -3928,36 +3763,213 @@ impl GitGraphApp {
                             self.save_config();
                         }
                     });
-                });
             });
-
-        let paths: Vec<String> = details
-            .file_changes
-            .iter()
-            .map(|change| repo::display_path(change).to_string())
-            .collect();
-        // A file page is shown only while its tab is open; anything else falls back to the overview.
-        let active_file = self.selected_file.filter(|index| {
-            *index < paths.len() && self.tabs.iter().any(|tab| tab.index == *index)
         });
-
-        if !details.file_changes.is_empty() {
-            let reveal = std::mem::take(&mut self.reveal_tab);
-            self.detail_tab_bar(
-                ui,
-                &details,
-                &statuses,
-                uncommitted,
-                active_file,
-                reveal,
-                &mut acts,
-            );
-        }
 
         if let Some(index) = active_file {
             self.render_file_page(ui, &details, index, &statuses, uncommitted, idle, &mut acts);
         } else {
-            // ---- overview page: every changed file's diff stacked in one scroll view ----
+            // ---- summary page: header (commit form / metadata) + every changed file's diff ----
+            // ---- header / commit form ----
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    if uncommitted {
+                        ui.label(
+                            RichText::new("提交更改")
+                                .strong()
+                                .size(13.5)
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "已暂存 {staged_n} 项 · 未暂存 {unstaged_n} 项 · 未跟踪 {untracked_n} 项 · 冲突 {conflicted_n} 项"
+                            ))
+                            .size(11.0)
+                            .color(theme::FG_MUTED),
+                        );
+                        ui.add_space(5.0);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.commit_message)
+                                .hint_text("提交信息（第一行为标题，空一行后可写正文）")
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.amend, "修改上次提交 (amend)");
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let idle = self.busy.is_none();
+                                let can_commit = idle && !self.commit_message.trim().is_empty();
+                                if ui
+                                    .add_enabled(
+                                        can_commit,
+                                        egui::Button::new(
+                                            RichText::new("提交已暂存的更改")
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(theme::ACCENT_SOFT),
+                                    )
+                                    .clicked()
+                                {
+                                    acts.push(DetailAction::Submit);
+                                }
+                                if ui
+                                    .add_enabled(idle, egui::Button::new("暂存全部"))
+                                    .clicked()
+                                {
+                                    acts.push(DetailAction::StageAll);
+                                }
+                                if ui
+                                    .add_enabled(idle, egui::Button::new("取消暂存全部"))
+                                    .clicked()
+                                {
+                                    acts.push(DetailAction::UnstageAll);
+                                }
+                            });
+                        });
+                    } else if let Some((base, target)) = repo::compare_parts(&details.hash) {
+                        let (_, body) = format::split_message(&details.body);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "比较 {} → {}",
+                                    format::short_hash(base),
+                                    format::short_hash(target)
+                                ))
+                                .size(15.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                            );
+                            chip_label(
+                                ui,
+                                "比较视图",
+                                theme::ACCENT_SOFT,
+                                theme::ACCENT,
+                                Color32::WHITE,
+                            );
+                        });
+                        if !body.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(body)
+                                    .size(12.0)
+                                    .color(theme::FG_SECONDARY),
+                            );
+                        }
+                        ui.add_space(5.0);
+                        ui.label(
+                            RichText::new("右侧展示从基准 A（旧）到目标 B（新）的全部文件差异；可在上方切换并排/行内与全部文件/单文件。")
+                                .size(11.0)
+                                .color(theme::FG_MUTED),
+                        );
+                    } else {
+                        let (subject, body) = format::split_message(&details.body);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(subject)
+                                    .size(15.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            if is_head {
+                                chip_label(ui, "HEAD", theme::ACCENT_SOFT, theme::ACCENT, Color32::WHITE);
+                            }
+                            if details.parents.len() > 1 {
+                                chip_label(
+                                    ui,
+                                    "合并提交",
+                                    Color32::from_rgba_unmultiplied(0xb4, 0x8c, 0xf0, 40),
+                                    theme::PURPLE,
+                                    Color32::from_rgb(0xdc, 0xc8, 0xff),
+                                );
+                            }
+                        });
+                        if !body.is_empty() {
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(body)
+                                    .size(12.5)
+                                    .color(theme::FG_SECONDARY),
+                            );
+                        }
+                        ui.add_space(7.0);
+                        meta_row(ui, "提交", |ui| {
+                            ui.label(
+                                RichText::new(&details.hash)
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(theme::FG_SECONDARY),
+                            );
+                            if ui.small_button("复制").clicked() {
+                                acts.push(DetailAction::CopyHash);
+                            }
+                        });
+                        meta_row(ui, "作者", |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} <{}>",
+                                    details.author, details.author_email
+                                ))
+                                .size(12.0)
+                                .color(theme::FG_PRIMARY),
+                            );
+                        });
+                        meta_row(ui, "日期", |ui| {
+                            let relative = format::relative_time(details.author_date);
+                            let text = if relative.is_empty() {
+                                format::absolute_time(details.author_date)
+                            } else {
+                                format!(
+                                    "{}（{}）",
+                                    format::absolute_time(details.author_date),
+                                    relative
+                                )
+                            };
+                            ui.label(RichText::new(text).size(12.0).color(theme::FG_PRIMARY))
+                                .on_hover_text("作者时间");
+                        });
+                        if details.committer != details.author
+                            || details.committer_email != details.author_email
+                        {
+                            meta_row(ui, "提交者", |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} <{}> · {}",
+                                        details.committer,
+                                        details.committer_email,
+                                        format::absolute_time(details.committer_date)
+                                    ))
+                                    .size(12.0)
+                                    .color(theme::FG_SECONDARY),
+                                );
+                            });
+                        }
+                        meta_row(ui, "父提交", |ui| {
+                            if details.parents.is_empty() {
+                                ui.label(
+                                    RichText::new("（根提交，没有父提交）")
+                                        .size(11.5)
+                                        .color(theme::FG_MUTED),
+                                );
+                            }
+                            for parent in &details.parents {
+                                let short = format::short_hash(parent);
+                                let button = egui::Button::new(
+                                    RichText::new(short)
+                                        .font(FontId::new(11.5, FontFamily::Monospace))
+                                        .color(theme::ACCENT),
+                                )
+                                .frame(false);
+                                if ui.add(button).on_hover_text(parent).clicked() {
+                                    acts.push(DetailAction::SelectCommit(parent.clone()));
+                                }
+                            }
+                        });
+                    }
+                });
+            ui.separator();
             self.ensure_all_diff();
             let ready = self
                 .all_diff_cache
@@ -4043,7 +4055,7 @@ impl GitGraphApp {
                     });
                 }
                 DetailAction::SelectCommit(hash) => self.select_commit(&hash, true),
-                DetailAction::ShowOverview => {
+                DetailAction::ShowSummary => {
                     self.selected_file = None;
                     self.reveal_tab = true;
                 }
@@ -4085,8 +4097,9 @@ impl GitGraphApp {
         }
     }
 
-    /// Sublime-Merge-style page strip above the diff: a pinned "全部更改" overview tab plus one
-    /// closable tab per auto-opened changed file.
+    /// Sublime-Merge-style page strip at the top of the panel: a pinned summary tab (commit
+    /// metadata, uncommitted form or comparison header) followed by one closable tab per
+    /// auto-opened changed file, each showing that file's diff on its own page.
     fn detail_tab_bar(
         &mut self,
         ui: &mut Ui,
@@ -4119,23 +4132,28 @@ impl GitGraphApp {
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
                             ui.horizontal(|ui| {
-                                let overview_label =
-                                    format!("全部更改 ({})", details.file_changes.len());
+                                let summary_label = summary_tab_label(&details.hash);
                                 let (response, _) = paint_detail_tab(
                                     ui,
-                                    Id::new("ggs_tab_overview"),
+                                    Id::new("ggs_tab_summary"),
                                     active.is_none(),
                                     None,
-                                    &overview_label,
+                                    &summary_label,
                                     false,
                                 );
-                                let response = response
-                                    .on_hover_text("在一个滚动视图里按顺序查看全部更改文件的差异");
+                                let summary_hover = if uncommitted {
+                                    "未提交更改的提交表单，下方依次展开全部文件差异"
+                                } else if repo::compare_parts(&details.hash).is_some() {
+                                    "比较信息与统计，下方依次展开全部文件差异"
+                                } else {
+                                    "提交摘要：哈希、父提交、作者、时间、分支与统计，下方依次展开全部文件差异"
+                                };
+                                let response = response.on_hover_text(summary_hover);
                                 if reveal && active.is_none() {
                                     ui.scroll_to_rect(response.rect, Some(Align::Center));
                                 }
                                 if response.clicked() {
-                                    acts.push(DetailAction::ShowOverview);
+                                    acts.push(DetailAction::ShowSummary);
                                 }
                                 for tab in tabs.iter() {
                                     let Some(change) = details.file_changes.get(tab.index) else {
@@ -7478,7 +7496,7 @@ mod tests {
     }
 
     #[test]
-    fn new_commit_auto_opens_tabs_and_activates_first() {
+    fn new_view_auto_opens_file_tabs_with_summary_active() {
         let paths = tab_paths(&["a.txt", "b.txt", "c.txt"]);
         let mut tabs = Vec::new();
         let mut selected = None;
@@ -7487,12 +7505,21 @@ mod tests {
             tabs.iter().map(|tab| tab.path.as_str()).collect::<Vec<_>>(),
             ["a.txt", "b.txt", "c.txt"]
         );
-        assert_eq!(selected, Some(0));
+        // Sublime Merge style: the summary tab (not a file tab) is the page shown first.
+        assert_eq!(selected, None);
 
-        // A commit without changes leaves no tabs and falls back to the overview page.
+        // A commit without changes leaves only the summary tab.
         sync_detail_tabs(&mut tabs, &mut selected, &[], false, Some("a.txt"));
         assert!(tabs.is_empty());
         assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn summary_tab_label_covers_commit_uncommitted_and_compare() {
+        assert_eq!(summary_tab_label("0123456789abcdef"), "摘要");
+        assert_eq!(summary_tab_label(UNCOMMITTED), "未提交的更改");
+        let key = repo::compare_key("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb");
+        assert_eq!(summary_tab_label(&key), "比较 aaaaaaaa → bbbbbbbb");
     }
 
     #[test]
@@ -7502,7 +7529,7 @@ mod tests {
         let mut selected = None;
         sync_detail_tabs(&mut tabs, &mut selected, &paths, false, None);
         assert_eq!(tabs.len(), MAX_AUTO_TABS);
-        assert_eq!(selected, Some(0));
+        assert_eq!(selected, None);
 
         let extra = MAX_AUTO_TABS + 3;
         open_detail_tab(&mut tabs, &mut selected, &paths, extra);
@@ -7551,7 +7578,7 @@ mod tests {
         // Closing a background tab keeps the active page.
         close_detail_tab(&mut tabs, &mut selected, 2);
         assert_eq!(selected, Some(0));
-        // Closing the last tab returns to the overview page.
+        // Closing the last file tab returns to the summary page.
         close_detail_tab(&mut tabs, &mut selected, 0);
         assert_eq!(selected, None);
         assert!(tabs.is_empty());
