@@ -214,7 +214,23 @@ impl RepoSession {
         self.tag_refs = refs.tags.clone();
         self.tags = refs.tags.iter().map(|(name, _)| name.clone()).collect();
         self.remote_branches = refs.remotes.clone();
-        self.remotes = refs.remote_names.clone();
+        // Configured remotes (git remote) rather than only those with fetched remote-tracking
+        // branches: a freshly added remote with no fetch yet must still count as configured,
+        // otherwise pushing asks the user to add a remote that already exists.
+        let configured: Vec<String> = git(&self.root, &["remote"])
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut remotes = configured;
+        for name in &refs.remote_names {
+            if !remotes.contains(name) {
+                remotes.push(name.clone());
+            }
+        }
+        self.remotes = remotes;
         self.stashes = self.read_stashes().unwrap_or_default();
         self.head_commit = git(&self.root, &["rev-parse", "--verify", "--quiet", "HEAD"])
             .ok()

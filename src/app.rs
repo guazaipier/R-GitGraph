@@ -71,6 +71,47 @@ fn execute_op(root: &Path, op: Op) -> Result<String, String> {
     execute_op_env(root, op, &[])
 }
 
+/// Extra, actionable Chinese guidance appended to common git network / authentication failures.
+fn git_error_hint(stderr: &str) -> &'static str {
+    let lower = stderr.to_ascii_lowercase();
+    const NETWORK: &[&str] = &[
+        "connection was reset",
+        "recv failure",
+        "send failure",
+        "failed to connect",
+        "connection timed out",
+        "operation timed out",
+        "could not resolve host",
+        "failed to receive handshake",
+        "empty reply from server",
+        "network is unreachable",
+        "connection refused",
+        "proxy connect",
+        "ssl_connect",
+        "ssl_error",
+        "gnutls",
+        "openssl",
+        "tls",
+    ];
+    if NETWORK.iter().any(|needle| lower.contains(needle)) {
+        return "。看起来是网络连不上远程主机：可打开「设置 → 身份、SSH 与远程地址…」在「Git 网络代理」填写本机代理（如 http://127.0.0.1:7890），或把该远程转为 SSH 后重试";
+    }
+    const AUTH: &[&str] = &[
+        "authentication failed",
+        "could not read username",
+        "permission denied",
+        "returned error: 401",
+        "returned error: 403",
+        "returned error: 407",
+        "support for password authentication was removed",
+        "terminal prompts disabled",
+    ];
+    if AUTH.iter().any(|needle| lower.contains(needle)) {
+        return "。认证失败：HTTPS 推送需用访问令牌（或 credential.helper），也可在「设置 → 身份、SSH 与远程地址…」选择 SSH 密钥并把远程转为 SSH";
+    }
+    ""
+}
+
 fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, String> {
     let git = |root: &Path, args: &[&str]| repo::git_env(root, args, envs);
     match op {
@@ -171,21 +212,25 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             Ok(format!("已删除暂存 {selector}"))
         }
         Op::Fetch => {
-            git(root, &["fetch", "--all", "--prune"])?;
+            git(root, &["fetch", "--all", "--prune"])
+                .map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
             Ok("已获取远程更新".to_string())
         }
         Op::Pull => {
-            git(root, &["pull"]).map_err(|e| format!("拉取失败：{e}"))?;
+            git(root, &["pull"]).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
             Ok("拉取完成".to_string())
         }
         Op::Push { branch, has_upstream, remote } => {
             if has_upstream {
-                git(root, &["push"]).map_err(|e| format!("推送失败：{e}"))?;
+                git(root, &["push"]).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
             } else if remote.is_empty() {
                 return Err("这个仓库没有配置远程（remote），无法推送".to_string());
             } else {
                 git(root, &["push", "-u", remote.as_str(), branch.as_str()]).map_err(|e| {
-                    format!("推送失败（已尝试推送并设置 {remote}/{branch}）：{e}")
+                    format!(
+                        "已尝试推送并设置 {remote}/{branch}：{e}{}",
+                        git_error_hint(&e)
+                    )
                 })?;
             }
             Ok("推送完成".to_string())
@@ -509,6 +554,8 @@ struct CredUi {
     test_output: Option<String>,
     helper_current: String,
     helper_input: String,
+    proxy_current: String,
+    proxy_input: String,
     remotes: Vec<CredRemoteUi>,
     new_remote_name: String,
     new_remote_url: String,
@@ -541,6 +588,7 @@ enum CredAction {
     GenerateKey { name: String, comment: String },
     TestSsh { host: String },
     SaveHelper(String),
+    SaveProxy(String),
     SetRemoteUrl { remote: String, url: String },
     AddRemote { name: String, url: String },
     RemoveRemote { name: String },
@@ -1116,17 +1164,54 @@ impl GitGraphApp {
         );
         let clear_message = matches!(&op, Op::Commit { .. });
         // Network operations honour the SSH key chosen in the credentials dialog.
-        let ssh_env: Vec<(String, String)> = self
+        let mut op_env: Vec<(String, String)> = self
             .ssh_key
             .as_deref()
             .and_then(|key| creds::ssh_command_for(Some(Path::new(key))))
             .map(|command| vec![("GIT_SSH_COMMAND".to_string(), command)])
             .unwrap_or_default();
+        // Fall back to the Windows system proxy when git has no proxy configured and the
+        // environment has none (a desktop launch does not inherit a shell's proxy variables).
+        let network_op = matches!(&op, Op::Fetch | Op::Pull | Op::Push { .. });
+        if network_op {
+            let git_proxy = {
+                let http = creds::get_identity(&root, "http.proxy");
+                if http.is_empty() {
+                    creds::get_identity(&root, "https.proxy")
+                } else {
+                    http
+                }
+            };
+            let env_proxy = [
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some());
+            if git_proxy.is_empty() && !env_proxy {
+                if let Some(proxy) = creds::windows_system_proxy() {
+                    for key in [
+                        "HTTPS_PROXY",
+                        "https_proxy",
+                        "HTTP_PROXY",
+                        "http_proxy",
+                        "ALL_PROXY",
+                        "all_proxy",
+                    ] {
+                        op_env.push((key.to_string(), proxy.clone()));
+                    }
+                }
+            }
+        }
         let (tx, rx) = channel::<Result<String, String>>();
         let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
             let env_refs: Vec<(&str, &str)> =
-                ssh_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                op_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let result = execute_op_env(&root, op, &env_refs);
             let _ = tx.send(result);
             repaint_ctx.request_repaint();
@@ -2328,7 +2413,7 @@ impl GitGraphApp {
                 });
                 ui.label(
                     RichText::new(format!(
-                        "当前仓库还没有配置远程（remote），无法推送分支 {}。填写远程名称与地址后即可保存并推送。",
+                        "推送分支 {} 需要一个远程仓库。填写远程名称与地址；如果同名远程已存在，会直接更新它的地址，不会重复添加。",
                         prompt.branch
                     ))
                     .size(12.0)
@@ -2363,14 +2448,14 @@ impl GitGraphApp {
                     let ready = !prompt.url.trim().is_empty();
                     if ui
                         .add_enabled(ready, egui::Button::new("保存并推送"))
-                        .on_hover_text(format!("git remote add {} <地址>，随后推送分支 {}", prompt.name.trim(), prompt.branch))
+                        .on_hover_text(format!("添加或更新远程 {} 的地址，随后推送分支 {}", prompt.name.trim(), prompt.branch))
                         .clicked()
                     {
                         chosen = Some(true);
                     }
                     if ui
                         .add_enabled(ready, egui::Button::new("仅保存远程"))
-                        .on_hover_text("只执行 git remote add，稍后自己点推送")
+                        .on_hover_text("只保存远程地址，稍后自己点推送")
                         .clicked()
                     {
                         chosen = Some(false);
@@ -2392,9 +2477,17 @@ impl GitGraphApp {
             };
             (prompt.name.clone(), prompt.url.clone(), prompt.branch.clone())
         };
-        match creds::add_remote(&root, &name, &url) {
-            Ok(()) => {
-                let name = name.trim().to_string();
+        let clean_name = name.trim().to_string();
+        let existing = creds::list_remotes(&root)
+            .into_iter()
+            .any(|(n, _)| n == clean_name);
+        let result = if existing {
+            creds::set_remote_url(&root, &clean_name, &url).map(|()| true)
+        } else {
+            creds::add_remote(&root, &name, &url).map(|()| false)
+        };
+        match result {
+            Ok(updated) => {
                 self.sync_session_remotes(&root);
                 self.remote_prompt = None;
                 if push_after {
@@ -2402,13 +2495,20 @@ impl GitGraphApp {
                         Op::Push {
                             branch,
                             has_upstream: false,
-                            remote: name,
+                            remote: clean_name,
                         },
                         "推送",
                         ctx,
                     );
                 } else {
-                    self.set_toast(format!("已添加远程 {name}，现在可以推送"), false);
+                    self.set_toast(
+                        if updated {
+                            format!("已更新远程 {clean_name} 的地址，现在可以推送")
+                        } else {
+                            format!("已添加远程 {clean_name}，现在可以推送")
+                        },
+                        false,
+                    );
                 }
             }
             Err(error) => {
@@ -2431,6 +2531,7 @@ impl GitGraphApp {
         let effective_name = creds::get_identity(&root, "user.name");
         let effective_email = creds::get_identity(&root, "user.email");
         let helper_current = creds::global_credential_helper(&root);
+        let proxy_current = creds::global_proxy(&root);
         let remotes = creds::list_remotes(&root)
             .into_iter()
             .map(|(name, url)| CredRemoteUi {
@@ -2464,6 +2565,8 @@ impl GitGraphApp {
             test_output: None,
             helper_current: helper_current.clone(),
             helper_input: helper_current,
+            proxy_current: proxy_current.clone(),
+            proxy_input: proxy_current,
             remotes,
             new_remote_name: String::new(),
             new_remote_url: String::new(),
@@ -3023,6 +3126,47 @@ impl GitGraphApp {
                                 .color(theme::YELLOW),
                         );
                     }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    // ---- network proxy ----
+                    ui.label(
+                        RichText::new("Git 网络代理（全局 http.proxy / https.proxy）")
+                            .strong()
+                            .size(12.5)
+                            .color(theme::ACCENT),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "当前全局代理：{}",
+                            if state.proxy_current.is_empty() {
+                                "未设置（直连）"
+                            } else {
+                                state.proxy_current.as_str()
+                            }
+                        ))
+                        .size(11.5)
+                        .color(theme::FG_SECONDARY),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.proxy_input)
+                                .hint_text("留空表示清除；如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890")
+                                .desired_width(360.0),
+                        );
+                        if ui.button("保存代理").clicked() {
+                            actions.push(CredAction::SaveProxy(state.proxy_input.clone()));
+                        }
+                        if ui.small_button("http://127.0.0.1:7890").clicked() {
+                            state.proxy_input = "http://127.0.0.1:7890".to_string();
+                        }
+                    });
+                    ui.label(
+                        RichText::new("拉取 / 推送时若报 Connection was reset、超时或连不上 GitHub，可填写本机代理软件的 HTTP 代理端口（Clash / v2ray 常见为 7890，以实际为准）；只影响 Git 与本应用的网络操作。")
+                            .size(11.0)
+                            .color(theme::FG_MUTED),
+                    );
                 });
             ui.add_space(6.0);
             if !state.error.is_empty() {
@@ -3137,6 +3281,22 @@ impl GitGraphApp {
                                 "已清除全局 credential.helper".to_string()
                             } else {
                                 format!("已设置全局 credential.helper = {cleaned}")
+                            });
+                        }
+                        Err(error) => message_error = Some(error),
+                    }
+                }
+                CredAction::SaveProxy(value) => {
+                    match creds::set_global_proxy(&root, &value) {
+                        Ok(saved) => {
+                            if let Some(state) = &mut self.cred_ui {
+                                state.proxy_current = saved.clone();
+                                state.proxy_input = saved.clone();
+                            }
+                            note = Some(if saved.is_empty() {
+                                "已清除全局 Git 代理（http.proxy / https.proxy）".to_string()
+                            } else {
+                                format!("已设置全局 Git 代理为 {saved}")
                             });
                         }
                         Err(error) => message_error = Some(error),
@@ -6691,5 +6851,35 @@ mod tests {
         assert!(repo::git(&bare, &["rev-parse", "--verify", "refs/heads/main"]).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn configured_remote_without_fetch_is_detected_and_push_hints_are_actionable() {
+        let dir = test_repo("push_configured");
+        // A remote that was added but never fetched has no refs/remotes/origin/* yet.
+        let missing = dir.join("no-such-remote.git");
+        creds::add_remote(&dir, "origin", missing.to_str().unwrap()).unwrap();
+        let session = RepoSession::open(&dir).unwrap();
+        assert_eq!(session.remotes, vec!["origin".to_string()]);
+        assert!(session.upstream.is_none());
+        // Pushing without upstream uses the configured remote instead of asking to add one.
+        let err = execute_op(
+            &dir,
+            Op::Push {
+                branch: "main".into(),
+                has_upstream: false,
+                remote: session.remotes[0].clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(!err.contains("没有配置远程"), "{err}");
+        assert!(err.contains("已尝试推送并设置 origin/main"), "{err}");
+        // Network failures come with an actionable hint instead of a bare fatal message.
+        let reset = "fatal: unable to access 'https://github.com/x/y.git/': Recv failure: Connection was reset";
+        assert!(git_error_hint(reset).contains("Git 网络代理"));
+        let auth = "fatal: Authentication failed for 'https://github.com/x/y.git/'";
+        assert!(git_error_hint(auth).contains("访问令牌"));
+        assert!(git_error_hint("fatal: something unrelated").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

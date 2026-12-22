@@ -55,8 +55,9 @@
 - Git 身份（分仓库 / 全局）：顶部显示此仓库当前生效的 `name <email>`；分别提供「仅此仓库（`git config --local`）」与「全局（`git config --global`）」两块编辑区，本仓库设置优先于全局。可为单个仓库单独设置身份并「清除本仓库设置（改用全局）」，便于工作仓库与个人仓库在同一台机器上使用不同作者。
 - SSH 密钥：列出 `~/.ssh` 中的密钥对、复制公钥、生成无口令 ed25519 密钥、在后台线程测试 `ssh -T git@主机`；选定“网络操作使用的密钥”后，fetch / pull / push 会通过 `GIT_SSH_COMMAND` 仅使用该密钥（选择持久化到配置）。
 - HTTPS 凭据助手：查看 / 设置 / 清除全局 `credential.helper`（`manager`、`manager-core`、`store`、`cache` 等，含明文 `store` 风险提示）。
-- 远程地址（remote）：每个 remote 一行，可直接编辑地址后点「保存地址」（`git remote set-url`），或一键在 HTTPS 与 SSH 形式间转换（保留 GitLab 子组路径）；下方可填写名称与地址「添加远程」（`git remote add`），每行还可「删除远程」（`git remote remove`，需二次确认）。增删后侧栏的 fetch / pull / push 远程菜单会立即同步。
+- 远程地址（remote）：每个 remote 一行，可直接编辑地址后点「保存地址」（`git remote set-url`）；同名远程已存在时「配置远程仓库」小窗会直接更新其地址而不是报错，或一键在 HTTPS 与 SSH 形式间转换（保留 GitLab 子组路径）；下方可填写名称与地址「添加远程」（`git remote add`），每行还可「删除远程」（`git remote remove`，需二次确认）。增删后侧栏的 fetch / pull / push 远程菜单会立即同步。
 - 远程地址区块紧跟在身份区之后（打开弹窗即可看到，无需滚动）；若仓库尚未配置 remote 就点工具栏「推送」，会先弹出「配置远程仓库」小窗填写远程名称与地址，可直接「保存并推送」或「仅保存远程」，不再直接报“没有配置远程”。
+- Git 网络代理：凭据弹窗里可查看 / 设置 / 清除全局 `http.proxy` / `https.proxy`（支持 `host:port` 自动补 `http://`、`socks5://`）；Git 未配置代理且环境变量也没有代理时，fetch / pull / push 会自动沿用 Windows 系统代理（注册表 `Internet Settings` 的 ProxyEnable / ProxyServer），桌面直接启动也能连上。推送 / 拉取遇到 Connection was reset、超时或认证失败时，失败提示末尾会给出对应的中文处理建议。
 
 **快捷键**
 

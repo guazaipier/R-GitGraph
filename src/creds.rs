@@ -251,22 +251,241 @@ pub fn toggle_remote_url(url: &str) -> Option<String> {
     None
 }
 
-/// Global `credential.helper` value (empty when unset).
-pub fn global_credential_helper(root: &Path) -> String {
-    crate::repo::git(root, &["config", "--global", "--get", "credential.helper"])
+/// Reads one key from the user-wide config (`--global --get`), empty when unset.
+pub fn get_global_config(root: &Path, key: &str) -> String {
+    crate::repo::git(root, &["config", "--global", "--get", key])
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
 
-/// Sets (or clears, when `value` is empty) the global `credential.helper`.
-pub fn set_global_credential_helper(root: &Path, value: &str) -> Result<(), String> {
+/// Sets (or clears, when `value` is empty) one key in the user-wide config.
+pub fn set_global_config(root: &Path, key: &str, value: &str) -> Result<(), String> {
     let value = value.trim();
     if value.is_empty() {
-        let _ = crate::repo::git(root, &["config", "--global", "--unset-all", "credential.helper"]);
+        let _ = crate::repo::git(root, &["config", "--global", "--unset-all", key]);
         return Ok(());
     }
-    crate::repo::git(root, &["config", "--global", "credential.helper", value])?;
+    crate::repo::git(root, &["config", "--global", key, value])?;
     Ok(())
+}
+
+/// Accepts `http://host:port`, `socks5://host:port`, or a bare `host:port` (assumed `http://`).
+/// Empty input means "clear the proxy". Anything else is rejected with a Chinese message.
+pub fn normalize_proxy_url(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("代理地址不能包含空格或换行".to_string());
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let lower = with_scheme.to_ascii_lowercase();
+    let rest = ["http://", "https://", "socks5h://", "socks5://", "socks4://"]
+        .iter()
+        .find_map(|scheme| lower.strip_prefix(scheme).map(|_| &with_scheme[scheme.len()..]));
+    let Some(rest) = rest else {
+        return Err("代理地址只支持 http://、https:// 或 socks5://（例如 http://127.0.0.1:7890）".to_string());
+    };
+    if rest.is_empty() || rest.contains('/') || rest.contains(' ') {
+        return Err("代理地址格式应为 协议://主机:端口，例如 http://127.0.0.1:7890".to_string());
+    }
+    Ok(with_scheme)
+}
+
+/// Current proxy from the global git config (prefers `http.proxy`, falls back to `https.proxy`).
+pub fn global_proxy(root: &Path) -> String {
+    let http = get_global_config(root, "http.proxy");
+    if !http.is_empty() {
+        http
+    } else {
+        get_global_config(root, "https.proxy")
+    }
+}
+
+/// Extracts an HTTP proxy URL from the Windows `ProxyServer` registry value.
+/// Handles a bare `host:port` and per-protocol lists like `http=...;https=...;socks=...`
+/// (prefers `https`, then `http`; SOCKS-only entries are ignored because curl needs a scheme
+/// this parser cannot infer reliably).
+pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut pick: Option<String> = None;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((scheme, addr)) = part.split_once('=') {
+            let scheme = scheme.trim().to_ascii_lowercase();
+            let addr = addr.trim();
+            if addr.is_empty() {
+                continue;
+            }
+            if scheme == "https" {
+                pick = Some(addr.to_string());
+                break;
+            }
+            if scheme == "http" && pick.is_none() {
+                pick = Some(addr.to_string());
+            }
+        } else if pick.is_none() {
+            pick = Some(part.to_string());
+        }
+    }
+    let addr = pick?;
+    if addr.contains("://") {
+        let lower = addr.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            Some(addr)
+        } else {
+            None
+        }
+    } else {
+        Some(format!("http://{addr}"))
+    }
+}
+
+/// Windows system (WinINET) proxy from the registry, used only as a fallback for network
+/// operations when neither git config `http.proxy` nor proxy environment variables are set.
+/// Git for Windows does not read the Windows proxy settings itself, so without this a desktop
+/// launch (no shell env) fails with "Connection was reset" even when the system proxy works.
+#[cfg(windows)]
+pub fn windows_system_proxy() -> Option<String> {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const KEY_READ: u32 = 0x2001_9;
+    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            ty: *mut u32,
+            data: *mut u8,
+            len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut key: isize = 0;
+    // SAFETY: valid NUL-terminated wide string and a writable out-pointer for the handle.
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let mut enabled: u32 = 0;
+    let mut ty: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let enable_name = wide("ProxyEnable");
+    // SAFETY: reading a REG_DWORD into a u32-sized buffer.
+    let enable_ok = unsafe {
+        RegQueryValueExW(
+            key,
+            enable_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            &mut enabled as *mut u32 as *mut u8,
+            &mut size,
+        )
+    } == ERROR_SUCCESS
+        && ty == REG_DWORD;
+    let mut server = String::new();
+    if enable_ok && enabled != 0 {
+        let server_name = wide("ProxyServer");
+        let mut ty = 0u32;
+        let mut size = 0u32;
+        // SAFETY: NULL data pointer asks for the required byte length only.
+        let probe = unsafe {
+            RegQueryValueExW(
+                key,
+                server_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if probe == ERROR_SUCCESS && ty == REG_SZ && size > 0 {
+            let mut buf = vec![0u8; size as usize + 2];
+            let mut read_ty = 0u32;
+            let mut read_size = buf.len() as u32;
+            // SAFETY: buffer is sized from the length query above (plus slack for a terminator).
+            let read = unsafe {
+                RegQueryValueExW(
+                    key,
+                    server_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut read_ty,
+                    buf.as_mut_ptr(),
+                    &mut read_size,
+                )
+            };
+            if read == ERROR_SUCCESS && read_ty == REG_SZ {
+                let utf16: Vec<u16> = buf[..read_size as usize]
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .take_while(|&unit| unit != 0)
+                    .collect();
+                server = String::from_utf16_lossy(&utf16);
+            }
+        }
+    }
+    // SAFETY: `key` came from a successful RegOpenKeyExW and is closed exactly once.
+    unsafe {
+        RegCloseKey(key);
+    }
+    if enable_ok && enabled != 0 {
+        parse_windows_proxy_server(&server)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn windows_system_proxy() -> Option<String> {
+    None
+}
+
+/// Saves (or clears) the proxy for git network operations in the global config.
+/// Git applies `http.proxy` to both HTTP and HTTPS remotes, so both keys are kept in sync.
+pub fn set_global_proxy(root: &Path, input: &str) -> Result<String, String> {
+    let value = normalize_proxy_url(input)?;
+    set_global_config(root, "http.proxy", &value)?;
+    set_global_config(root, "https.proxy", &value)?;
+    Ok(value)
+}
+
+/// Global `credential.helper` value (empty when unset).
+pub fn global_credential_helper(root: &Path) -> String {
+    get_global_config(root, "credential.helper")
+}
+
+/// Sets (or clears, when `value` is empty) the global `credential.helper`.
+pub fn set_global_credential_helper(root: &Path, value: &str) -> Result<(), String> {
+    set_global_config(root, "credential.helper", value)
 }
 
 /// Reads `key` (e.g. `user.name`) effective value: local repo config with global fallback.
@@ -500,5 +719,56 @@ mod tests {
         assert_eq!(list_remotes(&dir).len(), 1);
         assert!(remove_remote(&dir, "upstream").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_url_normalization_accepts_bare_host_port_and_socks() {
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7890").unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            normalize_proxy_url(" socks5://127.0.0.1:1080 ").unwrap(),
+            "socks5://127.0.0.1:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url("HTTP://127.0.0.1:8080").unwrap(),
+            "HTTP://127.0.0.1:8080"
+        );
+        assert_eq!(normalize_proxy_url("   ").unwrap(), "");
+        assert!(normalize_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(normalize_proxy_url("http://127.0.0.1:7890/extra").is_err());
+        assert!(normalize_proxy_url("http://127.0.0.1 7890").is_err());
+    }
+
+    #[test]
+    fn windows_proxy_server_value_is_parsed_conservatively() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080")
+                .as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;socks=127.0.0.1:1080").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        // SOCKS-only or empty values are ignored instead of guessing a scheme.
+        assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:1080"), None);
+        assert_eq!(parse_windows_proxy_server(""), None);
+        assert_eq!(parse_windows_proxy_server("ftp=127.0.0.1:21"), None);
+    }
+
+    #[test]
+    fn windows_system_proxy_returns_a_usable_url_when_configured() {
+        if let Some(proxy) = windows_system_proxy() {
+            assert!(
+                proxy.starts_with("http://") || proxy.starts_with("https://"),
+                "unexpected proxy value: {proxy}"
+            );
+        }
     }
 }
