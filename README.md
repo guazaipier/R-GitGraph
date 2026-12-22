@@ -51,10 +51,10 @@
 
 **SSH 密钥与凭据管理**（菜单 设置 → SSH 密钥与凭据…）
 
-- 仓库身份：读写 `user.name` / `user.email`（本仓库或 `--global`）。
+- Git 身份（分仓库 / 全局）：顶部显示此仓库当前生效的 `name <email>`；分别提供「仅此仓库（`git config --local`）」与「全局（`git config --global`）」两块编辑区，本仓库设置优先于全局。可为单个仓库单独设置身份并「清除本仓库设置（改用全局）」，便于工作仓库与个人仓库在同一台机器上使用不同作者。
 - SSH 密钥：列出 `~/.ssh` 中的密钥对、复制公钥、生成无口令 ed25519 密钥、在后台线程测试 `ssh -T git@主机`；选定“网络操作使用的密钥”后，fetch / pull / push 会通过 `GIT_SSH_COMMAND` 仅使用该密钥（选择持久化到配置）。
 - HTTPS 凭据助手：查看 / 设置 / 清除全局 `credential.helper`（`manager`、`manager-core`、`store`、`cache` 等，含明文 `store` 风险提示）。
-- 远程地址：查看每个 remote 的 URL，并在 HTTPS 与 SSH 形式间一键改写（保留 GitLab 子组路径）。
+- 远程地址（remote）：每个 remote 一行，可直接编辑地址后点「保存地址」（`git remote set-url`），或一键在 HTTPS 与 SSH 形式间转换（保留 GitLab 子组路径）；下方可填写名称与地址「添加远程」（`git remote add`），每行还可「删除远程」（`git remote remove`，需二次确认）。增删后侧栏的 fetch / pull / push 远程菜单会立即同步。
 
 **快捷键**
 
@@ -109,7 +109,7 @@ src/
   diff.rs          统一差异解析与并排（old | new）行对齐
   rebase.rs        交互式 rebase 计划、todo 生成与 git 编辑器助手
   conflict.rs      冲突标记解析与按选择重组文件
-  creds.rs         SSH 密钥、凭据助手与远程 URL 改写
+  creds.rs         SSH 密钥、凭据助手、分仓库/全局身份与远程增删改
   graph_layout.rs  泳道布局算法（移植自 Git Graph）
   graph_view.rs    提交列表虚拟化绘制与分支线/节点/徽标
   theme.rs         深色主题配色与中文字体回退

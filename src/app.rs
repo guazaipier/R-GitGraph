@@ -489,9 +489,17 @@ struct ConflictUi {
 
 /// State of the SSH key / credentials dialog.
 struct CredUi {
-    identity_name: String,
-    identity_email: String,
-    identity_global: bool,
+    /// Values stored in this repository's own config (`--local`).
+    local_name: String,
+    local_email: String,
+    /// Whether the repository has any local identity keys set (drives the "clear" button).
+    local_override: bool,
+    /// Values stored in the user-wide config (`--global`).
+    global_name: String,
+    global_email: String,
+    /// Effective values git will actually use (local override, else global).
+    effective_name: String,
+    effective_email: String,
     keys: Vec<creds::SshKey>,
     new_key_name: String,
     new_key_comment: String,
@@ -501,19 +509,33 @@ struct CredUi {
     test_output: Option<String>,
     helper_current: String,
     helper_input: String,
-    remotes: Vec<(String, String)>,
+    remotes: Vec<CredRemoteUi>,
+    new_remote_name: String,
+    new_remote_url: String,
     error: String,
     note: String,
+}
+
+/// One editable remote row in the credentials dialog.
+struct CredRemoteUi {
+    name: String,
+    url: String,
+    /// Last URL known to be stored in git config; saving is only offered when `url` differs.
+    original: String,
+    confirm_remove: bool,
 }
 
 /// Deferred action from the credentials dialog, applied after the modal closure ends.
 enum CredAction {
     SaveIdentity { name: String, email: String, global: bool },
+    ClearLocalIdentity,
     SelectKey(Option<String>),
     GenerateKey { name: String, comment: String },
     TestSsh { host: String },
     SaveHelper(String),
-    ToggleRemote { remote: String, new_url: String },
+    SetRemoteUrl { remote: String, url: String },
+    AddRemote { name: String, url: String },
+    RemoveRemote { name: String },
 }
 
 
@@ -2256,20 +2278,37 @@ impl GitGraphApp {
     fn open_credentials(&mut self) {
         let Some(session) = &self.session else { return };
         let root = session.root.clone();
-        let identity_name = creds::get_identity(&root, "user.name");
-        let identity_email = creds::get_identity(&root, "user.email");
+        let local_name = creds::get_identity_scoped(&root, "user.name", false);
+        let local_email = creds::get_identity_scoped(&root, "user.email", false);
+        let global_name = creds::get_identity_scoped(&root, "user.name", true);
+        let global_email = creds::get_identity_scoped(&root, "user.email", true);
+        let effective_name = creds::get_identity(&root, "user.name");
+        let effective_email = creds::get_identity(&root, "user.email");
         let helper_current = creds::global_credential_helper(&root);
-        let remotes = creds::list_remotes(&root);
+        let remotes = creds::list_remotes(&root)
+            .into_iter()
+            .map(|(name, url)| CredRemoteUi {
+                original: url.clone(),
+                name,
+                url,
+                confirm_remove: false,
+            })
+            .collect();
         let keys = creds::list_keys();
-        let new_key_comment = if identity_email.is_empty() {
+        let new_key_comment = if effective_email.is_empty() {
             "git-graph-studio".to_string()
         } else {
-            identity_email.clone()
+            effective_email.clone()
         };
+        let local_override = !local_name.is_empty() || !local_email.is_empty();
         self.cred_ui = Some(CredUi {
-            identity_name,
-            identity_email,
-            identity_global: false,
+            local_name,
+            local_email,
+            local_override,
+            global_name,
+            global_email,
+            effective_name,
+            effective_email,
             keys,
             new_key_name: String::new(),
             new_key_comment,
@@ -2280,9 +2319,22 @@ impl GitGraphApp {
             helper_current: helper_current.clone(),
             helper_input: helper_current,
             remotes,
+            new_remote_name: String::new(),
+            new_remote_url: String::new(),
             error: String::new(),
             note: String::new(),
         });
+    }
+
+    /// Keeps the session's remote names in step with `git remote` after add / remove, so the
+    /// fetch / pull / push menus pick up the change without a full repository reload.
+    fn sync_session_remotes(&mut self, root: &Path) {
+        if let Some(session) = &mut self.session {
+            session.remotes = creds::list_remotes(root)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+        }
     }
 
     fn poll_cred_test(&mut self, ctx: &egui::Context) {
@@ -2348,36 +2400,139 @@ impl GitGraphApp {
                     ui.set_min_width(ui.available_width());
                     // ---- identity ----
                     ui.label(
-                        RichText::new("仓库身份（提交作者）")
+                        RichText::new("Git 身份（提交作者）")
                             .strong()
                             .size(12.5)
                             .color(theme::ACCENT),
                     );
                     ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.label("user.name");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.identity_name)
-                                .hint_text("例如 Zhang San")
-                                .desired_width(170.0),
-                        );
-                        ui.label("user.email");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.identity_email)
-                                .hint_text("name@example.com")
-                                .desired_width(220.0),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut state.identity_global, "写入全局配置（--global，影响所有仓库）");
-                        if ui.button("保存身份").clicked() {
-                            actions.push(CredAction::SaveIdentity {
-                                name: state.identity_name.clone(),
-                                email: state.identity_email.clone(),
-                                global: state.identity_global,
-                            });
+                    let effective = format!(
+                        "{} <{}>",
+                        if state.effective_name.is_empty() {
+                            "未设置"
+                        } else {
+                            state.effective_name.as_str()
+                        },
+                        if state.effective_email.is_empty() {
+                            "未设置"
+                        } else {
+                            state.effective_email.as_str()
                         }
-                    });
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "此仓库当前生效：{effective}（本仓库设置优先于全局）"
+                        ))
+                        .size(11.5)
+                        .color(theme::FG_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    // ---- per-repository identity ----
+                    egui::Frame::NONE
+                        .fill(theme::BG_ROOT)
+                        .corner_radius(5)
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("仅此仓库（git config --local）")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(theme::FG_PRIMARY),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("user.name");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.local_name)
+                                        .hint_text("例如 Zhang San")
+                                        .desired_width(170.0),
+                                );
+                                ui.label("user.email");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.local_email)
+                                        .hint_text("name@example.com")
+                                        .desired_width(220.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("保存到本仓库")
+                                    .on_hover_text("写入当前仓库的 .git/config，只影响这个仓库的提交与推送身份")
+                                    .clicked()
+                                {
+                                    actions.push(CredAction::SaveIdentity {
+                                        name: state.local_name.clone(),
+                                        email: state.local_email.clone(),
+                                        global: false,
+                                    });
+                                }
+                                if ui
+                                    .add_enabled(
+                                        state.local_override,
+                                        egui::Button::new("清除本仓库设置（改用全局）"),
+                                    )
+                                    .on_hover_text("删除本仓库 .git/config 中的 user.name / user.email，回退到全局身份")
+                                    .clicked()
+                                {
+                                    actions.push(CredAction::ClearLocalIdentity);
+                                }
+                                if state.local_override {
+                                    ui.label(
+                                        RichText::new("已单独设置")
+                                            .size(10.5)
+                                            .color(theme::GREEN),
+                                    );
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(theme::BG_ROOT)
+                        .corner_radius(5)
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("全局（git config --global）")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(theme::FG_PRIMARY),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("user.name");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.global_name)
+                                        .hint_text("例如 Zhang San")
+                                        .desired_width(170.0),
+                                );
+                                ui.label("user.email");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.global_email)
+                                        .hint_text("name@example.com")
+                                        .desired_width(220.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("保存到全局")
+                                    .on_hover_text("写入用户级 git 配置，影响所有未单独设置本仓库身份的仓库")
+                                    .clicked()
+                                {
+                                    actions.push(CredAction::SaveIdentity {
+                                        name: state.global_name.clone(),
+                                        email: state.global_email.clone(),
+                                        global: true,
+                                    });
+                                }
+                            });
+                        });
+                    ui.label(
+                        RichText::new("同一台机器上工作仓库与个人仓库可各自设置不同身份：只要本仓库里有 --local 值，就以本仓库为准。")
+                            .size(11.0)
+                            .color(theme::FG_MUTED),
+                    );
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
@@ -2603,48 +2758,125 @@ impl GitGraphApp {
                             .size(12.5)
                             .color(theme::ACCENT),
                     );
+                    ui.label(
+                        RichText::new("可直接编辑地址后保存（git remote set-url），也可添加新远程或删除已有远程（git remote add / remove）。")
+                            .size(11.0)
+                            .color(theme::FG_MUTED),
+                    );
+                    ui.add_space(3.0);
                     if state.remotes.is_empty() {
                         ui.label(
-                            RichText::new("此仓库还没有配置远程")
+                            RichText::new("此仓库还没有配置远程，可在下方添加（例如 origin）")
                                 .size(11.5)
                                 .color(theme::FG_MUTED),
                         );
                     }
-                    for (name, url) in &state.remotes {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(name)
-                                    .strong()
-                                    .font(FontId::new(11.5, FontFamily::Monospace))
-                                    .color(theme::FG_PRIMARY),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(url)
-                                        .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(theme::FG_SECONDARY),
-                                )
-                                .truncate(),
-                            );
-                            if let Some(new_url) = creds::toggle_remote_url(url) {
-                                let label = if new_url.starts_with("https://") {
-                                    "转为 HTTPS"
-                                } else {
-                                    "转为 SSH"
-                                };
-                                if ui
-                                    .small_button(label)
-                                    .on_hover_text(format!("改为 {new_url}"))
-                                    .clicked()
-                                {
-                                    actions.push(CredAction::ToggleRemote {
-                                        remote: name.clone(),
-                                        new_url,
-                                    });
-                                }
-                            }
-                        });
+                    for remote in &mut state.remotes {
+                        let name = remote.name.clone();
+                        let dirty = remote.url.trim() != remote.original;
+                        egui::Frame::NONE
+                            .fill(theme::BG_ROOT)
+                            .corner_radius(5)
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&name)
+                                            .strong()
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(theme::FG_PRIMARY),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut remote.url)
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .hint_text("仓库地址，如 https://github.com/owner/repo.git")
+                                            .desired_width(430.0),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            dirty && !remote.url.trim().is_empty(),
+                                            egui::Button::new("保存地址"),
+                                        )
+                                        .on_hover_text("git remote set-url")
+                                        .clicked()
+                                    {
+                                        actions.push(CredAction::SetRemoteUrl {
+                                            remote: name.clone(),
+                                            url: remote.url.trim().to_string(),
+                                        });
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if let Some(new_url) = creds::toggle_remote_url(remote.url.trim()) {
+                                        let label = if new_url.starts_with("https://") {
+                                            "转为 HTTPS"
+                                        } else {
+                                            "转为 SSH"
+                                        };
+                                        if ui
+                                            .small_button(label)
+                                            .on_hover_text(format!("改为 {new_url} 并保存"))
+                                            .clicked()
+                                        {
+                                            actions.push(CredAction::SetRemoteUrl {
+                                                remote: name.clone(),
+                                                url: new_url,
+                                            });
+                                        }
+                                    }
+                                    if remote.confirm_remove {
+                                        if ui
+                                            .button(RichText::new("确认删除？").color(theme::RED))
+                                            .on_hover_text("git remote remove，同时删除对应的远程跟踪分支")
+                                            .clicked()
+                                        {
+                                            actions.push(CredAction::RemoveRemote { name: name.clone() });
+                                        }
+                                        if ui.small_button("取消").clicked() {
+                                            remote.confirm_remove = false;
+                                        }
+                                    } else if ui
+                                        .small_button("删除远程")
+                                        .on_hover_text("git remote remove")
+                                        .clicked()
+                                    {
+                                        remote.confirm_remove = true;
+                                    }
+                                    if dirty {
+                                        ui.label(
+                                            RichText::new("地址已修改，尚未保存")
+                                                .size(10.5)
+                                                .color(theme::YELLOW),
+                                        );
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
                     }
+                    ui.horizontal(|ui| {
+                        ui.label("新增");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.new_remote_name)
+                                .hint_text("名称，如 origin")
+                                .desired_width(120.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.new_remote_url)
+                                .hint_text("https://github.com/owner/repo.git 或 git@github.com:owner/repo.git")
+                                .desired_width(430.0),
+                        );
+                        if ui
+                            .button("添加远程")
+                            .on_hover_text("git remote add")
+                            .clicked()
+                        {
+                            actions.push(CredAction::AddRemote {
+                                name: state.new_remote_name.clone(),
+                                url: state.new_remote_url.clone(),
+                            });
+                        }
+                    });
                 });
             ui.add_space(6.0);
             if !state.error.is_empty() {
@@ -2671,12 +2903,41 @@ impl GitGraphApp {
                         .and_then(|_| creds::set_identity(&root, "user.email", &email, global));
                     match result {
                         Ok(()) => {
+                            if let Some(state) = &mut self.cred_ui {
+                                if global {
+                                    state.global_name = name.trim().to_string();
+                                    state.global_email = email.trim().to_string();
+                                } else {
+                                    state.local_name = name.trim().to_string();
+                                    state.local_email = email.trim().to_string();
+                                    state.local_override = true;
+                                }
+                                state.effective_name = creds::get_identity(&root, "user.name");
+                                state.effective_email = creds::get_identity(&root, "user.email");
+                            }
                             note = Some(format!(
                                 "已保存身份到{}配置：{} <{}>",
                                 if global { "全局" } else { "本仓库" },
                                 name.trim(),
                                 email.trim()
                             ));
+                        }
+                        Err(error) => message_error = Some(error),
+                    }
+                }
+                CredAction::ClearLocalIdentity => {
+                    let result = creds::unset_identity(&root, "user.name", false)
+                        .and_then(|_| creds::unset_identity(&root, "user.email", false));
+                    match result {
+                        Ok(()) => {
+                            if let Some(state) = &mut self.cred_ui {
+                                state.local_name.clear();
+                                state.local_email.clear();
+                                state.local_override = false;
+                                state.effective_name = creds::get_identity(&root, "user.name");
+                                state.effective_email = creds::get_identity(&root, "user.email");
+                            }
+                            note = Some("已清除本仓库的身份设置，此仓库提交将使用全局身份".to_string());
                         }
                         Err(error) => message_error = Some(error),
                     }
@@ -2735,19 +2996,51 @@ impl GitGraphApp {
                         Err(error) => message_error = Some(error),
                     }
                 }
-                CredAction::ToggleRemote { remote, new_url } => {
-                    match repo::git(&root, &["remote", "set-url", remote.as_str(), new_url.as_str()]) {
-                        Ok(_) => {
+                CredAction::SetRemoteUrl { remote, url } => {
+                    match creds::set_remote_url(&root, &remote, &url) {
+                        Ok(()) => {
+                            let cleaned = url.trim().to_string();
                             if let Some(state) = &mut self.cred_ui {
-                                if let Some(entry) = state.remotes.iter_mut().find(|(name, _)| name == &remote) {
-                                    entry.1 = new_url.clone();
+                                if let Some(row) = state.remotes.iter_mut().find(|row| row.name == remote) {
+                                    row.url = cleaned.clone();
+                                    row.original = cleaned.clone();
+                                    row.confirm_remove = false;
                                 }
                             }
-                            note = Some(format!("远程 {remote} 地址已更新为 {new_url}"));
+                            note = Some(format!("远程 {remote} 地址已更新为 {cleaned}"));
                         }
                         Err(error) => message_error = Some(error),
                     }
                 }
+                CredAction::AddRemote { name, url } => match creds::add_remote(&root, &name, &url) {
+                    Ok(()) => {
+                        let clean_name = name.trim().to_string();
+                        let clean_url = url.trim().to_string();
+                        if let Some(state) = &mut self.cred_ui {
+                            state.remotes.push(CredRemoteUi {
+                                name: clean_name.clone(),
+                                url: clean_url.clone(),
+                                original: clean_url.clone(),
+                                confirm_remove: false,
+                            });
+                            state.new_remote_name.clear();
+                            state.new_remote_url.clear();
+                        }
+                        self.sync_session_remotes(&root);
+                        note = Some(format!("已添加远程 {clean_name}：{clean_url}"));
+                    }
+                    Err(error) => message_error = Some(error),
+                },
+                CredAction::RemoveRemote { name } => match creds::remove_remote(&root, &name) {
+                    Ok(()) => {
+                        if let Some(state) = &mut self.cred_ui {
+                            state.remotes.retain(|row| row.name != name);
+                        }
+                        self.sync_session_remotes(&root);
+                        note = Some(format!("已删除远程 {name}"));
+                    }
+                    Err(error) => message_error = Some(error),
+                },
             }
         }
         if let Some(state) = &mut self.cred_ui {

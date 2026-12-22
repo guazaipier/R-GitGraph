@@ -269,9 +269,18 @@ pub fn set_global_credential_helper(root: &Path, value: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Reads `key` (e.g. `user.name`) from local repo config, falling back to the global value.
+/// Reads `key` (e.g. `user.name`) effective value: local repo config with global fallback.
 pub fn get_identity(root: &Path, key: &str) -> String {
     crate::repo::git(root, &["config", "--get", key])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Reads `key` from one scope only, without falling back: `--local` for this repository or
+/// `--global` for the user-wide config. Empty when that scope has no value.
+pub fn get_identity_scoped(root: &Path, key: &str, global: bool) -> String {
+    let scope = if global { "--global" } else { "--local" };
+    crate::repo::git(root, &["config", scope, "--get", key])
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
@@ -280,6 +289,17 @@ pub fn get_identity(root: &Path, key: &str) -> String {
 pub fn set_identity(root: &Path, key: &str, value: &str, global: bool) -> Result<(), String> {
     let scope = if global { "--global" } else { "--local" };
     crate::repo::git(root, &["config", scope, key, value.trim()])?;
+    Ok(())
+}
+
+/// Removes `key` from one scope only. Absent keys are treated as already cleared, which is what
+/// lets "clear this repository's identity" fall back to the global value.
+pub fn unset_identity(root: &Path, key: &str, global: bool) -> Result<(), String> {
+    if get_identity_scoped(root, key, global).is_empty() {
+        return Ok(());
+    }
+    let scope = if global { "--global" } else { "--local" };
+    crate::repo::git(root, &["config", scope, "--unset-all", key])?;
     Ok(())
 }
 
@@ -294,6 +314,61 @@ pub fn list_remotes(root: &Path) -> Vec<(String, String)> {
         remotes.push((name.to_string(), url));
     }
     remotes
+}
+
+/// Validates a remote nickname the way git's ref naming would accept it for `remote add`.
+pub fn validate_remote_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("远程名称不能为空（常用 origin）".to_string());
+    }
+    if name.starts_with('-')
+        || name.contains([' ', '\t', '\n', '\r', '/', '\\', ':', '~', '^', '?', '*', '[', ']'])
+        || name.contains("..")
+    {
+        return Err("远程名称不合法：不能包含空白、斜杠或 ~ ^ ? * [ ] : 等字符，也不能以 - 开头".to_string());
+    }
+    Ok(())
+}
+
+/// Validates a remote URL / path given in the dialog.
+pub fn validate_remote_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("远程地址不能为空".to_string());
+    }
+    if url.chars().any(|c| c.is_control()) {
+        return Err("远程地址不能包含换行或控制字符".to_string());
+    }
+    Ok(())
+}
+
+/// Adds a new remote (`git remote add <name> <url>`).
+pub fn add_remote(root: &Path, name: &str, url: &str) -> Result<(), String> {
+    let name = name.trim();
+    let url = url.trim();
+    validate_remote_name(name)?;
+    validate_remote_url(url)?;
+    let existing = list_remotes(root);
+    if existing.iter().any(|(n, _)| n == name) {
+        return Err(format!("远程 {name} 已存在；直接修改它的地址并保存即可"));
+    }
+    crate::repo::git(root, &["remote", "add", name, url])?;
+    Ok(())
+}
+
+/// Changes an existing remote's URL (`git remote set-url <name> <url>`).
+pub fn set_remote_url(root: &Path, name: &str, url: &str) -> Result<(), String> {
+    let url = url.trim();
+    validate_remote_url(url)?;
+    crate::repo::git(root, &["remote", "set-url", name, url])?;
+    Ok(())
+}
+
+/// Removes a remote (`git remote remove <name>`); its remote-tracking branches go too.
+pub fn remove_remote(root: &Path, name: &str) -> Result<(), String> {
+    crate::repo::git(root, &["remote", "remove", name])?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -362,6 +437,68 @@ mod tests {
             list_remotes(&dir)[0].1,
             "git@github.com:owner/repo.git"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_identity_supports_per_repo_override_and_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "ggs_scope_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::repo::git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        set_identity(&dir, "user.name", "Repo Alice", false).unwrap();
+        set_identity(&dir, "user.email", "repo@example.com", false).unwrap();
+        assert_eq!(get_identity_scoped(&dir, "user.name", false), "Repo Alice");
+        assert_eq!(get_identity(&dir, "user.name"), "Repo Alice");
+        unset_identity(&dir, "user.name", false).unwrap();
+        unset_identity(&dir, "user.email", false).unwrap();
+        assert_eq!(get_identity_scoped(&dir, "user.name", false), "");
+        assert_eq!(get_identity_scoped(&dir, "user.email", false), "");
+        // Without a local override the effective value falls back to the global config.
+        assert_eq!(
+            get_identity(&dir, "user.name"),
+            get_identity_scoped(&dir, "user.name", true)
+        );
+        // Clearing an already absent key is a no-op.
+        unset_identity(&dir, "user.name", false).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remotes_can_be_added_edited_and_removed() {
+        let dir = std::env::temp_dir().join(format!(
+            "ggs_remote_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::repo::git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        assert!(add_remote(&dir, "", "https://example.com/a.git").is_err());
+        assert!(add_remote(&dir, "bad name", "https://example.com/a.git").is_err());
+        assert!(add_remote(&dir, "origin", "  ").is_err());
+        add_remote(&dir, "origin", "https://github.com/owner/repo.git").unwrap();
+        assert_eq!(
+            list_remotes(&dir),
+            vec![(
+                "origin".to_string(),
+                "https://github.com/owner/repo.git".to_string()
+            )]
+        );
+        assert!(add_remote(&dir, "origin", "https://example.com/other.git").is_err());
+        set_remote_url(&dir, "origin", "git@github.com:owner/repo.git").unwrap();
+        assert_eq!(list_remotes(&dir)[0].1, "git@github.com:owner/repo.git");
+        add_remote(&dir, "upstream", "https://github.com/up/repo.git").unwrap();
+        assert_eq!(list_remotes(&dir).len(), 2);
+        remove_remote(&dir, "upstream").unwrap();
+        assert_eq!(list_remotes(&dir).len(), 1);
+        assert!(remove_remote(&dir, "upstream").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
