@@ -12,6 +12,7 @@ use egui::{
     RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 
+use crate::conflict::{self, Choice, Segment};
 use crate::diff::{self, parse_diff, DiffKind, DiffLine, SideRow, MAX_DIFF_LINES};
 use crate::format;
 use crate::graph_view::{self, fit_text, GraphAction, ResetKind};
@@ -55,6 +56,8 @@ enum Op {
     ContinueOperation(&'static str),
     /// Abort a paused merge / rebase / cherry-pick / revert.
     AbortOperation(&'static str),
+    /// Writes the resolved content of a conflicted file and stages it.
+    ResolveFile { path: String, content: String },
 }
 
 /// Path of this executable when git re-invokes it as a sequence/commit editor.
@@ -300,6 +303,16 @@ fn execute_op(root: &Path, op: Op) -> Result<String, String> {
             let label = operation_label(kind);
             Ok(format!("已中止{label}"))
         }
+        Op::ResolveFile { path, content } => {
+            let full = root.join(&path);
+            if let Some(parent) = full.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&full, content.as_bytes()).map_err(|e| format!("写入 {path} 失败：{e}"))?;
+            git(root, &["add", "--", path.as_str()])
+                .map_err(|e| format!("已写入 {path}，但暂存失败：{e}"))?;
+            Ok(format!("已保存并暂存 {path}"))
+        }
     }
 }
 
@@ -405,7 +418,63 @@ enum DetailAction {
     SelectFile(usize),
     OpenFile(usize),
     CopyHash,
+    ResolveConflict(String),
 }
+
+/// One conflicted file loaded into the interactive conflict resolver.
+struct ConflictFile {
+    path: String,
+    /// Original file used CRLF line endings.
+    crlf: bool,
+    segments: Vec<Segment>,
+    choices: Vec<Choice>,
+    /// Read problem (binary file, missing from the working tree, ...).
+    load_error: Option<String>,
+}
+
+impl ConflictFile {
+    fn load(session: &RepoSession, path: &str) -> ConflictFile {
+        match session.read_conflict_file(path) {
+            Ok(text) => {
+                let crlf = conflict::had_crlf(&text);
+                let segments = conflict::parse(&text);
+                let choices = vec![Choice::default(); conflict::conflict_count(&segments)];
+                ConflictFile {
+                    path: path.to_string(),
+                    crlf,
+                    segments,
+                    choices,
+                    load_error: None,
+                }
+            }
+            Err(message) => ConflictFile {
+                path: path.to_string(),
+                crlf: false,
+                segments: Vec::new(),
+                choices: Vec::new(),
+                load_error: Some(message),
+            },
+        }
+    }
+
+    fn conflicts(&self) -> usize {
+        conflict::conflict_count(&self.segments)
+    }
+
+    fn resolved_content(&self) -> String {
+        let text = conflict::render(&self.segments, &self.choices);
+        conflict::apply_eol(&text, self.crlf)
+    }
+}
+
+/// State of the interactive conflict-resolution editor.
+struct ConflictUi {
+    selected: usize,
+    files: Vec<ConflictFile>,
+    abort_armed: bool,
+    error: String,
+}
+
 
 /// How the right-hand pane presents changed files.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -509,6 +578,7 @@ pub struct GitGraphApp {
     recent: Vec<String>,
     about: bool,
     load_more: bool,
+    conflict_editor: Option<ConflictUi>,
 }
 
 impl GitGraphApp {
@@ -548,6 +618,7 @@ impl GitGraphApp {
             recent,
             about: false,
             load_more: false,
+            conflict_editor: None,
         };
         // Command line argument > current directory.
         let start = std::env::args()
@@ -624,6 +695,7 @@ impl GitGraphApp {
                 self.commit_message.clear();
                 self.amend = false;
                 self.modal = None;
+                self.conflict_editor = None;
                 self.reload_counter += 1;
                 self.reload_repo();
                 self.push_recent(&root.to_string_lossy());
@@ -878,12 +950,14 @@ impl GitGraphApp {
                             self.details_key = None;
                         }
                         self.reload_repo();
+                        self.sync_conflict_editor_after_reload();
                     }
                     Err(err) => {
                         self.set_toast(format!("{label}失败：{err}"), true);
                         // Reload anyway: a conflicted merge / cherry-pick leaves a half-done state
                         // that the user should see in the working tree list.
                         self.reload_repo();
+                        self.sync_conflict_editor_after_reload();
                     }
                 }
                 ctx.request_repaint();
@@ -1367,6 +1441,635 @@ impl GitGraphApp {
         self.compare_base = None;
         if self.compare.is_some() {
             self.exit_compare_view();
+        }
+    }
+
+    /* ---------- conflict resolution ---------- */
+
+    fn open_conflict_editor(&mut self, focus: Option<&str>) {
+        let Some(session) = &self.session else { return };
+        let paths: Vec<String> = session
+            .status
+            .iter()
+            .filter(|change| change.conflicted)
+            .map(|change| change.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.set_toast("当前没有需要解决的冲突文件".to_string(), true);
+            return;
+        }
+        let files: Vec<ConflictFile> = paths
+            .iter()
+            .map(|path| ConflictFile::load(session, path))
+            .collect();
+        let selected = focus
+            .and_then(|needle| files.iter().position(|file| file.path == needle))
+            .unwrap_or(0);
+        self.conflict_editor = Some(ConflictUi {
+            selected,
+            files,
+            abort_armed: false,
+            error: String::new(),
+        });
+    }
+
+    /// Re-reads the conflicted file list into the open editor, keeping the selected path.
+    fn refresh_conflict_editor(&mut self) {
+        let Some(state) = &self.conflict_editor else { return };
+        let selected_path = state.files.get(state.selected).map(|f| f.path.clone());
+        let files: Vec<ConflictFile> = {
+            let Some(session) = &self.session else {
+                self.conflict_editor = None;
+                return;
+            };
+            session
+                .status
+                .iter()
+                .filter(|change| change.conflicted)
+                .map(|change| ConflictFile::load(session, &change.path))
+                .collect()
+        };
+        let selected = selected_path
+            .and_then(|path| files.iter().position(|file| file.path == path))
+            .unwrap_or(0);
+        if let Some(state) = &mut self.conflict_editor {
+            state.files = files;
+            state.selected = selected.min(state.files.len().saturating_sub(1));
+            state.abort_armed = false;
+            state.error.clear();
+        }
+    }
+
+    /// After every job completion / failure: open the resolver on new conflicts, refresh an open
+    /// editor, or close it once the operation finished and nothing is left unresolved.
+    fn sync_conflict_editor_after_reload(&mut self) {
+        let Some(session) = &self.session else {
+            self.conflict_editor = None;
+            return;
+        };
+        let has_conflicts = session.status.iter().any(|change| change.conflicted);
+        let operation = session.operation;
+        if self.conflict_editor.is_none() {
+            if operation.is_some() && has_conflicts {
+                self.open_conflict_editor(None);
+            }
+            return;
+        }
+        if !has_conflicts && operation.is_none() {
+            self.conflict_editor = None;
+            return;
+        }
+        self.refresh_conflict_editor();
+    }
+
+    /// Inline banner shown at the top of the right pane while a merge / rebase / cherry-pick /
+    /// revert is paused on conflicts.
+    fn operation_banner(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let Some(session) = &self.session else { return };
+        let Some(op) = session.operation else { return };
+        let conflicts = session.status.iter().filter(|change| change.conflicted).count();
+        let mut open_editor = false;
+        let mut continue_op = false;
+        let mut abort_op = false;
+        let idle = self.busy.is_none();
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(0x3a, 0x2c, 0x1a))
+            .stroke(Stroke::new(1.0, theme::YELLOW.gamma_multiply(0.55)))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} 进行中", operation_label(op).trim()))
+                            .size(12.0)
+                            .strong()
+                            .color(theme::YELLOW),
+                    );
+                    if conflicts > 0 {
+                        ui.label(
+                            RichText::new(format!("· 还有 {conflicts} 个冲突文件未解决"))
+                                .size(11.5)
+                                .color(theme::FG_PRIMARY),
+                        );
+                        if ui
+                            .small_button("解决冲突…")
+                            .on_hover_text("打开交互式冲突解决编辑器")
+                            .clicked()
+                        {
+                            open_editor = true;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("· 冲突已全部解决，可以继续")
+                                .size(11.5)
+                                .color(theme::GREEN),
+                        );
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("继续").small())
+                        .on_hover_text(format!("git {} --continue", op))
+                        .clicked()
+                    {
+                        continue_op = true;
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("中止").small())
+                        .on_hover_text(format!("git {} --abort", op))
+                        .clicked()
+                    {
+                        abort_op = true;
+                    }
+                });
+            });
+        if open_editor {
+            self.open_conflict_editor(None);
+        } else if continue_op {
+            let remaining = self
+                .session
+                .as_ref()
+                .map(|session| session.status.iter().any(|change| change.conflicted))
+                .unwrap_or(false);
+            if remaining {
+                self.open_conflict_editor(None);
+                self.set_toast("还有冲突未解决，请先解决并暂存全部冲突文件".to_string(), true);
+            } else {
+                self.start_op(Op::ContinueOperation(op), "继续操作", ctx);
+            }
+        } else if abort_op {
+            self.modal = Some(Modal::Confirm {
+                title: "中止操作".to_string(),
+                message: format!(
+                    "确定中止正在进行的{}吗？仓库将恢复到操作开始前的状态。",
+                    operation_label(op).trim()
+                ),
+                confirm: "中止".to_string(),
+                danger: true,
+                op: Op::AbortOperation(op),
+                label: "中止操作".to_string(),
+            });
+        }
+    }
+
+    /// Interactive conflict-resolution editor (modal): per-hunk ours / theirs / both / custom
+    /// choices, live write-back + staging, and continue / abort for the paused operation.
+    fn show_conflict_editor(&mut self, ctx: &egui::Context) {
+        if self.conflict_editor.is_none() {
+            return;
+        }
+        let Some(session) = &self.session else {
+            self.conflict_editor = None;
+            return;
+        };
+        let operation = session.operation;
+        let busy = self.busy.is_some();
+        let total_conflicted = session
+            .status
+            .iter()
+            .filter(|change| change.conflicted)
+            .count();
+        let mut close = false;
+        let mut save_path: Option<String> = None;
+        let mut continue_op: Option<&'static str> = None;
+        let mut abort_op: Option<&'static str> = None;
+        let state_holder = self.conflict_editor.as_mut().unwrap();
+        let resp = egui::Modal::new(Id::new("ggs_conflict")).show(ctx, |ui| {
+            ui.set_min_width(880.0);
+            ui.set_max_width(1100.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("冲突解决")
+                        .size(16.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                if let Some(op) = operation {
+                    chip_label(
+                        ui,
+                        &format!("{} 进行中", operation_label(op).trim()),
+                        Color32::from_rgba_unmultiplied(0xe0, 0xb4, 0x4a, 40),
+                        theme::YELLOW,
+                        Color32::from_rgb(0xf2, 0xdc, 0x9e),
+                    );
+                }
+                ui.label(
+                    RichText::new(format!("· 仍未解决 {total_conflicted} 个文件"))
+                        .size(11.5)
+                        .color(theme::FG_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new("逐个冲突块选择保留「当前（ours）」「传入（theirs）」「两者」或自定义文本；保存后写入文件并 git add。全部解决后点“继续”完成操作。")
+                    .size(11.5)
+                    .color(theme::FG_MUTED),
+            );
+            ui.add_space(6.0);
+            ui.separator();
+
+            if state_holder.files.is_empty() {
+                ui.add_space(26.0);
+                ui.vertical_centered(|ui| {
+                    let text = if operation.is_some() {
+                        "所有冲突文件都已解决并暂存。点击“继续”完成操作，或“中止”放弃。"
+                    } else {
+                        "当前没有冲突文件。"
+                    };
+                    ui.label(RichText::new(text).size(13.0).color(theme::GREEN));
+                });
+                ui.add_space(26.0);
+            } else {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(224.0);
+                        ui.label(
+                            RichText::new("冲突文件")
+                                .size(11.0)
+                                .strong()
+                                .color(theme::FG_MUTED),
+                        );
+                        ui.add_space(3.0);
+                        let entries: Vec<(usize, String)> = state_holder
+                            .files
+                            .iter()
+                            .enumerate()
+                            .map(|(index, file)| {
+                                let count = file.conflicts();
+                                let text = if file.load_error.is_some() {
+                                    format!("!  {}", file.path)
+                                } else if count == 0 {
+                                    format!("✓  {}", file.path)
+                                } else {
+                                    format!("{count} 处  {}", file.path)
+                                };
+                                (index, text)
+                            })
+                            .collect();
+                        ScrollArea::vertical()
+                            .id_salt("conflict_file_list")
+                            .max_height(430.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (index, text) in &entries {
+                                    if ui
+                                        .selectable_label(
+                                            state_holder.selected == *index,
+                                            RichText::new(text.as_str()).size(12.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        state_holder.selected = *index;
+                                    }
+                                }
+                            });
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        let selected = state_holder.selected;
+                        if let Some(file) = state_holder.files.get_mut(selected) {
+                            let ConflictFile {
+                                path,
+                                segments,
+                                choices,
+                                load_error,
+                                ..
+                            } = file;
+                            let conflict_count = choices.len();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(path.as_str())
+                                        .strong()
+                                        .size(13.0)
+                                        .color(theme::FG_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{conflict_count} 处冲突"))
+                                        .size(11.0)
+                                        .color(theme::FG_MUTED),
+                                );
+                                if load_error.is_none() && conflict_count > 0 {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new("全部采用当前"))
+                                            .clicked()
+                                        {
+                                            for choice in choices.iter_mut() {
+                                                *choice = Choice::Ours;
+                                            }
+                                        }
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new("全部采用传入"))
+                                            .clicked()
+                                        {
+                                            for choice in choices.iter_mut() {
+                                                *choice = Choice::Theirs;
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            ui.add_space(4.0);
+                            if let Some(error) = load_error {
+                                ui.add_space(12.0);
+                                ui.label(RichText::new(error.as_str()).size(12.0).color(theme::YELLOW));
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "点击下方“标记为已解决（暂存）”可直接把当前工作区内容暂存；二进制文件请用外部工具处理后暂存。",
+                                    )
+                                    .size(11.5)
+                                    .color(theme::FG_MUTED),
+                                );
+                            } else {
+                                let mut conflict_index = 0usize;
+                                ScrollArea::vertical()
+                                    .id_salt("conflict_content")
+                                    .max_height(400.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        for segment in segments.iter() {
+                                            match segment {
+                                                Segment::Plain(text) => {
+                                                    let lines: Vec<&str> = text.lines().collect();
+                                                    let keep = 6usize;
+                                                    egui::Frame::NONE
+                                                        .fill(theme::BG_ROOT)
+                                                        .inner_margin(Margin::symmetric(8, 4))
+                                                        .show(ui, |ui| {
+                                                            if lines.len() > keep * 2 + 1 {
+                                                                for line in lines.iter().take(keep) {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(*line)
+                                                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                                                .color(theme::FG_MUTED),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                }
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "…（省略 {} 行）",
+                                                                        lines.len() - keep * 2
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(theme::FG_MUTED),
+                                                                );
+                                                                for line in lines.iter().skip(lines.len() - keep) {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(*line)
+                                                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                                                .color(theme::FG_MUTED),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                }
+                                                            } else {
+                                                                for line in &lines {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(*line)
+                                                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                                                .color(theme::FG_MUTED),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                }
+                                                            }
+                                                        });
+                                                    ui.add_space(2.0);
+                                                }
+                                                Segment::Conflict(hunk) => {
+                                                    let ci = conflict_index;
+                                                    conflict_index += 1;
+                                                    ui.add_space(4.0);
+                                                    egui::Frame::NONE
+                                                        .fill(theme::BG_CARD)
+                                                        .stroke(Stroke::new(1.0, theme::BORDER))
+                                                        .corner_radius(6)
+                                                        .inner_margin(Margin::symmetric(8, 6))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!("冲突块 #{}", ci + 1))
+                                                                        .size(12.0)
+                                                                        .strong()
+                                                                        .color(theme::YELLOW),
+                                                                );
+                                                                if !hunk.base.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "共同祖先（base：{}）：{} 行",
+                                                                            hunk.base_label,
+                                                                            hunk.base.len()
+                                                                        ))
+                                                                        .size(11.0)
+                                                                        .color(theme::FG_MUTED),
+                                                                    );
+                                                                }
+                                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                    let current = choices.get(ci).cloned().unwrap_or_default();
+                                                                    if ui.selectable_label(matches!(current, Choice::Custom(_)), "自定义").clicked() {
+                                                                        if !matches!(current, Choice::Custom(_)) {
+                                                                            choices[ci] = Choice::Custom(conflict::choice_text(hunk, &current).trim_end().to_string());
+                                                                        }
+                                                                    }
+                                                                    if ui.selectable_label(matches!(current, Choice::Both), "两者保留").clicked() {
+                                                                        choices[ci] = Choice::Both;
+                                                                    }
+                                                                    if ui.selectable_label(matches!(current, Choice::Theirs), "传入（theirs）").clicked() {
+                                                                        choices[ci] = Choice::Theirs;
+                                                                    }
+                                                                    if ui.selectable_label(matches!(current, Choice::Ours), "当前（ours）").clicked() {
+                                                                        choices[ci] = Choice::Ours;
+                                                                    }
+                                                                });
+                                                            });
+                                                            ui.add_space(3.0);
+                                                            ui.columns(2, |cols| {
+                                                                let draw_side = |ui: &mut Ui, title: &str, label: &str, lines: &[String], fg: Color32, bg: Color32| {
+                                                                    egui::Frame::NONE
+                                                                        .fill(bg)
+                                                                        .corner_radius(4)
+                                                                        .inner_margin(Margin::symmetric(7, 5))
+                                                                        .show(ui, |ui| {
+                                                                            ui.set_width(ui.available_width());
+                                                                            ui.label(
+                                                                                RichText::new(format!("{title} · {label}"))
+                                                                                    .size(11.0)
+                                                                                    .strong()
+                                                                                    .color(fg),
+                                                                            );
+                                                                            if lines.is_empty() {
+                                                                                ui.label(
+                                                                                    RichText::new("（无内容）")
+                                                                                        .size(11.5)
+                                                                                        .color(theme::FG_MUTED),
+                                                                                );
+                                                                            }
+                                                                            for line in lines {
+                                                                                ui.add(
+                                                                                    egui::Label::new(
+                                                                                        RichText::new(line.as_str())
+                                                                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                                                                            .color(theme::FG_PRIMARY),
+                                                                                    )
+                                                                                    .truncate(),
+                                                                                );
+                                                                            }
+                                                                        });
+                                                                };
+                                                                draw_side(&mut cols[0], "当前（ours）", &hunk.ours_label, &hunk.ours, theme::DIFF_DEL_FG, theme::DIFF_DEL_BG);
+                                                                draw_side(&mut cols[1], "传入（theirs）", &hunk.theirs_label, &hunk.theirs, theme::DIFF_ADD_FG, theme::DIFF_ADD_BG);
+                                                            });
+                                                            if let Some(choice) = choices.get_mut(ci) {
+                                                                if let Choice::Custom(text) = choice {
+                                                                    ui.add_space(4.0);
+                                                                    ui.label(
+                                                                        RichText::new("自定义合并结果")
+                                                                            .size(11.0)
+                                                                            .color(theme::FG_MUTED),
+                                                                    );
+                                                                    ui.add(
+                                                                        egui::TextEdit::multiline(text)
+                                                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                                                            .desired_rows(3)
+                                                                            .desired_width(f32::INFINITY),
+                                                                    );
+                                                                }
+                                                            }
+                                                        });
+                                                    ui.add_space(4.0);
+                                                }
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                    });
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            if !state_holder.error.is_empty() {
+                ui.label(
+                    RichText::new(&state_holder.error)
+                        .size(12.0)
+                        .color(theme::RED),
+                );
+                ui.add_space(4.0);
+            }
+            ui.horizontal(|ui| {
+                let selected = state_holder.selected;
+                if let Some(file) = state_holder.files.get(selected) {
+                    let path = file.path.clone();
+                    let count = file.conflicts();
+                    let can_save = !busy;
+                    let label = if file.load_error.is_some() || count == 0 {
+                        "标记为已解决（暂存）"
+                    } else {
+                        "保存并暂存此文件"
+                    };
+                    if ui
+                        .add_enabled(
+                            can_save,
+                            egui::Button::new(
+                                RichText::new(label).strong().color(Color32::WHITE),
+                            )
+                            .fill(theme::ACCENT_SOFT),
+                        )
+                        .on_hover_text("把解决后的内容写入文件并执行 git add")
+                        .clicked()
+                    {
+                        save_path = Some(path);
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(op) = operation {
+                        let abort_label = if state_holder.abort_armed {
+                            "确认中止？"
+                        } else {
+                            "中止操作"
+                        };
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(abort_label).fill(if state_holder.abort_armed {
+                                    theme::RED.gamma_multiply(0.8)
+                                } else {
+                                    theme::BG_CARD
+                                }),
+                            )
+                            .clicked()
+                        {
+                            if state_holder.abort_armed {
+                                abort_op = Some(op);
+                            } else {
+                                state_holder.abort_armed = true;
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "继续{}",
+                                        operation_label(op).trim()
+                                    ))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                                )
+                                .fill(theme::ACCENT_SOFT),
+                            )
+                            .on_hover_text("冲突全部解决并暂存后继续完成操作")
+                            .clicked()
+                        {
+                            continue_op = Some(op);
+                        }
+                    }
+                });
+            });
+        });
+
+        if let Some(path) = save_path {
+            let plan = self
+                .conflict_editor
+                .as_ref()
+                .and_then(|state| state.files.iter().find(|file| file.path == path))
+                .map(|file| (file.load_error.is_some(), file.resolved_content()));
+            if let Some((load_error, content)) = plan {
+                if load_error {
+                    self.start_op(Op::Stage(path), "标记为已解决", ctx);
+                } else {
+                    self.start_op(Op::ResolveFile { path, content }, "保存并暂存", ctx);
+                }
+            }
+        } else if let Some(op) = abort_op {
+            self.start_op(Op::AbortOperation(op), "中止操作", ctx);
+        } else if let Some(op) = continue_op {
+            let remaining = self
+                .session
+                .as_ref()
+                .map(|session| session.status.iter().any(|change| change.conflicted))
+                .unwrap_or(false);
+            if remaining {
+                if let Some(state) = &mut self.conflict_editor {
+                    state.error =
+                        "还有冲突文件未解决：请先逐个保存并暂存所有冲突文件".to_string();
+                }
+            } else {
+                self.start_op(Op::ContinueOperation(op), "继续操作", ctx);
+            }
+        } else if close || resp.should_close() {
+            self.conflict_editor = None;
         }
     }
 
@@ -1970,6 +2673,7 @@ impl GitGraphApp {
         if self.session.is_none() {
             return;
         }
+        self.operation_banner(ui, ctx);
         match self.diff_mode {
             DiffMode::All => self.ensure_all_diff(),
             DiffMode::Single => self.ensure_diff(),
@@ -2593,6 +3297,9 @@ impl GitGraphApp {
                     let hash = details.hash.clone();
                     ctx.copy_text(hash.clone());
                     self.set_toast(format!("已复制提交哈希 {}", format::short_hash(&hash)), false);
+                }
+                DetailAction::ResolveConflict(path) => {
+                    self.open_conflict_editor(Some(&path));
                 }
             }
         }
@@ -3251,6 +3958,7 @@ impl eframe::App for GitGraphApp {
             });
 
         self.show_modal(&ctx);
+        self.show_conflict_editor(&ctx);
         self.show_toast(&ctx);
     }
 }
@@ -3442,8 +4150,16 @@ fn resp_context_file(
         || (change.staged.is_none() && !change.conflicted);
     let can_unstage = change.staged.is_some();
     let untracked = change.untracked;
+    let conflicted = change.conflicted;
     response.context_menu(|ui| {
         ui.set_min_width(150.0);
+        if conflicted {
+            if ui.button("解决冲突…").clicked() {
+                acts.push(DetailAction::ResolveConflict(path.clone()));
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui
             .add_enabled(can_stage, egui::Button::new("暂存"))
             .clicked()
@@ -4362,6 +5078,74 @@ mod tests {
         assert_eq!(items[0].action, RebaseAction::Pick);
         assert!(session.operation.is_none());
         assert!(session.rebase_plan(hashes[0]).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_flow_resolves_merge_conflict_and_aborts() {
+        let dir = test_repo("conflict");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "."]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "-b", "side"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "side\n").unwrap();
+        repo::git(&dir, &["commit", "-q", "-am", "side change"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+        repo::git(&dir, &["commit", "-q", "-am", "main change"]).unwrap();
+
+        assert!(execute_op(&dir, Op::Merge("side".into())).is_err());
+        let session = RepoSession::open(&dir).unwrap();
+        assert_eq!(session.operation, Some("merge"));
+        let conflicted: Vec<&repo::ScmChange> =
+            session.status.iter().filter(|change| change.conflicted).collect();
+        assert_eq!(conflicted.len(), 1);
+        assert_eq!(conflicted[0].path, "a.txt");
+
+        let text = session.read_conflict_file("a.txt").unwrap();
+        assert!(text.contains("<<<<<<<"));
+        let segments = conflict::parse(&text);
+        assert_eq!(conflict::conflict_count(&segments), 1);
+        let hunk = segments
+            .iter()
+            .find_map(|segment| match segment {
+                Segment::Conflict(hunk) => Some(hunk),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(hunk.ours, vec!["main"]);
+        assert_eq!(hunk.theirs, vec!["side"]);
+
+        // Keep both sides, write the file and stage it.
+        let resolved = conflict::apply_eol(
+            &conflict::render(&segments, &[Choice::Both]),
+            conflict::had_crlf(&text),
+        );
+        assert!(resolved.contains("main") && resolved.contains("side") && !resolved.contains("<<<<<<<"));
+        execute_op(
+            &dir,
+            Op::ResolveFile {
+                path: "a.txt".into(),
+                content: resolved,
+            },
+        )
+        .unwrap();
+        let session = RepoSession::open(&dir).unwrap();
+        assert_eq!(session.status.iter().filter(|change| change.conflicted).count(), 0);
+        let staged = session.status.iter().find(|change| change.path == "a.txt").unwrap();
+        assert!(staged.staged.is_some());
+        assert!(!staged.conflicted);
+        // The merge is still paused waiting for "continue".
+        assert_eq!(session.operation, Some("merge"));
+
+        // Abort restores the pre-merge working tree and clears the operation state.
+        execute_op(&dir, Op::AbortOperation("merge")).unwrap();
+        let session = RepoSession::open(&dir).unwrap();
+        assert_eq!(session.operation, None);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap().replace("\r\n", "\n"),
+            "main\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

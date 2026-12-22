@@ -641,6 +641,23 @@ impl RepoSession {
         Ok(changes)
     }
 
+    /// Reads a conflicted working-tree file as lossy UTF-8 for the conflict resolver.
+    pub fn read_conflict_file(&self, path: &str) -> Result<String, String> {
+        let full = self.root.join(path);
+        match std::fs::read(&full) {
+            Ok(bytes) => {
+                if is_binary(&bytes) {
+                    return Err("这是二进制文件，无法用文本方式解决冲突，请用外部工具处理后暂存".to_string());
+                }
+                Ok(String::from_utf8_lossy(&bytes).to_string())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err("文件在工作区中不存在（可能已被删除），可直接标记为已解决".to_string())
+            }
+            Err(error) => Err(format!("读取冲突文件失败：{error}")),
+        }
+    }
+
     /* ---------- Comparing any two commits ---------- */
 
     /// Synthetic commit details whose file changes describe `base → target` (a direct tree diff).

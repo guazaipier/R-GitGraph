@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod conflict;
 mod diff;
 mod format;
 mod graph_layout;
