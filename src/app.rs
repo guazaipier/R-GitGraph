@@ -7647,11 +7647,13 @@ fn render_diff_side(
     const GUTTER: f32 = 22.0;
     let gutter_w = GUTTER * 2.0 + 4.0;
     paint_side_header(ui, "修改前", "修改后");
+    // show_rows 会用外层 item_spacing 计算总高度，先清零避免行尾多出累积空白
+    let prev_spacing_y = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
     ScrollArea::vertical()
         .id_salt(("diff_side_scroll", salt))
         .auto_shrink([false, false])
         .show_rows(ui, ROW_H, rows.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width().max(280.0);
             let painter = ui.painter().clone();
             let font = FontId::new(12.0, FontFamily::Monospace);
@@ -7661,6 +7663,7 @@ fn render_diff_side(
                 paint_side_row(&painter, rect, &rows[index], &font, &gutter_font, gutter_w);
             }
         });
+    ui.spacing_mut().item_spacing.y = prev_spacing_y;
 }
 
 /// 绘制标准差异列表
@@ -7677,11 +7680,13 @@ fn render_diff(
     const ROW_H: f32 = 18.0;
     const GUTTER: f32 = 22.0;
     let gutter_w = GUTTER * 2.0 + 4.0;
+    // show_rows 会用外层 item_spacing 计算总高度，先清零避免行尾多出累积空白
+    let prev_spacing_y = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
     ScrollArea::vertical()
         .id_salt(("diff_scroll", salt))
         .auto_shrink([false, false])
         .show_rows(ui, ROW_H, lines.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width().max(240.0);
             let painter = ui.painter().clone();
             let font = FontId::new(12.0, FontFamily::Monospace);
@@ -7692,6 +7697,7 @@ fn render_diff(
                 paint_diff_line(&painter, rect, line, &font, &gutter_font, gutter_w);
             }
         });
+    ui.spacing_mut().item_spacing.y = prev_spacing_y;
 }
 
 /// 绘制全部文件的合并差异列表
@@ -7724,11 +7730,13 @@ fn render_all_diffs(
     if side_by_side {
         paint_side_header(ui, "修改前", "修改后");
     }
+    // show_rows 会用外层 item_spacing 计算总高度，先清零避免行尾多出累积空白
+    let prev_spacing_y = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
     ScrollArea::vertical()
         .id_salt("all_diff_scroll")
         .auto_shrink([false, false])
         .show_rows(ui, ROW_H, rows.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width().max(280.0);
             let painter = ui.painter().clone();
             let font = FontId::new(12.0, FontFamily::Monospace);
@@ -7947,6 +7955,7 @@ fn render_all_diffs(
                 }
             }
         });
+    ui.spacing_mut().item_spacing.y = prev_spacing_y;
 }
 
 #[cfg(test)]
