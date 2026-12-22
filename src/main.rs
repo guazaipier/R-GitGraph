@@ -2,6 +2,7 @@
 
 mod app;
 mod conflict;
+mod creds;
 mod diff;
 mod format;
 mod graph_layout;

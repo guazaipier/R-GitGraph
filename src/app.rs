@@ -13,6 +13,7 @@ use egui::{
 };
 
 use crate::conflict::{self, Choice, Segment};
+use crate::creds;
 use crate::diff::{self, parse_diff, DiffKind, DiffLine, SideRow, MAX_DIFF_LINES};
 use crate::format;
 use crate::graph_view::{self, fit_text, GraphAction, ResetKind};
@@ -66,7 +67,11 @@ fn editor_exe() -> Option<PathBuf> {
 }
 
 fn execute_op(root: &Path, op: Op) -> Result<String, String> {
-    let git = repo::git;
+    execute_op_env(root, op, &[])
+}
+
+fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, String> {
+    let git = |root: &Path, args: &[&str]| repo::git_env(root, args, envs);
     match op {
         Op::CheckoutBranch(name) => {
             git(root, &["checkout", name.as_str()])?;
@@ -388,6 +393,7 @@ enum BarAction {
     ToggleDetails,
     NewBranchAtHead,
     NewTagAtHead,
+    OpenCredentials,
 }
 
 enum SideAction {
@@ -475,6 +481,35 @@ struct ConflictUi {
     error: String,
 }
 
+/// State of the SSH key / credentials dialog.
+struct CredUi {
+    identity_name: String,
+    identity_email: String,
+    identity_global: bool,
+    keys: Vec<creds::SshKey>,
+    new_key_name: String,
+    new_key_comment: String,
+    host: String,
+    testing: bool,
+    test_rx: Option<Receiver<String>>,
+    test_output: Option<String>,
+    helper_current: String,
+    helper_input: String,
+    remotes: Vec<(String, String)>,
+    error: String,
+    note: String,
+}
+
+/// Deferred action from the credentials dialog, applied after the modal closure ends.
+enum CredAction {
+    SaveIdentity { name: String, email: String, global: bool },
+    SelectKey(Option<String>),
+    GenerateKey { name: String, comment: String },
+    TestSsh { host: String },
+    SaveHelper(String),
+    ToggleRemote { remote: String, new_url: String },
+}
+
 
 /// How the right-hand pane presents changed files.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -524,6 +559,9 @@ struct Config {
     show_details: bool,
     #[serde(default)]
     side_by_side: bool,
+    /// SSH private key path passed to network operations via `GIT_SSH_COMMAND`.
+    #[serde(default)]
+    ssh_key: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -569,6 +607,9 @@ pub struct GitGraphApp {
     diff_mode: DiffMode,
     side_by_side: bool,
     show_details: bool,
+    /// Selected SSH key for fetch / pull / push (also persisted in the config file).
+    ssh_key: Option<String>,
+    cred_ui: Option<CredUi>,
     reload_counter: u64,
     commit_message: String,
     amend: bool,
@@ -591,6 +632,7 @@ impl GitGraphApp {
         let recent = config.as_ref().map(|c| c.recent.clone()).unwrap_or_default();
         let show_details = config.as_ref().map(|c| c.show_details).unwrap_or(true);
         let side_by_side = config.as_ref().map(|c| c.side_by_side).unwrap_or(false);
+        let ssh_key = config.as_ref().and_then(|c| c.ssh_key.clone());
         let mut app = GitGraphApp {
             session: None,
             selected: None,
@@ -609,6 +651,8 @@ impl GitGraphApp {
             diff_mode: DiffMode::All,
             side_by_side,
             show_details,
+            ssh_key,
+            cred_ui: None,
             reload_counter: 0,
             commit_message: String::new(),
             amend: false,
@@ -651,6 +695,7 @@ impl GitGraphApp {
             recent: self.recent.clone(),
             show_details: self.show_details,
             side_by_side: self.side_by_side,
+            ssh_key: self.ssh_key.clone(),
         };
         if let Ok(text) = serde_json::to_string_pretty(&config) {
             let _ = std::fs::write(path, text);
@@ -915,10 +960,19 @@ impl GitGraphApp {
                 | Op::AbortOperation(_)
         );
         let clear_message = matches!(&op, Op::Commit { .. });
+        // Network operations honour the SSH key chosen in the credentials dialog.
+        let ssh_env: Vec<(String, String)> = self
+            .ssh_key
+            .as_deref()
+            .and_then(|key| creds::ssh_command_for(Some(Path::new(key))))
+            .map(|command| vec![("GIT_SSH_COMMAND".to_string(), command)])
+            .unwrap_or_default();
         let (tx, rx) = channel::<Result<String, String>>();
         let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = execute_op(&root, op);
+            let env_refs: Vec<(&str, &str)> =
+                ssh_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let result = execute_op_env(&root, op, &env_refs);
             let _ = tx.send(result);
             repaint_ctx.request_repaint();
         });
@@ -1118,6 +1172,7 @@ impl GitGraphApp {
                     checkout: false,
                 });
             }
+            BarAction::OpenCredentials => self.open_credentials(),
         }
     }
 
@@ -2073,6 +2128,516 @@ impl GitGraphApp {
         }
     }
 
+    /* ---------- SSH keys and credentials ---------- */
+
+    fn open_credentials(&mut self) {
+        let Some(session) = &self.session else { return };
+        let root = session.root.clone();
+        let identity_name = creds::get_identity(&root, "user.name");
+        let identity_email = creds::get_identity(&root, "user.email");
+        let helper_current = creds::global_credential_helper(&root);
+        let remotes = creds::list_remotes(&root);
+        let keys = creds::list_keys();
+        let new_key_comment = if identity_email.is_empty() {
+            "git-graph-studio".to_string()
+        } else {
+            identity_email.clone()
+        };
+        self.cred_ui = Some(CredUi {
+            identity_name,
+            identity_email,
+            identity_global: false,
+            keys,
+            new_key_name: String::new(),
+            new_key_comment,
+            host: "github.com".to_string(),
+            testing: false,
+            test_rx: None,
+            test_output: None,
+            helper_current: helper_current.clone(),
+            helper_input: helper_current,
+            remotes,
+            error: String::new(),
+            note: String::new(),
+        });
+    }
+
+    fn poll_cred_test(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.cred_ui.as_mut() else { return };
+        let Some(rx) = state.test_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(output) => {
+                state.test_output = Some(output);
+                state.testing = false;
+                state.test_rx = None;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
+            Err(TryRecvError::Disconnected) => {
+                state.testing = false;
+                state.test_rx = None;
+                state.test_output = Some("SSH 测试线程意外退出".to_string());
+            }
+        }
+    }
+
+    fn show_credentials(&mut self, ctx: &egui::Context) {
+        if self.cred_ui.is_none() {
+            return;
+        }
+        let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
+            self.cred_ui = None;
+            return;
+        };
+        let active_key = self.ssh_key.clone();
+        let mut actions: Vec<CredAction> = Vec::new();
+        let mut close = false;
+        let state = self.cred_ui.as_mut().unwrap();
+        let resp = egui::Modal::new(Id::new("ggs_credentials")).show(ctx, |ui| {
+            ui.set_min_width(720.0);
+            ui.set_max_width(840.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("SSH 密钥与凭据")
+                        .size(16.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new("所有设置直接写入本机 git 配置与 ~/.ssh，应用自身不保存密码或令牌。")
+                    .size(11.5)
+                    .color(theme::FG_MUTED),
+            );
+            ui.add_space(6.0);
+            ScrollArea::vertical()
+                .id_salt("cred_scroll")
+                .max_height(540.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    // ---- identity ----
+                    ui.label(
+                        RichText::new("仓库身份（提交作者）")
+                            .strong()
+                            .size(12.5)
+                            .color(theme::ACCENT),
+                    );
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label("user.name");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.identity_name)
+                                .hint_text("例如 Zhang San")
+                                .desired_width(170.0),
+                        );
+                        ui.label("user.email");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.identity_email)
+                                .hint_text("name@example.com")
+                                .desired_width(220.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut state.identity_global, "写入全局配置（--global，影响所有仓库）");
+                        if ui.button("保存身份").clicked() {
+                            actions.push(CredAction::SaveIdentity {
+                                name: state.identity_name.clone(),
+                                email: state.identity_email.clone(),
+                                global: state.identity_global,
+                            });
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    // ---- SSH keys ----
+                    ui.label(
+                        RichText::new("SSH 密钥")
+                            .strong()
+                            .size(12.5)
+                            .color(theme::ACCENT),
+                    );
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label("网络操作使用的密钥");
+                        let active_text = active_key
+                            .as_ref()
+                            .and_then(|path| {
+                                state
+                                    .keys
+                                    .iter()
+                                    .find(|key| key.path.to_string_lossy() == path.as_str())
+                                    .map(|key| format!("{}（{}）", key.name, key.kind))
+                            })
+                            .unwrap_or_else(|| "未指定（使用默认 ssh / ssh-agent）".to_string());
+                        egui::ComboBox::from_id_salt("ssh_key_picker")
+                            .selected_text(active_text)
+                            .width(330.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        active_key.is_none(),
+                                        "未指定（使用默认 ssh / ssh-agent）",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(CredAction::SelectKey(None));
+                                    ui.close();
+                                }
+                                for key in &state.keys {
+                                    let path = key.path.to_string_lossy().to_string();
+                                    if ui
+                                        .selectable_label(
+                                            active_key.as_deref() == Some(path.as_str()),
+                                            format!("{}（{}）", key.name, key.kind),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(CredAction::SelectKey(Some(path)));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
+                    ui.label(
+                        RichText::new("选中的密钥会在 fetch / pull / push 时通过 GIT_SSH_COMMAND 传给 ssh（仅指定该密钥）。")
+                            .size(11.0)
+                            .color(theme::FG_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("~/.ssh 中的密钥对（{} 个）", state.keys.len()))
+                            .size(11.0)
+                            .color(theme::FG_MUTED),
+                    );
+                    if state.keys.is_empty() {
+                        ui.label(
+                            RichText::new("没有找到密钥对（需要私钥与同名 .pub 公钥同时存在）")
+                                .size(11.5)
+                                .color(theme::FG_MUTED),
+                        );
+                    }
+                    for key in &state.keys {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&key.name)
+                                    .strong()
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(theme::FG_PRIMARY),
+                            );
+                            ui.label(RichText::new(&key.kind).size(11.0).color(theme::FG_MUTED));
+                            if ui
+                                .small_button("复制公钥")
+                                .on_hover_text(&key.public_key)
+                                .clicked()
+                            {
+                                ctx.copy_text(key.public_key.clone());
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(key.path.display().to_string())
+                                        .size(10.5)
+                                        .color(theme::FG_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("新密钥");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.new_key_name)
+                                .hint_text("文件名，如 id_ed25519_work")
+                                .desired_width(190.0),
+                        );
+                        ui.label("备注");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.new_key_comment)
+                                .hint_text("例如邮箱")
+                                .desired_width(150.0),
+                        );
+                        if ui
+                            .button("生成 ed25519 密钥")
+                            .on_hover_text("在 ~/.ssh 下生成无口令密钥，自动选中并复制公钥")
+                            .clicked()
+                        {
+                            actions.push(CredAction::GenerateKey {
+                                name: state.new_key_name.clone(),
+                                comment: state.new_key_comment.clone(),
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("测试主机");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.host)
+                                .hint_text("github.com")
+                                .desired_width(160.0),
+                        );
+                        if ui
+                            .add_enabled(
+                                !state.testing,
+                                egui::Button::new(if state.testing {
+                                    "测试中…"
+                                } else {
+                                    "测试 SSH 连接"
+                                }),
+                            )
+                            .on_hover_text("ssh -T git@主机，使用上面选中的密钥")
+                            .clicked()
+                        {
+                            actions.push(CredAction::TestSsh {
+                                host: state.host.clone(),
+                            });
+                        }
+                        if state.testing {
+                            ui.spinner();
+                        }
+                    });
+                    if let Some(output) = &state.test_output {
+                        egui::Frame::NONE
+                            .fill(theme::BG_ROOT)
+                            .corner_radius(4)
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for line in output.lines() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line)
+                                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                                .color(theme::FG_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            });
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    // ---- HTTPS credential helper ----
+                    ui.label(
+                        RichText::new("HTTPS 凭据助手（全局 credential.helper）")
+                            .strong()
+                            .size(12.5)
+                            .color(theme::ACCENT),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "当前全局设置：{}",
+                            if state.helper_current.is_empty() {
+                                "未设置"
+                            } else {
+                                state.helper_current.as_str()
+                            }
+                        ))
+                        .size(11.5)
+                        .color(theme::FG_SECONDARY),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("常用");
+                        for preset in ["manager", "manager-core", "store", "cache"] {
+                            if ui.small_button(preset).clicked() {
+                                state.helper_input = preset.to_string();
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.helper_input)
+                                .hint_text("留空表示清除；也可写带参数的值，如 cache --timeout=3600")
+                                .desired_width(380.0),
+                        );
+                        if ui.button("保存凭据助手").clicked() {
+                            actions.push(CredAction::SaveHelper(state.helper_input.clone()));
+                        }
+                    });
+                    if state.helper_input.contains("store") {
+                        ui.label(
+                            RichText::new("提示：store 会把账号密码 / 访问令牌明文保存在用户目录的 .git-credentials 中；Windows 推荐 manager 或 manager-core。")
+                                .size(11.0)
+                                .color(theme::YELLOW),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    // ---- remotes ----
+                    ui.label(
+                        RichText::new("远程地址（remote）")
+                            .strong()
+                            .size(12.5)
+                            .color(theme::ACCENT),
+                    );
+                    if state.remotes.is_empty() {
+                        ui.label(
+                            RichText::new("此仓库还没有配置远程")
+                                .size(11.5)
+                                .color(theme::FG_MUTED),
+                        );
+                    }
+                    for (name, url) in &state.remotes {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(name)
+                                    .strong()
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(theme::FG_PRIMARY),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(url)
+                                        .font(FontId::new(11.0, FontFamily::Monospace))
+                                        .color(theme::FG_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                            if let Some(new_url) = creds::toggle_remote_url(url) {
+                                let label = if new_url.starts_with("https://") {
+                                    "转为 HTTPS"
+                                } else {
+                                    "转为 SSH"
+                                };
+                                if ui
+                                    .small_button(label)
+                                    .on_hover_text(format!("改为 {new_url}"))
+                                    .clicked()
+                                {
+                                    actions.push(CredAction::ToggleRemote {
+                                        remote: name.clone(),
+                                        new_url,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                });
+            ui.add_space(6.0);
+            if !state.error.is_empty() {
+                ui.label(RichText::new(&state.error).size(12.0).color(theme::RED));
+            }
+            if !state.note.is_empty() {
+                ui.label(RichText::new(&state.note).size(12.0).color(theme::GREEN));
+            }
+        });
+        if close || resp.should_close() {
+            self.cred_ui = None;
+            return;
+        }
+        let mut message_error: Option<String> = None;
+        let mut note: Option<String> = None;
+        for action in actions {
+            match action {
+                CredAction::SaveIdentity { name, email, global } => {
+                    if name.trim().is_empty() || email.trim().is_empty() {
+                        message_error = Some("user.name 与 user.email 都不能为空".to_string());
+                        continue;
+                    }
+                    let result = creds::set_identity(&root, "user.name", &name, global)
+                        .and_then(|_| creds::set_identity(&root, "user.email", &email, global));
+                    match result {
+                        Ok(()) => {
+                            note = Some(format!(
+                                "已保存身份到{}配置：{} <{}>",
+                                if global { "全局" } else { "本仓库" },
+                                name.trim(),
+                                email.trim()
+                            ));
+                        }
+                        Err(error) => message_error = Some(error),
+                    }
+                }
+                CredAction::SelectKey(key) => {
+                    note = Some(match &key {
+                        Some(path) => format!("已选择 SSH 密钥：{path}"),
+                        None => "已取消指定 SSH 密钥，恢复默认 ssh / ssh-agent".to_string(),
+                    });
+                    self.ssh_key = key;
+                    self.save_config();
+                }
+                CredAction::GenerateKey { name, comment } => match creds::generate_key(&name, &comment) {
+                    Ok(key) => {
+                        let path = key.path.to_string_lossy().to_string();
+                        self.ssh_key = Some(path);
+                        self.save_config();
+                        ctx.copy_text(key.public_key.clone());
+                        note = Some(format!(
+                            "已生成 {}（{}），自动选中并把公钥复制到剪贴板；请把公钥添加到代码托管平台",
+                            key.path.display(),
+                            key.kind
+                        ));
+                        if let Some(state) = &mut self.cred_ui {
+                            state.keys = creds::list_keys();
+                            state.new_key_name.clear();
+                        }
+                    }
+                    Err(error) => message_error = Some(error),
+                },
+                CredAction::TestSsh { host } => {
+                    let key_path = self.ssh_key.clone().map(PathBuf::from);
+                    let (tx, rx) = channel::<String>();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(creds::test_connection(&host, key_path.as_deref()));
+                    });
+                    if let Some(state) = &mut self.cred_ui {
+                        state.testing = true;
+                        state.test_output = None;
+                        state.test_rx = Some(rx);
+                    }
+                }
+                CredAction::SaveHelper(value) => {
+                    match creds::set_global_credential_helper(&root, &value) {
+                        Ok(()) => {
+                            let cleaned = value.trim().to_string();
+                            if let Some(state) = &mut self.cred_ui {
+                                state.helper_current = cleaned.clone();
+                            }
+                            note = Some(if cleaned.is_empty() {
+                                "已清除全局 credential.helper".to_string()
+                            } else {
+                                format!("已设置全局 credential.helper = {cleaned}")
+                            });
+                        }
+                        Err(error) => message_error = Some(error),
+                    }
+                }
+                CredAction::ToggleRemote { remote, new_url } => {
+                    match repo::git(&root, &["remote", "set-url", remote.as_str(), new_url.as_str()]) {
+                        Ok(_) => {
+                            if let Some(state) = &mut self.cred_ui {
+                                if let Some(entry) = state.remotes.iter_mut().find(|(name, _)| name == &remote) {
+                                    entry.1 = new_url.clone();
+                                }
+                            }
+                            note = Some(format!("远程 {remote} 地址已更新为 {new_url}"));
+                        }
+                        Err(error) => message_error = Some(error),
+                    }
+                }
+            }
+        }
+        if let Some(state) = &mut self.cred_ui {
+            if let Some(error) = message_error {
+                state.error = error;
+                state.note.clear();
+            } else if let Some(message) = note {
+                state.note = message;
+                state.error.clear();
+            }
+        }
+    }
+
     /* ---------- panels ---------- */
 
     fn compare_bar(&mut self, ui: &mut Ui, _ctx: &egui::Context) {
@@ -2249,6 +2814,16 @@ impl GitGraphApp {
                         action = Some(BarAction::ToggleDetails);
                         ui.close();
                     }
+                }
+            });
+            ui.menu_button("设置", |ui| {
+                if ui
+                    .add_enabled(has_repo, egui::Button::new("SSH 密钥与凭据…"))
+                    .on_hover_text("管理仓库提交身份、SSH 密钥、HTTPS 凭据助手与远程地址")
+                    .clicked()
+                {
+                    action = Some(BarAction::OpenCredentials);
+                    ui.close();
                 }
             });
             ui.menu_button("帮助", |ui| {
@@ -3855,6 +4430,7 @@ impl eframe::App for GitGraphApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
+        self.poll_cred_test(&ctx);
 
         let f5 = ui.input(|i| i.key_pressed(egui::Key::F5));
         let find = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
@@ -3959,6 +4535,7 @@ impl eframe::App for GitGraphApp {
 
         self.show_modal(&ctx);
         self.show_conflict_editor(&ctx);
+        self.show_credentials(&ctx);
         self.show_toast(&ctx);
     }
 }
