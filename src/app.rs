@@ -946,7 +946,8 @@ fn config_path() -> Option<PathBuf> {
  * 应用主体
  * ========================================================================================== */
 
-pub struct GitGraphApp {
+/// 单个仓库标签页的界面与会话状态
+struct Workspace {
     session: Option<RepoSession>,
     selected: Option<String>,
     /// 被标记为比较基准 A 的提交（右键菜单：设为比较基准 A）
@@ -984,6 +985,31 @@ pub struct GitGraphApp {
     about: bool,
     load_more: bool,
     conflict_editor: Option<ConflictUi>,
+    /// 该标签在窗口内的稳定编号，用于隔离滚动位置与输入状态
+    ui_key: u64,
+    /// 已有仓库时打开另一个仓库的请求，由顶层新建标签处理
+    open_request: Option<PendingOpen>,
+}
+
+/// 工作区内发起的打开新仓库请求
+struct PendingOpen {
+    path: PathBuf,
+    announce: bool,
+}
+
+/// 应用顶层：管理多个仓库标签页与跨仓库共享的界面偏好
+pub struct GitGraphApp {
+    /// 按标签栏顺序打开的各个仓库工作区
+    workspaces: Vec<Workspace>,
+    /// 当前激活的标签序号
+    active: usize,
+    /// 下一个工作区使用的界面编号
+    next_key: u64,
+    recent: Vec<String>,
+    show_details: bool,
+    side_by_side: bool,
+    ssh_key: Option<String>,
+    about: bool,
     /// 首帧绘制后是否已发送最大化指令（创建窗口时直接最大化会先显示再隐藏而闪烁）
     maximize_sent: bool,
 }
@@ -1019,25 +1045,26 @@ fn reword_plan_for(
     Ok((base, items))
 }
 
-impl GitGraphApp {
-    /// 初始化字体、主题与配置并打开起始仓库
+impl Workspace {
+    /// 构造一个尚未打开仓库的空工作区
     ///
     /// # 参数
-    /// - `cc`：eframe 创建上下文
+    /// - `ui_key`：该标签的稳定界面编号
+    /// - `recent`：最近打开的仓库列表
+    /// - `show_details`：是否显示右侧文件变化面板
+    /// - `side_by_side`：是否默认并排显示差异
+    /// - `ssh_key`：网络操作使用的 SSH 密钥
     ///
     /// # 返回值
-    /// 应用实例
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
-        theme::apply_theme(&cc.egui_ctx);
-        let config = config_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|text| serde_json::from_str::<Config>(&text).ok());
-        let recent = config.as_ref().map(|c| c.recent.clone()).unwrap_or_default();
-        let show_details = config.as_ref().map(|c| c.show_details).unwrap_or(true);
-        let side_by_side = config.as_ref().map(|c| c.side_by_side).unwrap_or(false);
-        let ssh_key = config.as_ref().and_then(|c| c.ssh_key.clone());
-        let mut app = GitGraphApp {
+    /// 空工作区实例
+    fn from_shared(
+        ui_key: u64,
+        recent: Vec<String>,
+        show_details: bool,
+        side_by_side: bool,
+        ssh_key: Option<String>,
+    ) -> Self {
+        Workspace {
             session: None,
             selected: None,
             compare_base: None,
@@ -1069,33 +1096,8 @@ impl GitGraphApp {
             about: false,
             load_more: false,
             conflict_editor: None,
-            maximize_sent: false,
-        };
-        // 命令行参数优先于当前目录
-        let start = std::env::args()
-            .skip(1)
-            .find(|a| !a.starts_with('-'))
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok());
-        if let Some(path) = start {
-            app.open_repo(&path, &cc.egui_ctx, false);
-        }
-        app
-    }
-
-    /// 请求窗口最大化，只发送一次
-    ///
-    /// # 参数
-    /// - `ctx`：egui 上下文
-    ///
-    /// # 说明
-    /// 放到首帧发送而不是创建窗口时设置，创建时直接最大化会让窗口先显示一帧再隐藏而闪烁
-    fn request_maximize_once(&mut self, ctx: &egui::Context) {
-        if !self.maximize_sent {
-            self.maximize_sent = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-            // 尽快唤醒事件循环，让窗口在首次显示后立即完成最大化
-            ctx.request_repaint();
+            ui_key,
+            open_request: None,
         }
     }
 
@@ -1162,7 +1164,17 @@ impl GitGraphApp {
     /// - `path`：仓库路径
     /// - `ctx`：egui 上下文
     /// - `announce`：是否弹出打开结果提示
+    ///
+    /// # 说明
+    /// 当前工作区已有仓库时只记录打开请求，由顶层另开新标签，避免覆盖当前仓库
     fn open_repo(&mut self, path: &Path, ctx: &egui::Context, announce: bool) {
+        if self.session.is_some() {
+            self.open_request = Some(PendingOpen {
+                path: path.to_path_buf(),
+                announce,
+            });
+            return;
+        }
         match RepoSession::open(path) {
             Ok(session) => {
                 let name = session.name();
@@ -3899,8 +3911,9 @@ impl GitGraphApp {
         if self.session.is_none() {
             return;
         }
+        let scroll_key = self.ui_key;
         ScrollArea::vertical()
-            .id_salt("sidebar_scroll")
+            .id_salt(("sidebar_scroll", scroll_key))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let Some(session) = &self.session else { return };
@@ -4511,6 +4524,7 @@ impl GitGraphApp {
                         uncommitted,
                         idle,
                         self.side_by_side,
+                        self.ui_key,
                         &mut acts,
                     );
                 }
@@ -4855,7 +4869,7 @@ impl GitGraphApp {
             .as_ref()
             .map(|(_, lines)| !lines.is_empty())
             .unwrap_or(false);
-        let salt = (details.hash.as_str(), index);
+        let salt = (self.ui_key, details.hash.as_str(), index);
         if !has_diff {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
@@ -5504,23 +5518,14 @@ impl GitGraphApp {
                     });
             });
     }
-}
 
-/* ============================================================================================
- * eframe 入口
- * ========================================================================================== */
-
-impl eframe::App for GitGraphApp {
-    /// 每帧更新界面并轮询后台任务
+    /// 绘制当前仓库的菜单栏、工具栏、侧栏、提交图与右侧面板
     ///
     /// # 参数
     /// - `ui`：当前界面
     /// - `_frame`：eframe 帧
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.request_maximize_once(&ctx);
-        self.poll_job(&ctx);
-        self.poll_cred_test(&ctx);
 
         let f5 = ui.input(|i| i.key_pressed(egui::Key::F5));
         let find = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
@@ -5612,6 +5617,7 @@ impl eframe::App for GitGraphApp {
                             self.selected.as_deref(),
                             scroll_to,
                             self.compare_base.as_deref(),
+                            self.ui_key,
                             &mut actions,
                         );
                     }
@@ -5628,6 +5634,611 @@ impl eframe::App for GitGraphApp {
         self.show_credentials(&ctx);
         self.show_remote_prompt(&ctx);
         self.show_toast(&ctx);
+    }
+
+    /// 标签栏显示的仓库名称
+    ///
+    /// # 返回值
+    /// 仓库目录名，未打开仓库时为“欢迎”
+    fn tab_title(&self) -> String {
+        self.session
+            .as_ref()
+            .map(|session| session.name())
+            .unwrap_or_else(|| "欢迎".to_string())
+    }
+
+    /// 标签栏悬停提示
+    ///
+    /// # 返回值
+    /// 仓库路径与当前后台任务说明
+    fn tab_tooltip(&self) -> String {
+        match (&self.session, &self.busy) {
+            (Some(session), Some(job)) => {
+                format!("{}\n正在执行：{}", session.root.display(), job.label)
+            }
+            (Some(session), None) => session.root.display().to_string(),
+            (None, _) => "欢迎页：点击标签栏右侧的加号打开仓库".to_string(),
+        }
+    }
+
+}
+
+/* ============================================================================================
+ * 多仓库标签页入口
+ * ========================================================================================== */
+
+/// 仓库标签栏触发的动作
+enum RepoTabAction {
+    /// 切换到指定工作区
+    Switch(usize),
+    /// 关闭指定工作区
+    Close(usize),
+    /// 打开新的仓库标签
+    OpenDialog,
+}
+
+impl GitGraphApp {
+    /// 初始化字体、主题与配置并打开起始仓库
+    ///
+    /// # 参数
+    /// - `cc`：eframe 创建上下文
+    ///
+    /// # 返回值
+    /// 应用实例
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
+        theme::apply_theme(&cc.egui_ctx);
+        let config = config_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| serde_json::from_str::<Config>(&text).ok());
+        let mut app = Self::from_config(config);
+        // 命令行参数优先于当前目录
+        let start = std::env::args()
+            .skip(1)
+            .find(|a| !a.starts_with('-'))
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        if let Some(path) = start {
+            app.open_repo_tab(&path, &cc.egui_ctx, false);
+        }
+        app
+    }
+
+    /// 按已读取的配置构造顶层应用并准备一个欢迎工作区
+    ///
+    /// # 参数
+    /// - `config`：已读取的配置，读取或解析失败时为 None
+    ///
+    /// # 返回值
+    /// 顶层应用实例
+    fn from_config(config: Option<Config>) -> Self {
+        let mut app = GitGraphApp {
+            workspaces: Vec::new(),
+            active: 0,
+            next_key: 1,
+            recent: config.as_ref().map(|c| c.recent.clone()).unwrap_or_default(),
+            show_details: config.as_ref().map(|c| c.show_details).unwrap_or(true),
+            side_by_side: config.as_ref().map(|c| c.side_by_side).unwrap_or(false),
+            ssh_key: config.as_ref().and_then(|c| c.ssh_key.clone()),
+            about: false,
+            maximize_sent: false,
+        };
+        let workspace = app.new_empty_workspace();
+        app.workspaces.push(workspace);
+        app
+    }
+
+    /// 请求窗口最大化，只发送一次
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    ///
+    /// # 说明
+    /// 放到首帧发送而不是创建窗口时设置，创建时直接最大化会让窗口先显示一帧再隐藏而闪烁
+    fn request_maximize_once(&mut self, ctx: &egui::Context) {
+        if !self.maximize_sent {
+            self.maximize_sent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            // 尽快唤醒事件循环，让窗口在首次显示后立即完成最大化
+            ctx.request_repaint();
+        }
+    }
+
+    /// 用共享偏好创建一个尚未打开仓库的空工作区
+    ///
+    /// # 返回值
+    /// 空工作区实例
+    fn new_empty_workspace(&mut self) -> Workspace {
+        let key = self.next_key;
+        self.next_key += 1;
+        Workspace::from_shared(
+            key,
+            self.recent.clone(),
+            self.show_details,
+            self.side_by_side,
+            self.ssh_key.clone(),
+        )
+    }
+
+    /// 把顶层共享偏好写入指定工作区
+    ///
+    /// # 参数
+    /// - `index`：工作区序号
+    fn inject_shared(&mut self, index: usize) {
+        let recent = self.recent.clone();
+        let ssh_key = self.ssh_key.clone();
+        let show_details = self.show_details;
+        let side_by_side = self.side_by_side;
+        let about = self.about;
+        if let Some(workspace) = self.workspaces.get_mut(index) {
+            workspace.recent = recent;
+            workspace.ssh_key = ssh_key;
+            workspace.show_details = show_details;
+            workspace.side_by_side = side_by_side;
+            workspace.about = about;
+        }
+    }
+
+    /// 把指定工作区的共享偏好回写到顶层
+    ///
+    /// # 参数
+    /// - `index`：工作区序号
+    fn collect_shared(&mut self, index: usize) {
+        let snapshot = self.workspaces.get(index).map(|workspace| {
+            (
+                workspace.recent.clone(),
+                workspace.ssh_key.clone(),
+                workspace.show_details,
+                workspace.side_by_side,
+                workspace.about,
+            )
+        });
+        if let Some((recent, ssh_key, show_details, side_by_side, about)) = snapshot {
+            self.recent = recent;
+            self.ssh_key = ssh_key;
+            self.show_details = show_details;
+            self.side_by_side = side_by_side;
+            self.about = about;
+        }
+    }
+
+    /// 窗口标题随当前激活的仓库更新
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn update_window_title(&self, ctx: &egui::Context) {
+        let title = match self
+            .workspaces
+            .get(self.active)
+            .and_then(|workspace| workspace.session.as_ref())
+        {
+            Some(session) => format!("{} — Git Graph Studio", session.name()),
+            None => "Git Graph Studio".to_string(),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+    }
+
+    /// 重新激活指定标签
+    ///
+    /// # 参数
+    /// - `index`：目标工作区序号
+    /// - `ctx`：egui 上下文
+    fn switch_to(&mut self, index: usize, ctx: &egui::Context) {
+        if index >= self.workspaces.len() || index == self.active {
+            return;
+        }
+        self.active = index;
+        self.update_window_title(ctx);
+        ctx.request_repaint();
+    }
+
+    /// 关闭指定仓库标签，最后一个标签关闭后回到欢迎页
+    ///
+    /// # 参数
+    /// - `index`：要关闭的工作区序号
+    /// - `ctx`：egui 上下文
+    fn close_tab(&mut self, index: usize, ctx: &egui::Context) {
+        if index >= self.workspaces.len() {
+            return;
+        }
+        if self.workspaces[index].busy.is_some() {
+            if let Some(current) = self.workspaces.get_mut(self.active) {
+                current.set_toast("该仓库有操作正在执行，暂不能关闭标签".to_string(), true);
+            }
+            ctx.request_repaint();
+            return;
+        }
+        self.workspaces.remove(index);
+        if self.workspaces.is_empty() {
+            let workspace = self.new_empty_workspace();
+            self.workspaces.push(workspace);
+            self.active = 0;
+        } else if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.workspaces.len() {
+            self.active = self.workspaces.len() - 1;
+        }
+        self.update_window_title(ctx);
+        ctx.request_repaint();
+    }
+
+    /// 弹出目录选择框并在新标签页中打开仓库
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn open_repo_dialog_new_tab(&mut self, ctx: &egui::Context) {
+        let picked = rfd::FileDialog::new()
+            .set_title("选择 Git 仓库文件夹")
+            .pick_folder();
+        if let Some(folder) = picked {
+            self.open_repo_tab(&folder, ctx, true);
+        }
+        ctx.request_repaint();
+    }
+
+    /// 在新标签页中打开仓库，同一仓库已打开时直接切换过去
+    ///
+    /// # 参数
+    /// - `path`：仓库目录或其任意子目录
+    /// - `ctx`：egui 上下文
+    /// - `announce`：是否弹出打开结果提示
+    fn open_repo_tab(&mut self, path: &Path, ctx: &egui::Context, announce: bool) {
+        if let Ok(root) = repo::discover_root(path) {
+            let existing = self.workspaces.iter().position(|workspace| {
+                workspace
+                    .session
+                    .as_ref()
+                    .map(|session| session.root == root)
+                    .unwrap_or(false)
+            });
+            if let Some(index) = existing {
+                let switched = index != self.active;
+                if switched {
+                    self.active = index;
+                    self.update_window_title(ctx);
+                }
+                let root_text = root.to_string_lossy().to_string();
+                self.inject_shared(index);
+                self.workspaces[index].push_recent(&root_text);
+                self.collect_shared(index);
+                if announce {
+                    let message = if switched {
+                        "这个仓库已在另一个标签页中打开，已切换过去"
+                    } else {
+                        "这个仓库已在当前标签页中打开"
+                    };
+                    self.workspaces[index].set_toast(message.to_string(), false);
+                }
+                ctx.request_repaint();
+                return;
+            }
+        }
+        // 当前激活标签还是欢迎页时直接在其中打开，避免多出空白标签
+        let active_is_empty = self
+            .workspaces
+            .get(self.active)
+            .map(|workspace| workspace.session.is_none())
+            .unwrap_or(false);
+        if active_is_empty {
+            self.workspaces[self.active].open_repo(path, ctx, announce);
+            if self.workspaces[self.active].session.is_some() {
+                self.collect_shared(self.active);
+                self.update_window_title(ctx);
+                ctx.request_repaint();
+            }
+            return;
+        }
+        let mut workspace = self.new_empty_workspace();
+        workspace.open_repo(path, ctx, announce);
+        if workspace.session.is_some() {
+            self.recent = workspace.recent.clone();
+            self.workspaces.push(workspace);
+            self.active = self.workspaces.len() - 1;
+            self.update_window_title(ctx);
+            ctx.request_repaint();
+        } else if let Some(toast) = workspace.toast.take() {
+            if let Some(current) = self.workspaces.get_mut(self.active) {
+                current.toast = Some(toast);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// 绘制顶部仓库标签栏并处理切换、关闭与新建
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `ctx`：egui 上下文
+    fn repo_tab_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let mut action: Option<RepoTabAction> = None;
+        let active = self.active;
+        egui::Panel::top(Id::new("ggs_repo_tabs"))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_PANEL_ALT)
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .stroke(Stroke::new(1.0, theme::BORDER_SOFT)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let tabs_width = (ui.available_width() - 32.0).max(80.0);
+                    ScrollArea::horizontal()
+                        .id_salt("repo_tabs_scroll")
+                        .max_width(tabs_width)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (index, workspace) in self.workspaces.iter().enumerate() {
+                                    let name = workspace.tab_title();
+                                    let tooltip = workspace.tab_tooltip();
+                                    let busy = workspace.busy.is_some();
+                                    let show_close = workspace.session.is_some()
+                                        || self.workspaces.len() > 1;
+                                    let (switch, close) = paint_repo_tab(
+                                        ui,
+                                        &name,
+                                        &tooltip,
+                                        index == active,
+                                        busy,
+                                        show_close,
+                                    );
+                                    if close {
+                                        action = Some(RepoTabAction::Close(index));
+                                    } else if switch {
+                                        action = Some(RepoTabAction::Switch(index));
+                                    }
+                                }
+                            });
+                        });
+                    if paint_repo_add_button(ui) {
+                        action = Some(RepoTabAction::OpenDialog);
+                    }
+                });
+            });
+        match action {
+            Some(RepoTabAction::Switch(index)) => self.switch_to(index, ctx),
+            Some(RepoTabAction::Close(index)) => self.close_tab(index, ctx),
+            Some(RepoTabAction::OpenDialog) => self.open_repo_dialog_new_tab(ctx),
+            None => {}
+        }
+    }
+}
+
+/// 绘制仓库标签的背景、状态圆点与名称
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `rect`：标签矩形
+/// - `text`：标签文字
+/// - `active`：是否当前激活标签
+/// - `hovered`：是否悬停
+/// - `busy`：是否有后台任务在执行
+fn paint_repo_tab_body(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    active: bool,
+    hovered: bool,
+    busy: bool,
+) {
+    const PAD_X: f32 = 8.0;
+    const DOT_AREA: f32 = 10.0;
+    if active {
+        painter.rect_filled(rect, CornerRadius::same(5), theme::BG_PANEL);
+        let line_w = (rect.width() - 12.0).max(0.0);
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 6.0, rect.bottom() - 2.0),
+                Vec2::new(line_w, 2.0),
+            ),
+            CornerRadius::same(1),
+            theme::ACCENT,
+        );
+    } else if hovered {
+        painter.rect_filled(rect, CornerRadius::same(5), theme::BG_HOVER);
+    }
+    let dot_colour = if active {
+        theme::ACCENT
+    } else if busy {
+        theme::YELLOW
+    } else {
+        theme::FG_MUTED
+    };
+    painter.circle_filled(
+        Pos2::new(rect.left() + PAD_X + 3.0, rect.center().y),
+        3.0,
+        dot_colour,
+    );
+    let text_colour = if active {
+        Color32::WHITE
+    } else if hovered {
+        theme::FG_PRIMARY
+    } else {
+        theme::FG_SECONDARY
+    };
+    let galley = fit_text(
+        painter,
+        text,
+        FontId::new(12.0, FontFamily::Proportional),
+        text_colour,
+        190.0,
+    );
+    painter.galley(
+        Pos2::new(
+            rect.left() + PAD_X + DOT_AREA,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        text_colour,
+    );
+}
+
+/// 绘制仓库标签的关闭叉号
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `rect`：关闭按钮区域
+/// - `colour`：叉号颜色
+/// - `hovered`：是否悬停
+fn paint_repo_close_icon(painter: &egui::Painter, rect: Rect, colour: Color32, hovered: bool) {
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(4), theme::BG_HOVER);
+    }
+    let c = rect.center();
+    painter.line_segment(
+        [Pos2::new(c.x - 3.2, c.y - 3.2), Pos2::new(c.x + 3.2, c.y + 3.2)],
+        Stroke::new(1.2, colour),
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + 3.2, c.y - 3.2), Pos2::new(c.x - 3.2, c.y + 3.2)],
+        Stroke::new(1.2, colour),
+    );
+}
+
+/// 绘制单个仓库标签
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `name`：仓库名称
+/// - `tooltip`：悬停提示
+/// - `active`：是否当前激活标签
+/// - `busy`：是否有后台任务在执行
+/// - `show_close`：是否显示关闭按钮
+///
+/// # 返回值
+/// 元组依次表示是否点击切换、是否点击关闭
+fn paint_repo_tab(
+    ui: &mut Ui,
+    name: &str,
+    tooltip: &str,
+    active: bool,
+    busy: bool,
+    show_close: bool,
+) -> (bool, bool) {
+    const TAB_H: f32 = 24.0;
+    const PAD_X: f32 = 8.0;
+    const DOT_AREA: f32 = 10.0;
+    const CLOSE_W: f32 = 18.0;
+    let painter = ui.painter().clone();
+    let text = if busy {
+        format!("{name} …")
+    } else {
+        name.to_string()
+    };
+    let measure = painter.layout_no_wrap(
+        text.clone(),
+        FontId::new(12.0, FontFamily::Proportional),
+        theme::FG_PRIMARY,
+    );
+    let text_w = measure.size().x.min(190.0);
+    let trailing = if show_close { 2.0 + CLOSE_W } else { 0.0 };
+    let width = (PAD_X * 2.0 + DOT_AREA + text_w + trailing).max(72.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, TAB_H), Sense::click());
+    let hovered = response.hovered();
+    let close_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - PAD_X - CLOSE_W * 0.5, rect.center().y),
+        Vec2::new(CLOSE_W, CLOSE_W),
+    );
+    let close_hovered = show_close
+        && response
+            .hover_pos()
+            .map(|pos| close_rect.contains(pos))
+            .unwrap_or(false);
+    paint_repo_tab_body(&painter, rect, &text, active, hovered, busy);
+    if show_close {
+        let colour = if close_hovered {
+            Color32::WHITE
+        } else if active {
+            theme::FG_SECONDARY
+        } else {
+            theme::FG_MUTED
+        };
+        paint_repo_close_icon(&painter, close_rect, colour, close_hovered);
+    }
+    let clicked = response.clicked();
+    let click_pos = response.interact_pointer_pos();
+    let on_close = show_close
+        && click_pos
+            .map(|pos| close_rect.contains(pos))
+            .unwrap_or(false);
+    let hint = if close_hovered {
+        "关闭仓库标签"
+    } else {
+        tooltip
+    };
+    let _ = response.on_hover_text(hint);
+    (clicked && !on_close, clicked && on_close)
+}
+
+/// 绘制仓库标签栏末尾的加号按钮
+///
+/// # 参数
+/// - `ui`：当前界面
+///
+/// # 返回值
+/// 是否被点击
+fn paint_repo_add_button(ui: &mut Ui) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+    let painter = ui.painter().clone();
+    let hovered = response.hovered();
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(5), theme::BG_HOVER);
+    }
+    let colour = if hovered {
+        Color32::WHITE
+    } else {
+        theme::FG_SECONDARY
+    };
+    let c = rect.center();
+    painter.line_segment(
+        [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)],
+        Stroke::new(1.4, colour),
+    );
+    painter.line_segment(
+        [Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x, c.y + 5.0)],
+        Stroke::new(1.4, colour),
+    );
+    let clicked = response.clicked();
+    let _ = response.on_hover_text("在新标签页中打开另一个仓库");
+    clicked
+}
+
+impl eframe::App for GitGraphApp {
+    /// 每帧更新界面：轮询全部工作区并绘制仓库标签栏与当前仓库
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `frame`：eframe 帧
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.request_maximize_once(&ctx);
+        for workspace in &mut self.workspaces {
+            workspace.poll_job(&ctx);
+            workspace.poll_cred_test(&ctx);
+        }
+        if self.workspaces.iter().any(|ws| ws.busy.is_some()) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        self.repo_tab_bar(ui, &ctx);
+        if self.workspaces.is_empty() {
+            return;
+        }
+        if self.active >= self.workspaces.len() {
+            self.active = self.workspaces.len() - 1;
+        }
+        let active = self.active;
+        self.inject_shared(active);
+        let key = self.workspaces[active].ui_key;
+        ui.push_id(("ggs_workspace", key), |ui| {
+            self.workspaces[active].ui(ui, frame);
+        });
+        self.collect_shared(active);
+        // 工作区内发起的打开新仓库请求交给顶层另开标签
+        if let Some(request) = self.workspaces[active].open_request.take() {
+            self.open_repo_tab(&request.path, &ctx, request.announce);
+        }
     }
 }
 
@@ -7709,6 +8320,7 @@ fn render_diff(
 /// - `uncommitted`：是否未提交快照
 /// - `idle`：是否没有待处理任务
 /// - `side_by_side`：是否并排显示
+/// - `scroll_key`：仓库标签的稳定编号，用于隔离各仓库的滚动位置
 /// - `acts`：收集用户动作
 fn render_all_diffs(
     ui: &mut Ui,
@@ -7717,6 +8329,7 @@ fn render_all_diffs(
     uncommitted: bool,
     idle: bool,
     side_by_side: bool,
+    scroll_key: u64,
     acts: &mut Vec<DetailAction>,
 ) {
     const ROW_H: f32 = 20.0;
@@ -7734,7 +8347,7 @@ fn render_all_diffs(
     let prev_spacing_y = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
     ScrollArea::vertical()
-        .id_salt("all_diff_scroll")
+        .id_salt(("all_diff_scroll", scroll_key))
         .auto_shrink([false, false])
         .show_rows(ui, ROW_H, rows.len(), |ui, range| {
             let width = ui.available_width().max(280.0);
@@ -8762,5 +9375,92 @@ mod tests {
         assert_eq!(creds::get_identity_scoped(&dir, "user.name", true), global_name_before);
         assert_eq!(creds::get_identity_scoped(&dir, "user.email", true), global_email_before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证多仓库标签页的打开、去重、切换与关闭
+    #[test]
+    fn multi_repo_tabs_open_switch_dedupe_and_close() {
+        let dir_a = test_repo("tabs_a");
+        let dir_b = test_repo("tabs_b");
+        repo::git(&dir_a, &["commit", "-q", "--allow-empty", "-m", "repo a"]).unwrap();
+        repo::git(&dir_b, &["commit", "-q", "--allow-empty", "-m", "repo b"]).unwrap();
+        let root_a = repo::discover_root(&dir_a).unwrap();
+        let root_b = repo::discover_root(&dir_b).unwrap();
+
+        // 配置写入临时目录，避免污染真实用户配置
+        let appdata = std::env::temp_dir().join(format!("ggs_appdata_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&appdata);
+        let previous_appdata = std::env::var_os("APPDATA");
+        std::env::set_var("APPDATA", &appdata);
+
+        let ctx = egui::Context::default();
+        let mut app = GitGraphApp::from_config(None);
+        assert_eq!(app.workspaces.len(), 1);
+        assert!(app.workspaces[0].session.is_none());
+        assert_eq!(app.workspaces[0].tab_title(), "欢迎");
+
+        // 欢迎工作区打开仓库后就地成为第一个标签
+        app.open_repo_tab(&dir_a, &ctx, false);
+        assert_eq!(app.workspaces.len(), 1);
+        assert_eq!(app.active, 0);
+        assert_eq!(app.workspaces[0].session.as_ref().unwrap().root, root_a);
+        assert_eq!(
+            app.workspaces[0].tab_title(),
+            root_a.file_name().unwrap().to_string_lossy().to_string()
+        );
+
+        // 已有仓库时打开另一个仓库会新增标签并激活
+        app.open_repo_tab(&dir_b, &ctx, false);
+        assert_eq!(app.workspaces.len(), 2);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.workspaces[1].session.as_ref().unwrap().root, root_b);
+        assert_ne!(app.workspaces[0].ui_key, app.workspaces[1].ui_key);
+        assert_eq!(app.recent.len(), 2);
+
+        // 各标签的选中提交与过滤条件互不影响
+        app.workspaces[0].selected = Some("aaaa".to_string());
+        app.workspaces[0].filter = "repo a".to_string();
+        app.workspaces[1].selected = Some("bbbb".to_string());
+        app.switch_to(0, &ctx);
+        assert_eq!(app.active, 0);
+        assert_eq!(app.workspaces[0].selected.as_deref(), Some("aaaa"));
+        assert_eq!(app.workspaces[0].filter, "repo a");
+        assert_eq!(app.workspaces[1].selected.as_deref(), Some("bbbb"));
+
+        // 重复打开已存在的仓库只切换过去，不会重复开标签
+        app.open_repo_tab(&dir_b, &ctx, true);
+        assert_eq!(app.workspaces.len(), 2);
+        assert_eq!(app.active, 1);
+        assert!(app.workspaces[1]
+            .recent
+            .iter()
+            .any(|path| path == &root_b.to_string_lossy()));
+
+        // 在已有仓库的工作区调用 open_repo 只记录请求，不覆盖会话
+        app.workspaces[1].open_repo(&dir_a, &ctx, false);
+        assert_eq!(app.workspaces[1].session.as_ref().unwrap().root, root_b);
+        assert!(app.workspaces[1].open_request.is_some());
+
+        // 关闭当前标签回退到相邻标签
+        app.close_tab(1, &ctx);
+        assert_eq!(app.workspaces.len(), 1);
+        assert_eq!(app.active, 0);
+        assert_eq!(app.workspaces[0].session.as_ref().unwrap().root, root_a);
+
+        // 关闭最后一个标签回到欢迎页
+        app.close_tab(0, &ctx);
+        assert_eq!(app.workspaces.len(), 1);
+        assert_eq!(app.active, 0);
+        assert!(app.workspaces[0].session.is_none());
+        assert_eq!(app.workspaces[0].tab_title(), "欢迎");
+
+        // 恢复环境变量与临时目录
+        match previous_appdata {
+            Some(value) => std::env::set_var("APPDATA", value),
+            None => std::env::remove_var("APPDATA"),
+        }
+        let _ = std::fs::remove_dir_all(&appdata);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

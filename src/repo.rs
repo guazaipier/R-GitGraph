@@ -1021,7 +1021,7 @@ fn parse_numstat(out: &str) -> Numstat {
 ///
 /// # 返回值
 /// 仓库根目录，失败返回中文错误
-fn discover_root(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn discover_root(path: &Path) -> Result<PathBuf, String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(path).args(["rev-parse", "--show-toplevel"]);
     #[cfg(windows)]

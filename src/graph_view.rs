@@ -303,6 +303,7 @@ fn paint_graph(
 /// - `selected`：当前选中的视图键
 /// - `scroll_to_row`：需要滚动到的行
 /// - `compare_base`：当前比较基准 A 的哈希
+/// - `scroll_key`：仓库标签的稳定编号，用于隔离各仓库的滚动位置
 /// - `actions`：用户意图追加到该列表，由调用方统一处理
 pub fn show(
     ui: &mut Ui,
@@ -312,6 +313,7 @@ pub fn show(
     selected: Option<&str>,
     scroll_to_row: Option<usize>,
     compare_base: Option<&str>,
+    scroll_key: u64,
     actions: &mut Vec<GraphAction>,
 ) {
     if rows.is_empty() {
@@ -335,7 +337,7 @@ pub fn show(
     });
 
     let mut scroll = egui::ScrollArea::vertical()
-        .id_salt("commit_graph_scroll")
+        .id_salt(("commit_graph_scroll", scroll_key))
         .auto_shrink([false, false]);
     if let Some(row) = scroll_to_row {
         scroll = scroll.vertical_scroll_offset((row as f32 * ROW_H - 120.0).max(0.0));
