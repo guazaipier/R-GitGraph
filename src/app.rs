@@ -525,6 +525,14 @@ struct CredRemoteUi {
     confirm_remove: bool,
 }
 
+/// Prompt shown when pushing a branch in a repository that has no remote yet.
+struct RemotePrompt {
+    name: String,
+    url: String,
+    branch: String,
+    error: String,
+}
+
 /// Deferred action from the credentials dialog, applied after the modal closure ends.
 enum CredAction {
     SaveIdentity { name: String, email: String, global: bool },
@@ -712,6 +720,7 @@ pub struct GitGraphApp {
     /// Selected SSH key for fetch / pull / push (also persisted in the config file).
     ssh_key: Option<String>,
     cred_ui: Option<CredUi>,
+    remote_prompt: Option<RemotePrompt>,
     reload_counter: u64,
     commit_message: String,
     amend: bool,
@@ -756,6 +765,7 @@ impl GitGraphApp {
             show_details,
             ssh_key,
             cred_ui: None,
+            remote_prompt: None,
             reload_counter: 0,
             commit_message: String::new(),
             amend: false,
@@ -1261,6 +1271,11 @@ impl GitGraphApp {
                     Some(upstream) => upstream.split('/').next().unwrap_or("").to_string(),
                     None => session.remotes.first().cloned().unwrap_or_default(),
                 };
+                if !has_upstream && remote.is_empty() {
+                    // No remote configured: ask for one instead of failing the push outright.
+                    self.open_remote_prompt(branch);
+                    return;
+                }
                 self.start_op(Op::Push { branch, has_upstream, remote }, "推送", ctx);
             }
             BarAction::ToggleFirstParent => {
@@ -2273,6 +2288,137 @@ impl GitGraphApp {
         }
     }
 
+    /* ---------- remote prompt (pushing a repo without a remote) ---------- */
+
+    fn open_remote_prompt(&mut self, branch: String) {
+        self.remote_prompt = Some(RemotePrompt {
+            name: "origin".to_string(),
+            url: String::new(),
+            branch,
+            error: String::new(),
+        });
+    }
+
+    fn show_remote_prompt(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
+            self.remote_prompt = None;
+            return;
+        };
+        let mut chosen: Option<bool> = None;
+        let mut close = false;
+        let resp = {
+            let Some(prompt) = self.remote_prompt.as_mut() else {
+                return;
+            };
+            egui::Modal::new(Id::new("ggs_remote_prompt")).show(ctx, |ui| {
+                ui.set_min_width(560.0);
+                ui.set_max_width(700.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("配置远程仓库")
+                            .size(16.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "当前仓库还没有配置远程（remote），无法推送分支 {}。填写远程名称与地址后即可保存并推送。",
+                        prompt.branch
+                    ))
+                    .size(12.0)
+                    .color(theme::FG_SECONDARY),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("远程名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut prompt.name)
+                            .hint_text("origin")
+                            .desired_width(110.0),
+                    );
+                    ui.label("远程地址");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut prompt.url)
+                            .hint_text("https://github.com/owner/repo.git 或 git@github.com:owner/repo.git")
+                            .desired_width(390.0),
+                    );
+                });
+                ui.label(
+                    RichText::new("支持 HTTPS、SSH（git@host:owner/repo.git）或本地路径；保存后可在「设置 → 身份、SSH 与远程地址…」继续修改。")
+                        .size(11.0)
+                        .color(theme::FG_MUTED),
+                );
+                ui.add_space(4.0);
+                if !prompt.error.is_empty() {
+                    ui.label(RichText::new(&prompt.error).size(12.0).color(theme::RED));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let ready = !prompt.url.trim().is_empty();
+                    if ui
+                        .add_enabled(ready, egui::Button::new("保存并推送"))
+                        .on_hover_text(format!("git remote add {} <地址>，随后推送分支 {}", prompt.name.trim(), prompt.branch))
+                        .clicked()
+                    {
+                        chosen = Some(true);
+                    }
+                    if ui
+                        .add_enabled(ready, egui::Button::new("仅保存远程"))
+                        .on_hover_text("只执行 git remote add，稍后自己点推送")
+                        .clicked()
+                    {
+                        chosen = Some(false);
+                    }
+                    if ui.button("取消").clicked() {
+                        close = true;
+                    }
+                });
+            })
+        };
+        if close || resp.should_close() {
+            self.remote_prompt = None;
+            return;
+        }
+        let Some(push_after) = chosen else { return };
+        let (name, url, branch) = {
+            let Some(prompt) = self.remote_prompt.as_ref() else {
+                return;
+            };
+            (prompt.name.clone(), prompt.url.clone(), prompt.branch.clone())
+        };
+        match creds::add_remote(&root, &name, &url) {
+            Ok(()) => {
+                let name = name.trim().to_string();
+                self.sync_session_remotes(&root);
+                self.remote_prompt = None;
+                if push_after {
+                    self.start_op(
+                        Op::Push {
+                            branch,
+                            has_upstream: false,
+                            remote: name,
+                        },
+                        "推送",
+                        ctx,
+                    );
+                } else {
+                    self.set_toast(format!("已添加远程 {name}，现在可以推送"), false);
+                }
+            }
+            Err(error) => {
+                if let Some(prompt) = self.remote_prompt.as_mut() {
+                    prompt.error = error;
+                }
+            }
+        }
+    }
+
     /* ---------- SSH keys and credentials ---------- */
 
     fn open_credentials(&mut self) {
@@ -2536,6 +2682,135 @@ impl GitGraphApp {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
+                    // ---- remotes ----
+                    ui.label(
+                        RichText::new("远程地址（remote）")
+                            .strong()
+                            .size(12.5)
+                            .color(theme::ACCENT),
+                    );
+                    ui.label(
+                        RichText::new("可直接编辑地址后保存（git remote set-url），也可添加新远程或删除已有远程（git remote add / remove）。")
+                            .size(11.0)
+                            .color(theme::FG_MUTED),
+                    );
+                    ui.add_space(3.0);
+                    if state.remotes.is_empty() {
+                        ui.label(
+                            RichText::new("此仓库还没有配置远程，可在下方添加（例如 origin）")
+                                .size(11.5)
+                                .color(theme::FG_MUTED),
+                        );
+                    }
+                    for remote in &mut state.remotes {
+                        let name = remote.name.clone();
+                        let dirty = remote.url.trim() != remote.original;
+                        egui::Frame::NONE
+                            .fill(theme::BG_ROOT)
+                            .corner_radius(5)
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&name)
+                                            .strong()
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(theme::FG_PRIMARY),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut remote.url)
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .hint_text("仓库地址，如 https://github.com/owner/repo.git")
+                                            .desired_width(430.0),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            dirty && !remote.url.trim().is_empty(),
+                                            egui::Button::new("保存地址"),
+                                        )
+                                        .on_hover_text("git remote set-url")
+                                        .clicked()
+                                    {
+                                        actions.push(CredAction::SetRemoteUrl {
+                                            remote: name.clone(),
+                                            url: remote.url.trim().to_string(),
+                                        });
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if let Some(new_url) = creds::toggle_remote_url(remote.url.trim()) {
+                                        let label = if new_url.starts_with("https://") {
+                                            "转为 HTTPS"
+                                        } else {
+                                            "转为 SSH"
+                                        };
+                                        if ui
+                                            .small_button(label)
+                                            .on_hover_text(format!("改为 {new_url} 并保存"))
+                                            .clicked()
+                                        {
+                                            actions.push(CredAction::SetRemoteUrl {
+                                                remote: name.clone(),
+                                                url: new_url,
+                                            });
+                                        }
+                                    }
+                                    if remote.confirm_remove {
+                                        if ui
+                                            .button(RichText::new("确认删除？").color(theme::RED))
+                                            .on_hover_text("git remote remove，同时删除对应的远程跟踪分支")
+                                            .clicked()
+                                        {
+                                            actions.push(CredAction::RemoveRemote { name: name.clone() });
+                                        }
+                                        if ui.small_button("取消").clicked() {
+                                            remote.confirm_remove = false;
+                                        }
+                                    } else if ui
+                                        .small_button("删除远程")
+                                        .on_hover_text("git remote remove")
+                                        .clicked()
+                                    {
+                                        remote.confirm_remove = true;
+                                    }
+                                    if dirty {
+                                        ui.label(
+                                            RichText::new("地址已修改，尚未保存")
+                                                .size(10.5)
+                                                .color(theme::YELLOW),
+                                        );
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("新增");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.new_remote_name)
+                                .hint_text("名称，如 origin")
+                                .desired_width(120.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.new_remote_url)
+                                .hint_text("https://github.com/owner/repo.git 或 git@github.com:owner/repo.git")
+                                .desired_width(430.0),
+                        );
+                        if ui
+                            .button("添加远程")
+                            .on_hover_text("git remote add")
+                            .clicked()
+                        {
+                            actions.push(CredAction::AddRemote {
+                                name: state.new_remote_name.clone(),
+                                url: state.new_remote_url.clone(),
+                            });
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
                     // ---- SSH keys ----
                     ui.label(
                         RichText::new("SSH 密钥")
@@ -2748,135 +3023,6 @@ impl GitGraphApp {
                                 .color(theme::YELLOW),
                         );
                     }
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    // ---- remotes ----
-                    ui.label(
-                        RichText::new("远程地址（remote）")
-                            .strong()
-                            .size(12.5)
-                            .color(theme::ACCENT),
-                    );
-                    ui.label(
-                        RichText::new("可直接编辑地址后保存（git remote set-url），也可添加新远程或删除已有远程（git remote add / remove）。")
-                            .size(11.0)
-                            .color(theme::FG_MUTED),
-                    );
-                    ui.add_space(3.0);
-                    if state.remotes.is_empty() {
-                        ui.label(
-                            RichText::new("此仓库还没有配置远程，可在下方添加（例如 origin）")
-                                .size(11.5)
-                                .color(theme::FG_MUTED),
-                        );
-                    }
-                    for remote in &mut state.remotes {
-                        let name = remote.name.clone();
-                        let dirty = remote.url.trim() != remote.original;
-                        egui::Frame::NONE
-                            .fill(theme::BG_ROOT)
-                            .corner_radius(5)
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&name)
-                                            .strong()
-                                            .font(FontId::new(11.5, FontFamily::Monospace))
-                                            .color(theme::FG_PRIMARY),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut remote.url)
-                                            .font(FontId::new(11.0, FontFamily::Monospace))
-                                            .hint_text("仓库地址，如 https://github.com/owner/repo.git")
-                                            .desired_width(430.0),
-                                    );
-                                    if ui
-                                        .add_enabled(
-                                            dirty && !remote.url.trim().is_empty(),
-                                            egui::Button::new("保存地址"),
-                                        )
-                                        .on_hover_text("git remote set-url")
-                                        .clicked()
-                                    {
-                                        actions.push(CredAction::SetRemoteUrl {
-                                            remote: name.clone(),
-                                            url: remote.url.trim().to_string(),
-                                        });
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    if let Some(new_url) = creds::toggle_remote_url(remote.url.trim()) {
-                                        let label = if new_url.starts_with("https://") {
-                                            "转为 HTTPS"
-                                        } else {
-                                            "转为 SSH"
-                                        };
-                                        if ui
-                                            .small_button(label)
-                                            .on_hover_text(format!("改为 {new_url} 并保存"))
-                                            .clicked()
-                                        {
-                                            actions.push(CredAction::SetRemoteUrl {
-                                                remote: name.clone(),
-                                                url: new_url,
-                                            });
-                                        }
-                                    }
-                                    if remote.confirm_remove {
-                                        if ui
-                                            .button(RichText::new("确认删除？").color(theme::RED))
-                                            .on_hover_text("git remote remove，同时删除对应的远程跟踪分支")
-                                            .clicked()
-                                        {
-                                            actions.push(CredAction::RemoveRemote { name: name.clone() });
-                                        }
-                                        if ui.small_button("取消").clicked() {
-                                            remote.confirm_remove = false;
-                                        }
-                                    } else if ui
-                                        .small_button("删除远程")
-                                        .on_hover_text("git remote remove")
-                                        .clicked()
-                                    {
-                                        remote.confirm_remove = true;
-                                    }
-                                    if dirty {
-                                        ui.label(
-                                            RichText::new("地址已修改，尚未保存")
-                                                .size(10.5)
-                                                .color(theme::YELLOW),
-                                        );
-                                    }
-                                });
-                            });
-                        ui.add_space(4.0);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("新增");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.new_remote_name)
-                                .hint_text("名称，如 origin")
-                                .desired_width(120.0),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.new_remote_url)
-                                .hint_text("https://github.com/owner/repo.git 或 git@github.com:owner/repo.git")
-                                .desired_width(430.0),
-                        );
-                        if ui
-                            .button("添加远程")
-                            .on_hover_text("git remote add")
-                            .clicked()
-                        {
-                            actions.push(CredAction::AddRemote {
-                                name: state.new_remote_name.clone(),
-                                url: state.new_remote_url.clone(),
-                            });
-                        }
-                    });
                 });
             ui.add_space(6.0);
             if !state.error.is_empty() {
@@ -3234,8 +3380,8 @@ impl GitGraphApp {
             });
             ui.menu_button("设置", |ui| {
                 if ui
-                    .add_enabled(has_repo, egui::Button::new("SSH 密钥与凭据…"))
-                    .on_hover_text("管理仓库提交身份、SSH 密钥、HTTPS 凭据助手与远程地址")
+                    .add_enabled(has_repo, egui::Button::new("身份、SSH 与远程地址…"))
+                    .on_hover_text("管理仓库提交身份（分仓库/全局）、远程地址与远程增删、SSH 密钥、HTTPS 凭据助手")
                     .clicked()
                 {
                     action = Some(BarAction::OpenCredentials);
@@ -5036,6 +5182,7 @@ impl eframe::App for GitGraphApp {
         self.show_modal(&ctx);
         self.show_conflict_editor(&ctx);
         self.show_credentials(&ctx);
+        self.show_remote_prompt(&ctx);
         self.show_toast(&ctx);
     }
 }
@@ -6497,5 +6644,52 @@ mod tests {
         close_other_detail_tabs(&mut tabs, &mut selected, 2);
         assert_eq!(tabs.len(), 1);
         assert_eq!(selected, Some(2));
+    }
+
+    #[test]
+    fn pushing_without_remote_requires_remote_and_succeeds_after_adding_one() {
+        let dir = test_repo("push_remote");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        execute_op(&dir, Op::Stage("a.txt".into())).unwrap();
+        execute_op(
+            &dir,
+            Op::Commit {
+                message: "first".into(),
+                amend: false,
+            },
+        )
+        .unwrap();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let bare = std::env::temp_dir().join(format!("ggs_test_bare_{unique}"));
+        std::fs::create_dir_all(&bare).unwrap();
+        repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        // With no remote configured the push is refused with a clear message.
+        let error = execute_op(
+            &dir,
+            Op::Push {
+                branch: "main".into(),
+                has_upstream: false,
+                remote: String::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("没有配置远程"), "{error}");
+        // Adding the remote (what the push prompt does) lets the retry succeed.
+        creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        execute_op(
+            &dir,
+            Op::Push {
+                branch: "main".into(),
+                has_upstream: false,
+                remote: "origin".into(),
+            },
+        )
+        .unwrap();
+        assert!(repo::git(&bare, &["rev-parse", "--verify", "refs/heads/main"]).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
     }
 }

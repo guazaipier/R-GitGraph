@@ -22,9 +22,10 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Git Graph Studio")
             .with_app_id("git-graph-studio")
-            .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([900.0, 560.0]),
-        centered: true,
+            .with_min_inner_size([900.0, 560.0])
+            // Open maximized so the graph and the right-hand panel have the whole display.
+            .with_maximized(true),
+        persist_window: false,
         ..Default::default()
     };
     eframe::run_native(
