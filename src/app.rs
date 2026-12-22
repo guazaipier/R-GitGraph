@@ -530,6 +530,8 @@ enum Modal {
         message: String,
         error: String,
     },
+    /// 编辑缓冲区有未保存修改时确认关闭
+    CloseEditor { path: String },
 }
 
 enum BarAction {
@@ -582,6 +584,12 @@ enum DetailAction {
     CloseAllTabs,
     CopyHash,
     ResolveConflict(String),
+    /// 打开指定未提交文件的编辑缓冲区
+    EditFile(String),
+    /// 保存当前激活文件的编辑内容
+    SaveEditor,
+    /// 关闭当前激活文件的编辑
+    CloseEditor,
 }
 
 /// 载入交互式冲突解决器的一个冲突文件
@@ -985,6 +993,8 @@ struct Workspace {
     about: bool,
     load_more: bool,
     conflict_editor: Option<ConflictUi>,
+    /// 未提交文件的编辑缓冲区，按文件路径与右侧文件标签页对应
+    editors: Vec<FileEditor>,
     /// 该标签在窗口内的稳定编号，用于隔离滚动位置与输入状态
     ui_key: u64,
     /// 已有仓库时打开另一个仓库的请求，由顶层新建标签处理
@@ -995,6 +1005,89 @@ struct Workspace {
 struct PendingOpen {
     path: PathBuf,
     announce: bool,
+}
+
+/// 未提交文件在应用内的文本编辑缓冲区
+struct FileEditor {
+    /// 相对仓库根目录的文件路径
+    path: String,
+    /// 最近一次从磁盘读取或保存的文本（LF 换行）
+    saved: String,
+    /// 当前编辑内容（LF 换行）
+    text: String,
+    /// 原文件使用 CRLF 换行，保存时按原风格写回
+    crlf: bool,
+    /// 最近一次保存失败的原因
+    error: Option<String>,
+    /// 首次进入编辑时是否还需要把焦点移到文本框
+    focus_pending: bool,
+}
+
+impl FileEditor {
+    /// 从工作区读取文本文件并创建编辑缓冲区
+    ///
+    /// # 参数
+    /// - `root`：仓库工作区根目录
+    /// - `path`：相对仓库根目录的文件路径
+    ///
+    /// # 返回值
+    /// 编辑缓冲区，文件缺失、二进制或非 UTF-8 时返回中文错误
+    fn load(root: &Path, path: &str) -> Result<FileEditor, String> {
+        let full = root.join(path);
+        let bytes = match std::fs::read(&full) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{path} 在工作区中不存在（可能已被删除），无法编辑"));
+            }
+            Err(error) => return Err(format!("读取 {path} 失败：{error}")),
+        };
+        if repo::is_binary(&bytes) {
+            return Err(format!("{path} 是二进制文件，无法以文本方式编辑"));
+        }
+        let raw = String::from_utf8(bytes)
+            .map_err(|_| format!("{path} 不是有效的 UTF-8 文本，无法编辑"))?;
+        let crlf = conflict::had_crlf(&raw);
+        let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
+        Ok(FileEditor {
+            path: path.to_string(),
+            saved: text.clone(),
+            text,
+            crlf,
+            error: None,
+            focus_pending: true,
+        })
+    }
+
+    /// 是否有尚未保存的修改
+    ///
+    /// # 返回值
+    /// 编辑内容与最近保存内容不一致时返回 true
+    fn dirty(&self) -> bool {
+        self.text != self.saved
+    }
+
+    /// 把编辑内容写回工作区文件
+    ///
+    /// # 参数
+    /// - `root`：仓库工作区根目录
+    ///
+    /// # 返回值
+    /// 成功返回 Ok，写入失败返回中文错误
+    fn save(&mut self, root: &Path) -> Result<(), String> {
+        let content = conflict::apply_eol(&self.text, self.crlf);
+        match std::fs::write(root.join(&self.path), content.as_bytes()) {
+            Ok(()) => {
+                self.saved = self.text.clone();
+                self.error = None;
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!("保存 {} 失败：{error}", self.path);
+                self.error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
 }
 
 /// 应用顶层：管理多个仓库标签页与跨仓库共享的界面偏好
@@ -1096,6 +1189,7 @@ impl Workspace {
             about: false,
             load_more: false,
             conflict_editor: None,
+            editors: Vec::new(),
             ui_key,
             open_request: None,
         }
@@ -1198,6 +1292,7 @@ impl Workspace {
                 self.amend = false;
                 self.modal = None;
                 self.conflict_editor = None;
+                self.editors.clear();
                 self.reload_counter += 1;
                 self.reload_repo();
                 self.push_recent(&root.to_string_lossy());
@@ -1355,6 +1450,9 @@ impl Workspace {
                     .collect()
             })
             .unwrap_or_default();
+        // 不再属于当前改动集且没有未保存修改的编辑缓冲直接丢弃
+        self.editors
+            .retain(|editor| editor.dirty() || paths.iter().any(|path| path == &editor.path));
         sync_detail_tabs(
             &mut self.tabs,
             &mut self.selected_file,
@@ -1588,6 +1686,73 @@ impl Workspace {
             Err(TryRecvError::Disconnected) => {
                 self.busy = None;
             }
+        }
+    }
+
+    /// 取当前激活改动文件的显示路径
+    ///
+    /// # 返回值
+    /// 文件路径，未选中改动文件时为 None
+    fn active_file_path(&self) -> Option<String> {
+        let details = self.details.as_ref()?;
+        let change = details.file_changes.get(self.selected_file?)?;
+        Some(repo::display_path(change).to_string())
+    }
+
+    /// 打开指定未提交文件的编辑缓冲区
+    ///
+    /// # 参数
+    /// - `path`：文件在仓库中的显示路径
+    fn open_file_editor(&mut self, path: &str) {
+        if self.editors.iter().any(|editor| editor.path == path) {
+            return;
+        }
+        let Some(session) = &self.session else { return };
+        match FileEditor::load(&session.root, path) {
+            Ok(editor) => self.editors.push(editor),
+            Err(message) => self.set_toast(message, true),
+        }
+    }
+
+    /// 保存当前激活文件的编辑内容并刷新仓库状态
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn save_active_editor(&mut self, ctx: &egui::Context) {
+        if self.busy.is_some() {
+            self.set_toast("有操作正在执行，请稍候再保存".to_string(), true);
+            return;
+        }
+        let Some(path) = self.active_file_path() else { return };
+        let Some(index) = self.editors.iter().position(|editor| editor.path == path) else {
+            return;
+        };
+        let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
+            return;
+        };
+        match self.editors[index].save(&root) {
+            Ok(()) => {
+                self.reload_repo();
+                self.set_toast(format!("已保存 {path}，差异已刷新"), false);
+            }
+            Err(message) => self.set_toast(message, true),
+        }
+        ctx.request_repaint();
+    }
+
+    /// 关闭当前激活文件的编辑
+    ///
+    /// # 说明
+    /// 有未保存修改时先弹出确认框，没有修改时直接关闭缓冲
+    fn close_active_editor(&mut self) {
+        let Some(path) = self.active_file_path() else { return };
+        let Some(editor) = self.editors.iter().find(|editor| editor.path == path) else {
+            return;
+        };
+        if editor.dirty() {
+            self.modal = Some(Modal::CloseEditor { path });
+        } else {
+            self.editors.retain(|item| item.path != path);
         }
     }
 
@@ -4621,6 +4786,15 @@ impl Workspace {
                 DetailAction::ResolveConflict(path) => {
                     self.open_conflict_editor(Some(&path));
                 }
+                DetailAction::EditFile(path) => {
+                    self.open_file_editor(&path);
+                    ctx.request_repaint();
+                }
+                DetailAction::SaveEditor => self.save_active_editor(ctx),
+                DetailAction::CloseEditor => {
+                    self.close_active_editor();
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -4746,8 +4920,18 @@ impl Workspace {
                                     };
                                     let path = tab.path.clone();
                                     let file_index = tab.index;
+                                    let editable = uncommitted && change.kind != 'D';
                                     response.context_menu(|ui| {
                                         ui.set_min_width(180.0);
+                                        if editable {
+                                            if ui.button("编辑文件").clicked() {
+                                                acts.push(DetailAction::EditFile(path.clone()));
+                                                ui.close();
+                                            }
+                                            if scm.is_some() {
+                                                ui.separator();
+                                            }
+                                        }
                                         if let Some(scm) = scm {
                                             file_context_items(ui, acts, scm, &path);
                                             ui.separator();
@@ -4809,6 +4993,15 @@ impl Workspace {
         };
         let (badge_colour, badge_letter) = change_badge(change.kind);
         let scm = statuses.get(index);
+        let editor_index = if uncommitted && change.kind != 'D' {
+            self.editors.iter().position(|editor| editor.path == path)
+        } else {
+            None
+        };
+        let editor_dirty = editor_index
+            .and_then(|slot| self.editors.get(slot))
+            .map(|editor| editor.dirty())
+            .unwrap_or(false);
         egui::Frame::NONE
             .fill(theme::BG_ROOT)
             .inner_margin(Margin::symmetric(12, 5))
@@ -4834,6 +5027,13 @@ impl Workspace {
                             RichText::new(format!("-{del}"))
                                 .size(11.0)
                                 .color(theme::DIFF_DEL_FG),
+                        );
+                    }
+                    if editor_index.is_some() && editor_dirty {
+                        ui.label(
+                            RichText::new("● 未保存")
+                                .size(11.0)
+                                .color(theme::YELLOW),
                         );
                     }
                     if uncommitted {
@@ -4873,11 +5073,38 @@ impl Workspace {
                                         untracked: scm.untracked,
                                     });
                                 }
+                                if editor_index.is_some() {
+                                    if ui
+                                        .add_enabled(
+                                            idle && editor_dirty,
+                                            egui::Button::new("保存").small(),
+                                        )
+                                        .on_hover_text("写回工作区文件并刷新差异（Ctrl+S）")
+                                        .clicked()
+                                    {
+                                        acts.push(DetailAction::SaveEditor);
+                                    }
+                                    let label = if editor_dirty { "放弃修改" } else { "关闭编辑" };
+                                    if ui.add(egui::Button::new(label).small()).clicked() {
+                                        acts.push(DetailAction::CloseEditor);
+                                    }
+                                } else if change.kind != 'D'
+                                    && ui
+                                        .add(egui::Button::new("编辑").small())
+                                        .on_hover_text("直接编辑工作区中的文件内容，保存后刷新差异")
+                                        .clicked()
+                                {
+                                    acts.push(DetailAction::EditFile(path.clone()));
+                                }
                             });
                         }
                     }
                 });
             });
+        if let Some(slot) = editor_index {
+            self.render_file_editor(ui, slot, editor_dirty, idle, acts);
+            return;
+        }
         self.ensure_diff();
         let has_diff = self
             .diff_cache
@@ -4902,6 +5129,89 @@ impl Workspace {
         } else if let Some((_, lines)) = &self.diff_cache {
             render_diff(ui, lines, salt);
         }
+    }
+
+    /// 绘制未提交文件的文本编辑区与保存提示行
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `index`：编辑缓冲区序号
+    /// - `dirty`：是否有未保存修改
+    /// - `idle`：是否没有后台任务
+    /// - `acts`：收集用户动作
+    fn render_file_editor(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        dirty: bool,
+        idle: bool,
+        acts: &mut Vec<DetailAction>,
+    ) {
+        let save_shortcut =
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+        if save_shortcut {
+            if idle && dirty {
+                acts.push(DetailAction::SaveEditor);
+            } else if !idle {
+                self.set_toast("有操作正在执行，请稍候再保存".to_string(), true);
+            }
+        }
+        let Some(editor) = self.editors.get(index) else { return };
+        let error = editor.error.clone();
+        let path = editor.path.clone();
+        egui::Frame::NONE
+            .fill(theme::BG_PANEL_ALT)
+            .inner_margin(Margin::symmetric(12, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if let Some(message) = &error {
+                        ui.label(RichText::new(message).size(11.5).color(theme::RED));
+                    } else if dirty {
+                        ui.label(
+                            RichText::new("● 有未保存的修改")
+                                .size(11.5)
+                                .color(theme::YELLOW),
+                        );
+                        ui.label(
+                            RichText::new("按 Ctrl+S 或点击“保存”写回工作区")
+                                .size(11.5)
+                                .color(theme::FG_MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "直接编辑工作区文件：修改后按 Ctrl+S 或点击“保存”写回，保存后自动刷新差异",
+                            )
+                            .size(11.5)
+                            .color(theme::FG_MUTED),
+                        );
+                    }
+                });
+            });
+        let scroll_salt = (self.ui_key, "file_editor", path);
+        let Some(editor) = self.editors.get_mut(index) else { return };
+        egui::Frame::NONE
+            .fill(theme::BG_PANEL)
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt(scroll_salt)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let response = ui.add(
+                            egui::TextEdit::multiline(&mut editor.text)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(20)
+                                .hint_text("空文件"),
+                        );
+                        if editor.focus_pending {
+                            response.request_focus();
+                            editor.focus_pending = false;
+                        }
+                    });
+            });
     }
 
     /// 没有打开仓库时绘制欢迎页
@@ -5025,6 +5335,7 @@ impl Workspace {
                 for line in [
                     "F5            刷新仓库",
                     "Ctrl+F    聚焦搜索框（Esc 清空）",
+                    "Ctrl+S    保存正在编辑的未提交文件",
                     "双击分支    检出分支",
                     "右键提交    新建分支 / 标签 / 拣选 / 回退 / 重置",
                     "右键文件    暂存 / 取消暂存 / 放弃更改",
@@ -5110,6 +5421,56 @@ impl Workspace {
                         op,
                         label,
                     });
+                }
+            }
+            Modal::CloseEditor { path } => {
+                let mut confirmed = false;
+                let mut cancelled = false;
+                let path_text = path.clone();
+                let resp = egui::Modal::new(Id::new("ggs_close_editor")).show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.set_max_width(480.0);
+                    ui.label(
+                        RichText::new("关闭编辑")
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} 有未保存的修改，关闭编辑后这些修改会丢失。",
+                            path_text
+                        ))
+                        .size(12.5)
+                        .color(theme::FG_SECONDARY),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancelled = true;
+                            ui.close();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("放弃修改并关闭").color(Color32::WHITE),
+                                )
+                                .fill(theme::RED.gamma_multiply(0.8)),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                            ui.close();
+                        }
+                    });
+                });
+                if confirmed {
+                    self.editors.retain(|editor| editor.path != path);
+                    self.set_toast(format!("已关闭对 {path} 的编辑"), false);
+                    ctx.request_repaint();
+                } else if !(cancelled || resp.should_close()) {
+                    self.modal = Some(Modal::CloseEditor { path });
                 }
             }
             Modal::CommitMessage {
@@ -9473,5 +9834,110 @@ mod tests {
         let _ = std::fs::remove_dir_all(&appdata);
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// 验证编辑缓冲区的读写、换行保留与二进制拦截
+    #[test]
+    fn file_editor_roundtrip_preserves_crlf_and_rejects_binary() {
+        let dir = test_repo("editor_io");
+        std::fs::write(dir.join("win.txt"), "one\r\ntwo\r\n").unwrap();
+        let mut editor = FileEditor::load(&dir, "win.txt").unwrap();
+        assert!(editor.crlf);
+        assert_eq!(editor.text, "one\ntwo\n");
+        assert!(!editor.dirty());
+
+        editor.text.push_str("three\n");
+        assert!(editor.dirty());
+        editor.save(&dir).unwrap();
+        assert!(!editor.dirty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("win.txt")).unwrap(),
+            "one\r\ntwo\r\nthree\r\n"
+        );
+
+        std::fs::write(dir.join("bin.dat"), [0u8, 1, 2, 3]).unwrap();
+        let binary_error = FileEditor::load(&dir, "bin.dat").err().unwrap();
+        assert!(binary_error.contains("二进制"), "{binary_error}");
+
+        std::fs::write(dir.join("gbk.txt"), [0xFFu8, 0xFE, 0x41]).unwrap();
+        let utf8_error = FileEditor::load(&dir, "gbk.txt").err().unwrap();
+        assert!(utf8_error.contains("UTF-8"), "{utf8_error}");
+
+        let missing_error = FileEditor::load(&dir, "gone.txt").err().unwrap();
+        assert!(missing_error.contains("不存在"), "{missing_error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证未提交文件在应用内编辑保存后刷新差异并保留标签
+    #[test]
+    fn uncommitted_file_editor_saves_and_refreshes_diff() {
+        let dir = test_repo("editor_flow");
+        let git = |args: &[&str]| repo::git(&dir, args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+
+        let appdata =
+            std::env::temp_dir().join(format!("ggs_appdata_editor_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&appdata);
+        let previous_appdata = std::env::var_os("APPDATA");
+        std::env::set_var("APPDATA", &appdata);
+
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::from_shared(0, Vec::new(), true, false, None);
+        workspace.open_repo(&dir, &ctx, false);
+        assert!(workspace.session.is_some());
+
+        workspace.selected = Some(UNCOMMITTED.to_string());
+        workspace.details_key = None;
+        workspace.refresh_details();
+        let index = workspace
+            .details
+            .as_ref()
+            .unwrap()
+            .file_changes
+            .iter()
+            .position(|change| repo::display_path(change) == "a.txt")
+            .unwrap();
+        workspace.selected_file = Some(index);
+        workspace.tabs = vec![DetailTab {
+            index,
+            path: "a.txt".to_string(),
+        }];
+
+        workspace.open_file_editor("a.txt");
+        assert_eq!(workspace.editors.len(), 1);
+        assert_eq!(workspace.active_file_path().as_deref(), Some("a.txt"));
+
+        workspace.editors[0].text = "one\ntwo\nthree\n".to_string();
+        assert!(workspace.editors[0].dirty());
+        workspace.save_active_editor(&ctx);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\ntwo\nthree\n"
+        );
+        assert!(!workspace.editors[0].dirty());
+        // 保存后刷新详情，标签页与编辑缓冲保持
+        assert_eq!(workspace.selected_file, Some(index));
+        assert_eq!(workspace.tabs.len(), 1);
+        assert_eq!(workspace.editors.len(), 1);
+
+        // 有未保存修改时关闭编辑会先弹出确认框，没有修改时直接移除缓冲
+        workspace.editors[0].text.push_str("draft\n");
+        workspace.close_active_editor();
+        assert!(matches!(workspace.modal, Some(Modal::CloseEditor { .. })));
+        assert_eq!(workspace.editors.len(), 1);
+        workspace.editors[0].text = workspace.editors[0].saved.clone();
+        workspace.modal = None;
+        workspace.close_active_editor();
+        assert!(workspace.editors.is_empty());
+
+        match previous_appdata {
+            Some(value) => std::env::set_var("APPDATA", value),
+            None => std::env::remove_var("APPDATA"),
+        }
+        let _ = std::fs::remove_dir_all(&appdata);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

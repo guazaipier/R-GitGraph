@@ -1128,7 +1128,7 @@ pub fn now_seconds() -> i64 {
 ///
 /// # 返回值
 /// 含 NUL 时返回 true
-fn is_binary(bytes: &[u8]) -> bool {
+pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8000).any(|&b| b == 0)
 }
 
