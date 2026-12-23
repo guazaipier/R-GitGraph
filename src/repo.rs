@@ -1083,6 +1083,45 @@ pub fn git_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Stri
     for (key, value) in envs {
         command.env(key, value);
     }
+    run_git(&mut command, args.first().unwrap_or(&""))
+}
+
+/// 克隆远程仓库到本地目录
+///
+/// # 参数
+/// - `url`：远程仓库地址
+/// - `dir`：本地目标目录
+/// - `envs`：要附加的环境变量键值对
+///
+/// # 返回值
+/// 成功返回标准输出，失败返回错误文本
+pub fn git_clone(url: &str, dir: &Path, envs: &[(&str, &str)]) -> Result<String, String> {
+    let mut command = Command::new("git");
+    command
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("color.ui=false")
+        .arg("clone")
+        .arg("--")
+        .arg(url)
+        .arg(dir)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    run_git(&mut command, "clone")
+}
+
+/// 执行已组装好的 git 命令并整理输出
+///
+/// # 参数
+/// - `command`：已填写参数的 git 命令
+/// - `label`：命令名称，用于无输出失败时的提示
+///
+/// # 返回值
+/// 成功返回标准输出，失败返回错误文本
+fn run_git(command: &mut Command, label: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1100,8 +1139,7 @@ pub fn git_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Stri
         let message = if stderr.trim().is_empty() { &stdout } else { &stderr };
         if message.trim().is_empty() {
             Err(format!(
-                "git {} 失败（退出码 {:?}）",
-                args.first().unwrap_or(&""),
+                "git {label} 失败（退出码 {:?}）",
                 output.status.code()
             ))
         } else {

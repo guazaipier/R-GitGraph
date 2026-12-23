@@ -31,10 +31,16 @@ enum Op {
     CheckoutCommit(String),
     CheckoutRemote { remote_branch: String, local: String },
     CreateBranch { name: String, at: String, checkout: bool },
-    CreateTag { name: String, at: String },
+    /// 新建标签，`message` 非空时创建附注标签（git tag -a）
+    CreateTag { name: String, at: String, message: String },
     DeleteBranch(String),
     DeleteTag(String),
-    Merge(String),
+    /// 重命名本地分支（git branch -m）
+    RenameBranch { old: String, new: String },
+    /// 删除远程分支（git push <remote> --delete <branch>）
+    DeleteRemoteBranch { remote: String, branch: String },
+    /// 合并目标分支或提交，`no_ff` 强制生成合并提交，`squash` 压缩到暂存区
+    Merge { target: String, no_ff: bool, squash: bool },
     CherryPick(String),
     Revert(String),
     Reset { hash: String, kind: ResetKind },
@@ -43,7 +49,8 @@ enum Op {
     StashPop(String),
     StashDrop(String),
     Fetch,
-    Pull,
+    /// 拉取当前分支，`rebase` 为真时使用 git pull --rebase
+    Pull { rebase: bool },
     /// 推送当前分支，`force` 为真时使用 --force-with-lease 覆盖远程分支
     Push {
         branch: String,
@@ -51,6 +58,8 @@ enum Op {
         remote: String,
         force: bool,
     },
+    /// 非交互式 rebase：把当前分支重放到指定提交之后（git rebase <base>）
+    Rebase(String),
     Stage(String),
     Unstage(String),
     Discard { path: String, untracked: bool },
@@ -166,6 +175,166 @@ fn upstream_divergence(root: &Path, upstream: &str) -> Option<(usize, usize)> {
     Some((behind, ahead))
 }
 
+/// 从远程地址中提取仓库目录名
+///
+/// # 参数
+/// - `url`：HTTPS、SSH 或本地路径形式的仓库地址
+///
+/// # 返回值
+/// 去掉 `.git` 后缀与末尾斜杠后的仓库名，无法提取时为 None
+fn repo_name_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches(['/', '\\']);
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let name = trimmed.rsplit(['/', '\\', ':']).next()?.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// 按远程地址推导默认克隆目录（用户目录下的仓库名）
+///
+/// # 参数
+/// - `url`：远程仓库地址
+///
+/// # 返回值
+/// 默认目标目录，取不到用户目录或仓库名时为 None
+fn default_clone_dir(url: &str) -> Option<PathBuf> {
+    let name = repo_name_from_url(url)?;
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(name))
+}
+
+/// 校验克隆输入并确定最终目标目录
+///
+/// # 参数
+/// - `url`：用户填写的远程地址
+/// - `dir`：用户填写的目标目录，留空时按地址推导
+///
+/// # 返回值
+/// 成功返回规范化后的 (远程地址, 目标目录)，失败返回中文错误
+fn prepare_clone_target(url: &str, dir: &str) -> Result<(String, PathBuf), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("请填写远程仓库地址".to_string());
+    }
+    if !url.contains('/') && !url.contains('\\') && !url.contains(':') {
+        return Err("仓库地址应类似 https://host/user/repo.git 或 git@host:user/repo.git".to_string());
+    }
+    let target = if dir.trim().is_empty() {
+        default_clone_dir(url).ok_or_else(|| "无法推导默认目录，请填写克隆到目录".to_string())?
+    } else {
+        PathBuf::from(dir.trim())
+    };
+    if target.is_file() {
+        return Err(format!("{} 已存在且不是文件夹，请换一个目录", target.display()));
+    }
+    if target.is_dir() {
+        let non_empty = std::fs::read_dir(&target)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+        if non_empty {
+            return Err(format!("{} 已存在且不为空，请换一个目录", target.display()));
+        }
+    }
+    Ok((url.to_string(), target))
+}
+
+/// 在指定目录初始化新的 Git 仓库
+///
+/// # 参数
+/// - `dir`：仓库目录，不存在时自动创建
+///
+/// # 返回值
+/// 成功返回 Ok，目录已被仓库占用或 git init 失败时返回中文错误
+fn init_repository(dir: &Path) -> Result<(), String> {
+    if dir.exists() {
+        if !dir.is_dir() {
+            return Err(format!("{} 已存在且不是文件夹", dir.display()));
+        }
+        if repo::discover_root(dir).is_ok() {
+            return Err(format!("{} 已经在某个 Git 仓库里，可直接打开该仓库", dir.display()));
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建目录：{e}"))?;
+    repo::git(dir, &["init"]).map_err(|e| format!("初始化失败：{e}"))?;
+    Ok(())
+}
+
+/// 校验分支或标签名称是否合法
+///
+/// # 参数
+/// - `name`：待校验的名称
+///
+/// # 返回值
+/// 合法返回 Ok，否则返回中文错误
+fn validate_ref_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("名称不能为空".to_string());
+    }
+    if name.starts_with('-')
+        || name.starts_with('.')
+        || name.ends_with('/')
+        || name.ends_with(".lock")
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains("@{")
+        || name.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '\x7f')
+        })
+    {
+        return Err(
+            "名称不合法：不能以 - 或 . 开头/结尾，不能包含空格或 ~ ^ : ? * [ \\ .. @{".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// 把 `remote/branch` 形式的远程分支引用拆成远程名与分支名
+///
+/// # 参数
+/// - `remote_branch`：远程跟踪分支名，如 `origin/feature/login`
+/// - `remotes`：仓库已配置的远程名列表，用于匹配可能包含斜杠的远程名
+///
+/// # 返回值
+/// (远程名, 分支短名)
+fn split_remote_branch(remote_branch: &str, remotes: &[String]) -> (String, String) {
+    let mut best: Option<&String> = None;
+    for remote in remotes {
+        let prefix = format!("{remote}/");
+        if remote_branch.starts_with(&prefix) && remote_branch.len() > prefix.len() {
+            if best.map(|current| remote.len() > current.len()).unwrap_or(true) {
+                best = Some(remote);
+            }
+        }
+    }
+    if let Some(remote) = best {
+        let branch = remote_branch[remote.len() + 1..].to_string();
+        (remote.clone(), branch)
+    } else if let Some((remote, branch)) = remote_branch.split_once('/') {
+        (remote.to_string(), branch.to_string())
+    } else {
+        (remote_branch.to_string(), String::new())
+    }
+}
+
+/// 按选定密钥生成 GIT_SSH_COMMAND 环境变量
+///
+/// # 参数
+/// - `key`：SSH 私钥路径，未选择时为 None
+///
+/// # 返回值
+/// 环境变量列表，未选择密钥时为空
+fn ssh_envs(key: Option<&str>) -> Vec<(String, String)> {
+    key.and_then(|path| creds::ssh_command_for(Some(Path::new(path))))
+        .map(|command| vec![("GIT_SSH_COMMAND".to_string(), command)])
+        .unwrap_or_default()
+}
+
 /// 在指定环境变量下执行写入或网络操作并返回结果消息
 ///
 /// # 参数
@@ -210,13 +379,23 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
                 Ok(format!("已创建分支 {name}"))
             }
         }
-        Op::CreateTag { name, at } => {
-            if at.is_empty() {
-                git(root, &["tag", name.as_str()])?;
+        Op::CreateTag { name, at, message } => {
+            let message = message.trim();
+            if message.is_empty() {
+                if at.is_empty() {
+                    git(root, &["tag", name.as_str()])?;
+                } else {
+                    git(root, &["tag", name.as_str(), at.as_str()])?;
+                }
+                Ok(format!("已创建标签 {name}"))
             } else {
-                git(root, &["tag", name.as_str(), at.as_str()])?;
+                let mut args = vec!["tag", "-a", "-m", message, name.as_str()];
+                if !at.is_empty() {
+                    args.push(at.as_str());
+                }
+                git(root, &args)?;
+                Ok(format!("已创建附注标签 {name}"))
             }
-            Ok(format!("已创建标签 {name}"))
         }
         Op::DeleteBranch(name) => {
             git(root, &["branch", "-D", name.as_str()])?;
@@ -226,9 +405,33 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             git(root, &["tag", "-d", name.as_str()])?;
             Ok(format!("已删除标签 {name}"))
         }
-        Op::Merge(target) => {
-            git(root, &["merge", target.as_str()]).map_err(|e| format!("合并未能完成：{e}"))?;
-            Ok("合并完成".to_string())
+        Op::RenameBranch { old, new } => {
+            git(root, &["branch", "-m", old.as_str(), new.as_str()])
+                .map_err(|e| format!("重命名分支失败：{e}"))?;
+            Ok(format!("已把分支 {old} 重命名为 {new}"))
+        }
+        Op::DeleteRemoteBranch { remote, branch } => {
+            git(root, &["push", remote.as_str(), "--delete", branch.as_str()])
+                .map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
+            Ok(format!("已删除远程分支 {remote}/{branch}"))
+        }
+        Op::Merge { target, no_ff, squash } => {
+            if squash {
+                git(root, &["merge", "--squash", target.as_str()])
+                    .map_err(|e| format!("压缩合并未能完成：{e}"))?;
+                return Ok("已把更改压缩合并到暂存区，请提交这次更改".to_string());
+            }
+            let mut args = vec!["merge", "--no-edit"];
+            if no_ff {
+                args.push("--no-ff");
+            }
+            args.push(target.as_str());
+            git(root, &args).map_err(|e| format!("合并未能完成：{e}"))?;
+            Ok(if no_ff {
+                "合并完成（已生成合并提交）".to_string()
+            } else {
+                "合并完成".to_string()
+            })
         }
         Op::CherryPick(hash) => {
             git(root, &["cherry-pick", hash.as_str()])
@@ -279,9 +482,17 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
                 .map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
             Ok("已获取远程更新".to_string())
         }
-        Op::Pull => {
-            git(root, &["pull"]).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
-            Ok("拉取完成".to_string())
+        Op::Pull { rebase } => {
+            let mut args = vec!["pull"];
+            if rebase {
+                args.push("--rebase");
+            }
+            git(root, &args).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
+            Ok(if rebase {
+                "拉取并变基完成".to_string()
+            } else {
+                "拉取完成".to_string()
+            })
         }
         Op::Push {
             branch,
@@ -317,6 +528,36 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             } else {
                 "推送完成".to_string()
             })
+        }
+        Op::Rebase(base) => {
+            // 变基过程不为发布提交打开编辑器；保留现有提交信息
+            let keep = editor_exe().map(|exe| rebase::keep_editor_command(&exe));
+            let envs: Vec<(&str, &str)> = keep
+                .as_deref()
+                .map(|cmd| vec![("GIT_EDITOR", cmd)])
+                .unwrap_or_default();
+            match repo::git_env(root, &["rebase", base.as_str()], &envs) {
+                Ok(_) => Ok(format!(
+                    "已把当前分支变基到 {}",
+                    format::short_hash(&base)
+                )),
+                Err(error) => {
+                    let conflicts = git(root, &["diff", "--name-only", "--diff-filter=U"])
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    if conflicts
+                        || error.contains("CONFLICT")
+                        || error.contains("could not apply")
+                        || error.contains("Resolve all conflicts")
+                    {
+                        Err(format!(
+                            "rebase 因冲突中断。请解决冲突后点击“继续 rebase”，或选择“中止 rebase”。\n{error}"
+                        ))
+                    } else {
+                        Err(format!("rebase 失败：{error}"))
+                    }
+                }
+            }
         }
         Op::Stage(path) => {
             git(root, &["add", "--", path.as_str()])?;
@@ -485,6 +726,8 @@ struct Job {
     rx: Receiver<Result<String, String>>,
     select_head: bool,
     clear_message: bool,
+    /// 克隆完成后要打开的仓库目录
+    open_path: Option<PathBuf>,
 }
 
 struct Toast {
@@ -503,10 +746,29 @@ enum Modal {
         title: String,
         hint: String,
         value: String,
+        /// 新建标签时的说明，非空则创建附注标签
+        message: String,
         at: String,
         kind: InputKind,
         error: String,
         checkout: bool,
+    },
+    /// 克隆远程仓库
+    Clone {
+        url: String,
+        dir: String,
+        error: String,
+    },
+    /// 初始化新的本地仓库
+    Init {
+        dir: String,
+        error: String,
+    },
+    /// 重命名本地分支
+    Rename {
+        old: String,
+        value: String,
+        error: String,
     },
     Confirm {
         title: String,
@@ -536,10 +798,13 @@ enum Modal {
 
 enum BarAction {
     OpenDialog,
+    CloneDialog,
+    InitDialog,
     Refresh,
     Checkout(String),
     Fetch,
     Pull,
+    PullRebase,
     Push,
     ToggleFirstParent,
     ToggleRemotes,
@@ -556,7 +821,11 @@ enum SideAction {
     CheckoutRemote(String),
     DeleteBranch(String),
     DeleteTag(String),
+    DeleteRemoteBranch(String),
     Merge(String),
+    MergeNoFf(String),
+    MergeSquash(String),
+    RenameBranch(String),
     NewBranchAt(String),
     NewTagAt(String),
     StageAll,
@@ -1581,54 +1850,24 @@ impl Workspace {
                 | Op::CreateBranch { checkout: true, .. }
                 | Op::Reset { .. }
                 | Op::InteractiveRebase { .. }
+                | Op::Rebase(_)
                 | Op::ContinueOperation(_)
                 | Op::AbortOperation(_)
         );
         let clear_message = matches!(&op, Op::Commit { .. });
-        // 网络操作使用凭据弹窗中选定的 SSH 密钥
-        let mut op_env: Vec<(String, String)> = self
-            .ssh_key
-            .as_deref()
-            .and_then(|key| creds::ssh_command_for(Some(Path::new(key))))
-            .map(|command| vec![("GIT_SSH_COMMAND".to_string(), command)])
-            .unwrap_or_default();
-        // git 未配置代理且环境变量没有代理时回退到 Windows 系统代理
-        // 桌面启动不会继承终端里的代理环境变量
-        let network_op = matches!(&op, Op::Fetch | Op::Pull | Op::Push { .. });
-        if network_op {
-            let git_proxy = {
-                let http = creds::get_identity(&root, "http.proxy");
-                if http.is_empty() {
-                    creds::get_identity(&root, "https.proxy")
-                } else {
-                    http
-                }
-            };
-            let env_proxy = [
-                "HTTPS_PROXY",
-                "https_proxy",
-                "HTTP_PROXY",
-                "http_proxy",
-                "ALL_PROXY",
-                "all_proxy",
-            ]
-            .iter()
-            .any(|key| std::env::var_os(key).is_some());
-            if git_proxy.is_empty() && !env_proxy {
-                if let Some(proxy) = creds::windows_system_proxy() {
-                    for key in [
-                        "HTTPS_PROXY",
-                        "https_proxy",
-                        "HTTP_PROXY",
-                        "http_proxy",
-                        "ALL_PROXY",
-                        "all_proxy",
-                    ] {
-                        op_env.push((key.to_string(), proxy.clone()));
-                    }
-                }
-            }
-        }
+        // 网络操作使用选定的 SSH 密钥，并在未配置代理时回退到系统代理
+        let network_op = matches!(
+            &op,
+            Op::Fetch
+                | Op::Pull { .. }
+                | Op::Push { .. }
+                | Op::DeleteRemoteBranch { .. }
+        );
+        let op_env = if network_op {
+            self.network_envs(&root)
+        } else {
+            ssh_envs(self.ssh_key.as_deref())
+        };
         let (tx, rx) = channel::<Result<String, String>>();
         let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1643,6 +1882,82 @@ impl Workspace {
             rx,
             select_head,
             clear_message,
+            open_path: None,
+        });
+    }
+
+    /// 组装网络操作使用的 SSH 密钥与代理环境变量
+    ///
+    /// # 参数
+    /// - `root`：用于读取 git 代理配置的目录
+    ///
+    /// # 返回值
+    /// 环境变量键值列表
+    fn network_envs(&self, root: &Path) -> Vec<(String, String)> {
+        let mut env = ssh_envs(self.ssh_key.as_deref());
+        // git 未配置代理且环境变量没有代理时回退到 Windows 系统代理
+        // 桌面启动不会继承终端里的代理环境变量
+        let git_proxy = {
+            let http = creds::get_identity(root, "http.proxy");
+            if http.is_empty() {
+                creds::get_identity(root, "https.proxy")
+            } else {
+                http
+            }
+        };
+        const PROXY_KEYS: [&str; 6] = [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ];
+        let env_proxy = PROXY_KEYS
+            .iter()
+            .any(|key| std::env::var_os(key).is_some());
+        if git_proxy.is_empty() && !env_proxy {
+            if let Some(proxy) = creds::windows_system_proxy() {
+                for key in PROXY_KEYS {
+                    env.push((key.to_string(), proxy.clone()));
+                }
+            }
+        }
+        env
+    }
+
+    /// 在后台线程克隆远程仓库，完成后在新标签页打开
+    ///
+    /// # 参数
+    /// - `url`：远程仓库地址
+    /// - `dir`：本地目标目录
+    /// - `ctx`：egui 上下文
+    fn start_clone(&mut self, url: String, dir: PathBuf, ctx: &egui::Context) {
+        if self.busy.is_some() {
+            self.set_toast("有操作正在执行，请稍候再试".to_string(), true);
+            return;
+        }
+        // 克隆尚无仓库目录，用当前目录读取全局 git 代理配置
+        let config_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let envs = self.network_envs(&config_root);
+        let (tx, rx) = channel::<Result<String, String>>();
+        let repaint_ctx = ctx.clone();
+        let target = dir.clone();
+        let url_for_job = url.clone();
+        std::thread::spawn(move || {
+            let env_refs: Vec<(&str, &str)> =
+                envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let result = repo::git_clone(&url_for_job, &target, &env_refs)
+                .map(|_| format!("已克隆 {} 到 {}", url_for_job, target.display()));
+            let _ = tx.send(result);
+            repaint_ctx.request_repaint();
+        });
+        self.busy = Some(Job {
+            label: "克隆仓库".to_string(),
+            rx,
+            select_head: false,
+            clear_message: false,
+            open_path: Some(dir),
         });
     }
 
@@ -1657,6 +1972,7 @@ impl Workspace {
                 let label = job.label.clone();
                 let select_head = job.select_head;
                 let clear_message = job.clear_message;
+                let open_path = job.open_path.clone();
                 self.busy = None;
                 match result {
                     Ok(message) => {
@@ -1669,8 +1985,13 @@ impl Workspace {
                             self.selected = None;
                             self.details_key = None;
                         }
-                        self.reload_repo();
-                        self.sync_conflict_editor_after_reload();
+                        if let Some(path) = open_path {
+                            // 克隆完成：打开新仓库，已有仓库时由顶层另开标签
+                            self.open_repo(&path, ctx, true);
+                        } else {
+                            self.reload_repo();
+                            self.sync_conflict_editor_after_reload();
+                        }
                     }
                     Err(err) => {
                         self.set_toast(format!("{label}失败：{err}"), true);
@@ -1838,12 +2159,28 @@ impl Workspace {
     fn apply_bar_action(&mut self, action: BarAction, ctx: &egui::Context) {
         match action {
             BarAction::OpenDialog => self.open_repo_dialog(ctx),
+            BarAction::CloneDialog => {
+                self.modal = Some(Modal::Clone {
+                    url: String::new(),
+                    dir: String::new(),
+                    error: String::new(),
+                });
+            }
+            BarAction::InitDialog => {
+                self.modal = Some(Modal::Init {
+                    dir: String::new(),
+                    error: String::new(),
+                });
+            }
             BarAction::Refresh => self.reload_repo(),
             BarAction::Checkout(name) => {
                 self.start_op(Op::CheckoutBranch(name), "检出分支", ctx)
             }
             BarAction::Fetch => self.start_op(Op::Fetch, "获取远程更新", ctx),
-            BarAction::Pull => self.start_op(Op::Pull, "拉取", ctx),
+            BarAction::Pull => self.start_op(Op::Pull { rebase: false }, "拉取", ctx),
+            BarAction::PullRebase => {
+                self.start_op(Op::Pull { rebase: true }, "拉取（rebase）", ctx)
+            }
             BarAction::Push => {
                 let Some(session) = &self.session else { return };
                 let Some(branch) = session.branch_head.clone() else {
@@ -1934,6 +2271,7 @@ impl Workspace {
                     title: "新建分支".to_string(),
                     hint: "分支名称，例如 feature/login".to_string(),
                     value: String::new(),
+                    message: String::new(),
                     at,
                     kind: InputKind::Branch,
                     error: String::new(),
@@ -1950,6 +2288,7 @@ impl Workspace {
                     title: "新建标签".to_string(),
                     hint: "标签名称，例如 release-1.0".to_string(),
                     value: String::new(),
+                    message: String::new(),
                     at,
                     kind: InputKind::Tag,
                     error: String::new(),
@@ -2005,14 +2344,32 @@ impl Workspace {
                     label: "删除标签".to_string(),
                 });
             }
-            SideAction::Merge(name) => {
+            SideAction::DeleteRemoteBranch(remote_branch) => {
+                let Some(session) = &self.session else { return };
+                let (remote, branch) = split_remote_branch(&remote_branch, &session.remotes);
+                if branch.is_empty() {
+                    self.set_toast(format!("无法从 {remote_branch} 解析远程分支名"), true);
+                    return;
+                }
                 self.modal = Some(Modal::Confirm {
-                    title: "合并分支".to_string(),
-                    message: format!("将把分支 {name} 合并到当前分支。存在冲突时会中止并提示。"),
-                    confirm: "合并".to_string(),
-                    danger: false,
-                    op: Op::Merge(name),
-                    label: "合并".to_string(),
+                    title: "删除远程分支".to_string(),
+                    message: format!(
+                        "确定删除远程 {remote} 上的分支 {branch} 吗？\n将执行 git push {remote} --delete {branch}，其他协作者拉取后该分支会消失。"
+                    ),
+                    confirm: "删除远程分支".to_string(),
+                    danger: true,
+                    op: Op::DeleteRemoteBranch { remote, branch },
+                    label: "删除远程分支".to_string(),
+                });
+            }
+            SideAction::Merge(name) => self.open_merge_confirm(name, false, false),
+            SideAction::MergeNoFf(name) => self.open_merge_confirm(name, true, false),
+            SideAction::MergeSquash(name) => self.open_merge_confirm(name, false, true),
+            SideAction::RenameBranch(name) => {
+                self.modal = Some(Modal::Rename {
+                    value: name.clone(),
+                    old: name,
+                    error: String::new(),
                 });
             }
             SideAction::NewBranchAt(at) => {
@@ -2020,6 +2377,7 @@ impl Workspace {
                     title: "新建分支".to_string(),
                     hint: "分支名称，例如 feature/login".to_string(),
                     value: String::new(),
+                    message: String::new(),
                     at,
                     kind: InputKind::Branch,
                     error: String::new(),
@@ -2031,6 +2389,7 @@ impl Workspace {
                     title: "新建标签".to_string(),
                     hint: "标签名称，例如 release-1.0".to_string(),
                     value: String::new(),
+                    message: String::new(),
                     at,
                     kind: InputKind::Tag,
                     error: String::new(),
@@ -2055,6 +2414,47 @@ impl Workspace {
                 });
             }
         }
+    }
+
+    /// 打开把指定分支合并到当前分支的确认弹窗
+    ///
+    /// # 参数
+    /// - `target`：被合并的分支名
+    /// - `no_ff`：是否强制生成合并提交（--no-ff）
+    /// - `squash`：是否压缩合并到暂存区（--squash）
+    fn open_merge_confirm(&mut self, target: String, no_ff: bool, squash: bool) {
+        let (title, message) = if squash {
+            (
+                "压缩合并（--squash）",
+                format!(
+                    "将把 {target} 的更改压缩合并到暂存区，不会生成合并提交；合并后需要再提交一次。"
+                ),
+            )
+        } else if no_ff {
+            (
+                "合并分支（--no-ff）",
+                format!(
+                    "将把 {target} 合并到当前分支，并始终生成一个合并提交（--no-ff）。存在冲突时会中止并提示。"
+                ),
+            )
+        } else {
+            (
+                "合并分支",
+                format!("将把 {target} 合并到当前分支。存在冲突时会中止并提示。"),
+            )
+        };
+        self.modal = Some(Modal::Confirm {
+            title: title.to_string(),
+            message,
+            confirm: "合并".to_string(),
+            danger: false,
+            op: Op::Merge {
+                target,
+                no_ff,
+                squash,
+            },
+            label: "合并".to_string(),
+        });
     }
 
     /// 应用提交图区的上下文动作
@@ -2086,6 +2486,7 @@ impl Workspace {
                     title: format!("在 {} 新建分支", short_of(&hash)),
                     hint: "分支名称，例如 feature/login".to_string(),
                     value: String::new(),
+                    message: String::new(),
                     at: hash,
                     kind: InputKind::Branch,
                     error: String::new(),
@@ -2097,6 +2498,7 @@ impl Workspace {
                     title: format!("在 {} 新建标签", short_of(&hash)),
                     hint: "标签名称，例如 release-1.0".to_string(),
                     value: String::new(),
+                    message: String::new(),
                     at: hash,
                     kind: InputKind::Tag,
                     error: String::new(),
@@ -2110,7 +2512,11 @@ impl Workspace {
                     message: format!("将把提交 {short} 合并进当前分支。"),
                     confirm: "合并".to_string(),
                     danger: false,
-                    op: Op::Merge(hash),
+                    op: Op::Merge {
+                        target: hash,
+                        no_ff: false,
+                        squash: false,
+                    },
                     label: "合并".to_string(),
                 });
             }
@@ -2168,6 +2574,28 @@ impl Workspace {
             GraphAction::CompareWithBase(hash) => self.compare_with_base(hash),
             GraphAction::EditCommitMessage(hash) => self.open_commit_message_modal(hash),
             GraphAction::InteractiveRebaseFrom(base) => self.open_rebase_modal(base),
+            GraphAction::RebaseOnto(base) => {
+                let empty = self
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.head_commit.as_ref())
+                    .is_none();
+                if empty {
+                    self.set_toast("当前仓库还没有提交，无法变基".to_string(), true);
+                    return;
+                }
+                let short = short_of(&base);
+                self.modal = Some(Modal::Confirm {
+                    title: "将当前分支变基到此提交".to_string(),
+                    message: format!(
+                        "将执行 git rebase 把当前分支的提交重放到提交 {short} 之上，被重放的提交会改写哈希。\n如果当前分支已经包含该提交则不会发生变化。"
+                    ),
+                    confirm: "变基".to_string(),
+                    danger: true,
+                    op: Op::Rebase(base),
+                    label: "变基".to_string(),
+                });
+            }
         }
     }
 
@@ -3808,6 +4236,23 @@ impl Workspace {
                     action = Some(BarAction::OpenDialog);
                     ui.close();
                 }
+                if ui
+                    .add_enabled(self.busy.is_none(), egui::Button::new("克隆仓库…"))
+                    .on_hover_text("git clone：从远程地址克隆到本地目录并打开")
+                    .clicked()
+                {
+                    action = Some(BarAction::CloneDialog);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(self.busy.is_none(), egui::Button::new("新建仓库（git init）…"))
+                    .on_hover_text("在指定目录初始化一个新的 Git 仓库并打开")
+                    .clicked()
+                {
+                    action = Some(BarAction::InitDialog);
+                    ui.close();
+                }
+                ui.separator();
                 if ui.add_enabled(has_repo, egui::Button::new("刷新")).clicked() {
                     action = Some(BarAction::Refresh);
                     ui.close();
@@ -3845,6 +4290,14 @@ impl Workspace {
                     .clicked()
                 {
                     action = Some(BarAction::Pull);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_repo && idle, egui::Button::new("拉取（rebase）"))
+                    .on_hover_text("git pull --rebase：把本地提交重放到远程更新之上")
+                    .clicked()
+                {
+                    action = Some(BarAction::PullRebase);
                     ui.close();
                 }
                 if ui
@@ -3955,11 +4408,27 @@ impl Workspace {
                 let idle = self.busy.is_none();
                 if ui
                     .add_enabled(idle, egui::Button::new("拉取"))
-                    .on_hover_text("git pull")
+                    .on_hover_text("git pull；右侧下拉箭头可选择 pull --rebase")
                     .clicked()
                 {
                     action = Some(BarAction::Pull);
                 }
+                ui.add_enabled_ui(idle, |ui| {
+                    ui.menu_button("▾", |ui| {
+                        if ui.button("拉取（merge，默认）").clicked() {
+                            action = Some(BarAction::Pull);
+                            ui.close();
+                        }
+                        if ui
+                            .button("拉取（rebase 变基）")
+                            .on_hover_text("git pull --rebase：把本地提交重放到远程更新之上")
+                            .clicked()
+                        {
+                            action = Some(BarAction::PullRebase);
+                            ui.close();
+                        }
+                    });
+                });
                 if ui
                     .add_enabled(idle, egui::Button::new("推送"))
                     .on_hover_text("git push（没有上游时推送并设置上游）")
@@ -4212,7 +4681,7 @@ impl Workspace {
                     let name_owned = name.clone();
                     let hash_owned = hash.clone();
                     resp.context_menu(|ui| {
-                        ui.set_min_width(180.0);
+                        ui.set_min_width(220.0);
                         if ui
                             .add_enabled(!is_head, egui::Button::new("检出分支"))
                             .clicked()
@@ -4225,6 +4694,25 @@ impl Workspace {
                             .clicked()
                         {
                             action = Some(SideAction::Merge(name_owned.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(!is_head, egui::Button::new("合并并生成合并提交（--no-ff）"))
+                            .clicked()
+                        {
+                            action = Some(SideAction::MergeNoFf(name_owned.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(!is_head, egui::Button::new("压缩合并到暂存区（--squash）…"))
+                            .clicked()
+                        {
+                            action = Some(SideAction::MergeSquash(name_owned.clone()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("重命名分支…").clicked() {
+                            action = Some(SideAction::RenameBranch(name_owned.clone()));
                             ui.close();
                         }
                         if ui.button("在此新建标签…").clicked() {
@@ -4256,6 +4744,11 @@ impl Workspace {
                             ui.set_min_width(170.0);
                             if ui.button("检出为本地分支").clicked() {
                                 action = Some(SideAction::CheckoutRemote(name_owned.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("删除远程分支…").clicked() {
+                                action = Some(SideAction::DeleteRemoteBranch(name_owned.clone()));
                                 ui.close();
                             }
                         });
@@ -5221,8 +5714,14 @@ impl Workspace {
     /// - `ctx`：egui 上下文
     fn welcome(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut open = false;
+        let mut clone = false;
+        let mut init = false;
         let mut picked: Option<String> = None;
         let recent = self.recent.clone();
+        let busy = self
+            .busy
+            .as_ref()
+            .map(|job| format!("{}…", job.label));
         egui::Frame::NONE
             .fill(theme::BG_ROOT)
             .inner_margin(Margin::same(48))
@@ -5254,6 +5753,47 @@ impl Workspace {
                         .clicked()
                     {
                         open = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("克隆仓库…").size(12.5).color(theme::FG_PRIMARY),
+                                )
+                                .fill(theme::BG_CARD)
+                                .stroke(Stroke::new(1.0, theme::BORDER))
+                                .min_size(Vec2::new(150.0, 30.0)),
+                            )
+                            .on_hover_text("git clone：从远程地址克隆仓库到本地")
+                            .clicked()
+                        {
+                            clone = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("初始化新仓库…")
+                                        .size(12.5)
+                                        .color(theme::FG_PRIMARY),
+                                )
+                                .fill(theme::BG_CARD)
+                                .stroke(Stroke::new(1.0, theme::BORDER))
+                                .min_size(Vec2::new(150.0, 30.0)),
+                            )
+                            .on_hover_text("git init：在指定目录初始化一个新的 Git 仓库")
+                            .clicked()
+                        {
+                            init = true;
+                        }
+                    });
+                    if let Some(text) = &busy {
+                        ui.add_space(8.0);
+                        ui.horizontal_centered(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(text).size(12.0).color(theme::ACCENT));
+                        });
                     }
                     ui.add_space(8.0);
                     ui.label(
@@ -5296,6 +5836,19 @@ impl Workspace {
         if open {
             self.open_repo_dialog(ctx);
         }
+        if clone {
+            self.modal = Some(Modal::Clone {
+                url: String::new(),
+                dir: String::new(),
+                error: String::new(),
+            });
+        }
+        if init {
+            self.modal = Some(Modal::Init {
+                dir: String::new(),
+                error: String::new(),
+            });
+        }
         if let Some(path) = picked {
             self.open_repo(Path::new(&path), ctx, true);
         }
@@ -5337,7 +5890,8 @@ impl Workspace {
                     "Ctrl+F    聚焦搜索框（Esc 清空）",
                     "Ctrl+S    保存正在编辑的未提交文件",
                     "双击分支    检出分支",
-                    "右键提交    新建分支 / 标签 / 拣选 / 回退 / 重置",
+                    "右键分支    合并 / --no-ff / --squash / 重命名 / 删除",
+                    "右键提交    新建分支 / 标签 / 拣选 / 回退 / 重置 / 变基",
                     "右键文件    暂存 / 取消暂存 / 放弃更改",
                 ] {
                     ui.label(
@@ -5553,6 +6107,7 @@ impl Workspace {
                 title,
                 hint,
                 mut value,
+                mut message,
                 at,
                 kind,
                 error,
@@ -5583,6 +6138,20 @@ impl Workspace {
                     if matches!(kind, InputKind::Branch) {
                         ui.checkbox(&mut checkout, "创建后立即检出");
                     }
+                    if matches!(kind, InputKind::Tag) {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("标签说明（可选；填写后创建附注标签）")
+                                .size(12.0)
+                                .color(theme::FG_SECONDARY),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut message)
+                                .hint_text("例如：发布 0.3.0，包含新功能与问题修复")
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
                     if !error_text.is_empty() {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&error_text).color(theme::RED).size(12.0));
@@ -5607,29 +6176,12 @@ impl Workspace {
                 });
                 if confirmed {
                     let name = value.trim().to_string();
-                    let invalid = if name.is_empty() {
-                        Some("名称不能为空".to_string())
-                    } else if name.starts_with('-')
-                        || name.starts_with('.')
-                        || name.ends_with('/')
-                        || name.ends_with(".lock")
-                        || name.ends_with('.')
-                        || name.contains("..")
-                        || name.contains("@{")
-                        || name.chars().any(|c| {
-                            c.is_whitespace()
-                                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '\x7f')
-                        })
-                    {
-                        Some("名称不合法：不能以 - 或 . 开头/结尾，不能包含空格或 ~ ^ : ? * [ \\ .. @{".to_string())
-                    } else {
-                        None
-                    };
-                    if let Some(error) = invalid {
+                    if let Err(error) = validate_ref_name(&name) {
                         self.modal = Some(Modal::Input {
                             title,
                             hint,
                             value,
+                            message,
                             at,
                             kind,
                             error,
@@ -5650,7 +6202,20 @@ impl Workspace {
                             );
                         }
                         InputKind::Tag => {
-                            self.start_op(Op::CreateTag { name, at }, "新建标签", ctx);
+                            let label = if message.trim().is_empty() {
+                                "新建标签"
+                            } else {
+                                "新建附注标签"
+                            };
+                            self.start_op(
+                                Op::CreateTag {
+                                    name,
+                                    at,
+                                    message: message.trim().to_string(),
+                                },
+                                label,
+                                ctx,
+                            );
                         }
                     }
                 } else if !(cancelled || resp.should_close()) {
@@ -5658,11 +6223,280 @@ impl Workspace {
                         title,
                         hint,
                         value,
+                        message,
                         at,
                         kind,
                         error,
                         checkout,
                     });
+                }
+            }
+            Modal::Clone {
+                mut url,
+                mut dir,
+                error,
+            } => {
+                let mut confirmed = false;
+                let mut cancelled = false;
+                let error_text = error.clone();
+                let resp = egui::Modal::new(Id::new("ggs_clone")).show(ctx, |ui| {
+                    ui.set_min_width(480.0);
+                    ui.set_max_width(600.0);
+                    ui.label(
+                        RichText::new("克隆仓库")
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("从远程地址克隆一个仓库到本地目录，完成后自动打开")
+                            .size(11.5)
+                            .color(theme::FG_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("仓库地址").size(12.0).color(theme::FG_SECONDARY));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut url)
+                            .hint_text("https://github.com/user/repo.git 或 git@github.com:user/repo.git")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("克隆到目录").size(12.0).color(theme::FG_SECONDARY));
+                    ui.horizontal(|ui| {
+                        let button_w = 86.0;
+                        let edit_w = (ui.available_width() - button_w - 6.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dir)
+                                .hint_text("留空则使用用户目录/仓库名")
+                                .desired_width(edit_w),
+                        );
+                        if ui.button("选择位置…").clicked() {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_title("选择克隆位置")
+                                .pick_folder()
+                            {
+                                dir = match repo_name_from_url(&url) {
+                                    Some(name) => folder.join(name).to_string_lossy().to_string(),
+                                    None => folder.to_string_lossy().to_string(),
+                                };
+                            }
+                        }
+                    });
+                    if let Some(preview) = prepare_clone_target(&url, &dir).ok() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("目标：{}", preview.1.display()))
+                                .size(11.5)
+                                .color(theme::FG_MUTED),
+                        );
+                    }
+                    if !error_text.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&error_text).size(12.0).color(theme::RED));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancelled = true;
+                            ui.close();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("克隆").color(Color32::WHITE),
+                                )
+                                .fill(theme::ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                            ui.close();
+                        }
+                    });
+                });
+                if confirmed {
+                    match prepare_clone_target(&url, &dir) {
+                        Ok((url, target)) => {
+                            if self.busy.is_some() {
+                                self.modal = Some(Modal::Clone {
+                                    url,
+                                    dir: dir.clone(),
+                                    error: "有操作正在执行，请稍候再试".to_string(),
+                                });
+                            } else {
+                                self.start_clone(url, target, ctx);
+                            }
+                        }
+                        Err(message_error) => {
+                            self.modal = Some(Modal::Clone {
+                                url,
+                                dir,
+                                error: message_error,
+                            });
+                        }
+                    }
+                } else if !(cancelled || resp.should_close()) {
+                    self.modal = Some(Modal::Clone { url, dir, error });
+                }
+            }
+            Modal::Init { mut dir, error } => {
+                let mut confirmed = false;
+                let mut cancelled = false;
+                let error_text = error.clone();
+                let resp = egui::Modal::new(Id::new("ggs_init")).show(ctx, |ui| {
+                    ui.set_min_width(460.0);
+                    ui.set_max_width(580.0);
+                    ui.label(
+                        RichText::new("初始化新仓库")
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("在指定目录执行 git init，目录不存在时自动创建，完成后自动打开")
+                            .size(11.5)
+                            .color(theme::FG_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("仓库目录").size(12.0).color(theme::FG_SECONDARY));
+                    ui.horizontal(|ui| {
+                        let button_w = 86.0;
+                        let edit_w = (ui.available_width() - button_w - 6.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dir)
+                                .hint_text("例如 C:\\code\\my-project")
+                                .desired_width(edit_w),
+                        );
+                        if ui.button("选择目录…").clicked() {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_title("选择新仓库所在目录")
+                                .pick_folder()
+                            {
+                                dir = folder.to_string_lossy().to_string();
+                            }
+                        }
+                    });
+                    if !error_text.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&error_text).size(12.0).color(theme::RED));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancelled = true;
+                            ui.close();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("初始化").color(Color32::WHITE),
+                                )
+                                .fill(theme::ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                            ui.close();
+                        }
+                    });
+                });
+                if confirmed {
+                    let target = PathBuf::from(dir.trim());
+                    if dir.trim().is_empty() {
+                        self.modal = Some(Modal::Init {
+                            dir,
+                            error: "请填写仓库目录".to_string(),
+                        });
+                    } else {
+                        match init_repository(&target) {
+                            Ok(()) => {
+                                // 已有仓库时仅记录请求，由顶层另开标签打开新仓库
+                                self.open_repo(&target, ctx, true);
+                            }
+                            Err(message_error) => {
+                                self.modal = Some(Modal::Init {
+                                    dir,
+                                    error: message_error,
+                                });
+                            }
+                        }
+                    }
+                } else if !(cancelled || resp.should_close()) {
+                    self.modal = Some(Modal::Init { dir, error });
+                }
+            }
+            Modal::Rename { old, mut value, error } => {
+                let mut confirmed = false;
+                let mut cancelled = false;
+                let error_text = error.clone();
+                let old_text = old.clone();
+                let resp = egui::Modal::new(Id::new("ggs_rename_branch")).show(ctx, |ui| {
+                    ui.set_min_width(400.0);
+                    ui.label(
+                        RichText::new("重命名分支")
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("把本地分支 {old_text} 重命名为："))
+                            .size(12.5)
+                            .color(theme::FG_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut value)
+                            .hint_text("新的分支名称，例如 feature/login")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        confirmed = true;
+                    }
+                    if !error_text.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&error_text).size(12.0).color(theme::RED));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancelled = true;
+                            ui.close();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("重命名").color(Color32::WHITE))
+                                    .fill(theme::ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                            ui.close();
+                        }
+                    });
+                });
+                if confirmed {
+                    let new = value.trim().to_string();
+                    let invalid = validate_ref_name(&new).err().or_else(|| {
+                        if new == old {
+                            Some("新名称与原名称相同".to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(error) = invalid {
+                        self.modal = Some(Modal::Rename { old, value, error });
+                    } else {
+                        self.start_op(
+                            Op::RenameBranch { old, new },
+                            "重命名分支",
+                            ctx,
+                        );
+                    }
+                } else if !(cancelled || resp.should_close()) {
+                    self.modal = Some(Modal::Rename { old, value, error });
                 }
             }
             Modal::Rebase {
@@ -9062,7 +9896,15 @@ mod tests {
         let status = repo::git(&dir, &["status", "--porcelain"]).unwrap();
         assert!(status.contains("?? b.txt"), "status was {status:?}");
 
-        execute_op(&dir, Op::CreateTag { name: "v0.1".into(), at: "HEAD".into() }).unwrap();
+        execute_op(
+            &dir,
+            Op::CreateTag {
+                name: "v0.1".into(),
+                at: "HEAD".into(),
+                message: String::new(),
+            },
+        )
+        .unwrap();
         assert!(repo::git(&dir, &["tag"]).unwrap().contains("v0.1"));
         execute_op(&dir, Op::DeleteTag("v0.1".into())).unwrap();
         assert!(!repo::git(&dir, &["tag"]).unwrap().contains("v0.1"));
@@ -9369,7 +10211,15 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "main\n").unwrap();
         repo::git(&dir, &["commit", "-q", "-am", "main change"]).unwrap();
 
-        assert!(execute_op(&dir, Op::Merge("side".into())).is_err());
+        assert!(execute_op(
+            &dir,
+            Op::Merge {
+                target: "side".into(),
+                no_ff: false,
+                squash: false,
+            }
+        )
+        .is_err());
         let session = RepoSession::open(&dir).unwrap();
         assert_eq!(session.operation, Some("merge"));
         let conflicted: Vec<&repo::ScmChange> =
@@ -9938,6 +10788,282 @@ mod tests {
             None => std::env::remove_var("APPDATA"),
         }
         let _ = std::fs::remove_dir_all(&appdata);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证初始化与克隆仓库：目录检查、地址推导与克隆后可打开
+    #[test]
+    fn init_and_clone_repository_flows() {
+        let base = test_repo("init_clone");
+        let fresh = base.join("fresh-project");
+        init_repository(&fresh).unwrap();
+        assert!(repo::git(&fresh, &["rev-parse", "--is-inside-work-tree"]).is_ok());
+        assert!(RepoSession::open(&fresh).is_ok());
+        // 已经属于 Git 仓库的目录不能再次初始化
+        assert!(init_repository(&fresh).is_err());
+        assert!(init_repository(&base).is_err());
+
+        // 从 HTTPS 与 SSH 地址推导仓库目录名
+        assert_eq!(
+            repo_name_from_url("https://github.com/user/demo.git").as_deref(),
+            Some("demo")
+        );
+        assert_eq!(repo_name_from_url("git@github.com:user/demo.git").as_deref(), Some("demo"));
+        std::fs::write(base.join("a.txt"), "one\n").unwrap();
+        repo::git(&base, &["add", "a.txt"]).unwrap();
+        repo::git(&base, &["commit", "-q", "-m", "first"]).unwrap();
+        // 非空目录与空地址在克隆前被拒绝
+        assert!(prepare_clone_target("https://x/y.git", base.to_str().unwrap()).is_err());
+        assert!(prepare_clone_target("", "").is_err());
+
+        let target = base.join("cloned");
+        let (url, resolved) =
+            prepare_clone_target(base.to_str().unwrap(), target.to_str().unwrap()).unwrap();
+        repo::git_clone(&url, &resolved, &[]).unwrap();
+        let cloned = RepoSession::open(&resolved).unwrap();
+        assert!(cloned.commits.iter().any(|commit| commit.message.contains("first")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 验证重命名本地分支与删除远程分支
+    #[test]
+    fn rename_branch_and_delete_remote_branch() {
+        let dir = test_repo("rename_delete");
+        let git = |args: &[&str]| repo::git(&dir, args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "first"]);
+
+        execute_op(
+            &dir,
+            Op::CreateBranch {
+                name: "old-name".into(),
+                at: "HEAD".into(),
+                checkout: false,
+            },
+        )
+        .unwrap();
+        execute_op(
+            &dir,
+            Op::RenameBranch {
+                old: "old-name".into(),
+                new: "new-name".into(),
+            },
+        )
+        .unwrap();
+        let branches = git(&["branch", "--format=%(refname:short)"]);
+        assert!(branches.lines().any(|name| name == "new-name"));
+        assert!(!branches.lines().any(|name| name == "old-name"));
+
+        // 重命名当前分支后 HEAD 指向新名称且提交不变
+        let head_before = git(&["rev-parse", "HEAD"]).trim().to_string();
+        execute_op(
+            &dir,
+            Op::RenameBranch {
+                old: "main".into(),
+                new: "trunk".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "trunk");
+        assert_eq!(git(&["rev-parse", "HEAD"]).trim(), head_before);
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let bare = std::env::temp_dir().join(format!("ggs_test_bare_delete_{unique}"));
+        std::fs::create_dir_all(&bare).unwrap();
+        repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        execute_op(
+            &dir,
+            Op::Push {
+                branch: "new-name".into(),
+                has_upstream: false,
+                remote: "origin".into(),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(repo::git(&bare, &["rev-parse", "--verify", "refs/heads/new-name"]).is_ok());
+        execute_op(
+            &dir,
+            Op::DeleteRemoteBranch {
+                remote: "origin".into(),
+                branch: "new-name".into(),
+            },
+        )
+        .unwrap();
+        assert!(repo::git(&bare, &["rev-parse", "--verify", "refs/heads/new-name"]).is_err());
+
+        let (remote, branch) = split_remote_branch("origin/feature/login", &["origin".into()]);
+        assert_eq!((remote.as_str(), branch.as_str()), ("origin", "feature/login"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// 验证标签说明为空时创建轻量标签，填写说明时创建附注标签
+    #[test]
+    fn tag_message_creates_annotated_tag() {
+        let dir = test_repo("tag_message");
+        repo::git(&dir, &["commit", "-q", "--allow-empty", "-m", "base"]).unwrap();
+        execute_op(
+            &dir,
+            Op::CreateTag {
+                name: "light".into(),
+                at: "HEAD".into(),
+                message: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(repo::git(&dir, &["cat-file", "-t", "light"]).unwrap().trim(), "commit");
+        execute_op(
+            &dir,
+            Op::CreateTag {
+                name: "annotated".into(),
+                at: String::new(),
+                message: "发布 1.0".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            repo::git(&dir, &["cat-file", "-t", "annotated"]).unwrap().trim(),
+            "tag"
+        );
+        let body = repo::git(
+            &dir,
+            &["for-each-ref", "refs/tags/annotated", "--format=%(contents)"],
+        )
+        .unwrap();
+        assert!(body.contains("发布 1.0"), "{body}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证 --no-ff 生成合并提交，--squash 把更改暂存而不生成提交
+    #[test]
+    fn merge_options_no_ff_and_squash() {
+        let dir = test_repo("merge_opts");
+        let git = |args: &[&str]| repo::git(&dir, args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        git(&["add", "base.txt"]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("side.txt"), "side\n").unwrap();
+        git(&["add", "side.txt"]);
+        git(&["commit", "-q", "-m", "side work"]);
+        git(&["checkout", "-q", "main"]);
+        // 可快进时 --no-ff 仍生成合并提交
+        execute_op(
+            &dir,
+            Op::Merge {
+                target: "side".into(),
+                no_ff: true,
+                squash: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(git(&["rev-list", "--merges", "--count", "HEAD"]).trim(), "1");
+        assert!(dir.join("side.txt").exists());
+
+        git(&["checkout", "-q", "-b", "squash-me"]);
+        std::fs::write(dir.join("squash.txt"), "squash\n").unwrap();
+        git(&["add", "squash.txt"]);
+        git(&["commit", "-q", "-m", "squash work"]);
+        git(&["checkout", "-q", "main"]);
+        let head_before = git(&["rev-parse", "HEAD"]).trim().to_string();
+        execute_op(
+            &dir,
+            Op::Merge {
+                target: "squash-me".into(),
+                no_ff: false,
+                squash: true,
+            },
+        )
+        .unwrap();
+        // 压缩合并不改 HEAD，更改留在暂存区等待提交
+        assert_eq!(git(&["rev-parse", "HEAD"]).trim(), head_before);
+        assert!(git(&["diff", "--cached", "--name-only"]).contains("squash.txt"));
+        assert!(git(&["status", "--porcelain"]).contains("A  squash.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证拉取（rebase）把本地提交重放到远程更新之上
+    #[test]
+    fn pull_rebase_replays_local_commits_on_remote() {
+        let dir = test_repo("pull_rebase");
+        let git = |args: &[&str]| repo::git(&dir, args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        std::fs::write(dir.join("shared.txt"), "base\n").unwrap();
+        git(&["add", "shared.txt"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let bare = std::env::temp_dir().join(format!("ggs_test_bare_pull_{unique}"));
+        std::fs::create_dir_all(&bare).unwrap();
+        repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        execute_op(
+            &dir,
+            Op::Push {
+                branch: "main".into(),
+                has_upstream: false,
+                remote: "origin".into(),
+                force: false,
+            },
+        )
+        .unwrap();
+
+        // 另一个克隆推送远程提交
+        let other = std::env::temp_dir().join(format!("ggs_test_other_pull_{unique}"));
+        repo::git_clone(bare.to_str().unwrap(), &other, &[]).unwrap();
+        repo::git(&other, &["config", "user.name", "Other"]).unwrap();
+        repo::git(&other, &["config", "user.email", "other@example.com"]).unwrap();
+        std::fs::write(other.join("remote.txt"), "remote\n").unwrap();
+        repo::git(&other, &["add", "remote.txt"]).unwrap();
+        repo::git(&other, &["commit", "-q", "-m", "remote work"]).unwrap();
+        repo::git(&other, &["push", "-q"]).unwrap();
+
+        // 本地也提交一次后拉取变基，历史保持线性
+        std::fs::write(dir.join("local.txt"), "local\n").unwrap();
+        git(&["add", "local.txt"]);
+        git(&["commit", "-q", "-m", "local work"]);
+        execute_op(&dir, Op::Pull { rebase: true }).unwrap();
+        assert_eq!(git(&["rev-list", "--merges", "--count", "HEAD"]).trim(), "0");
+        let subjects = git(&["log", "--format=%s", "HEAD"]);
+        let lines: Vec<&str> = subjects.lines().collect();
+        assert_eq!(lines[0], "local work");
+        assert_eq!(lines[1], "remote work");
+        assert!(dir.join("remote.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// 验证非交互 rebase 把当前分支重放到目标提交之上
+    #[test]
+    fn rebase_onto_target_replays_current_branch() {
+        let dir = test_repo("rebase_onto");
+        let git = |args: &[&str]| repo::git(&dir, args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        git(&["add", "base.txt"]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("side.txt"), "side\n").unwrap();
+        git(&["add", "side.txt"]);
+        git(&["commit", "-q", "-m", "side work"]);
+        git(&["checkout", "-q", "main"]);
+        std::fs::write(dir.join("main.txt"), "main\n").unwrap();
+        git(&["add", "main.txt"]);
+        git(&["commit", "-q", "-m", "main work"]);
+
+        execute_op(&dir, Op::Rebase("side".into())).unwrap();
+        let log = git(&["log", "--format=%s", "HEAD"]);
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines, vec!["main work", "side work", "base"]);
+        assert!(dir.join("main.txt").exists());
+        assert!(dir.join("side.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

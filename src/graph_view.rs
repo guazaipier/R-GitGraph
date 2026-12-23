@@ -40,6 +40,8 @@ pub enum GraphAction {
     EditCommitMessage(String),
     /// 打开该提交之后各提交的交互式 rebase 计划
     InteractiveRebaseFrom(String),
+    /// 把当前分支变基到该提交之上（git rebase）
+    RebaseOnto(String),
 }
 
 #[derive(Clone, Copy)]
@@ -586,6 +588,14 @@ pub fn show(
                     .clicked()
                 {
                     actions.push(GraphAction::InteractiveRebaseFrom(hash.clone()));
+                    ui.close();
+                }
+                if ui
+                    .button("将当前分支变基到此提交…")
+                    .on_hover_text("git rebase：把当前分支的提交重放到此提交之上")
+                    .clicked()
+                {
+                    actions.push(GraphAction::RebaseOnto(hash.clone()));
                     ui.close();
                 }
             });
