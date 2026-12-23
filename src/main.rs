@@ -7,6 +7,7 @@ mod diff;
 mod format;
 mod graph_layout;
 mod graph_view;
+mod panels;
 mod rebase;
 mod repo;
 mod theme;

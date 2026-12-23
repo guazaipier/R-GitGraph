@@ -17,6 +17,7 @@ use crate::creds;
 use crate::diff::{self, parse_diff, DiffKind, DiffLine, SideRow, MAX_DIFF_LINES};
 use crate::format;
 use crate::graph_view::{self, fit_text, GraphAction, ResetKind};
+use crate::panels;
 use crate::rebase::{self, RebaseAction, RebaseItem};
 use crate::repo::{self, CommitDetails, RepoSession, UNCOMMITTED};
 use crate::theme;
@@ -810,6 +811,7 @@ enum BarAction {
     ToggleRemotes,
     ToggleTags,
     ToggleDetails,
+    ResetLayout,
     NewBranchAtHead,
     NewTagAtHead,
     OpenCredentials,
@@ -1191,6 +1193,9 @@ struct Config {
     /// 通过 `GIT_SSH_COMMAND` 传给网络操作的 SSH 私钥路径
     #[serde(default)]
     ssh_key: Option<String>,
+    /// 工作区三个浮动面板的位置、尺寸与叠放顺序
+    #[serde(default)]
+    panel_layout: Option<panels::PanelLayout>,
 }
 
 /// serde 默认值辅助函数
@@ -1268,6 +1273,12 @@ struct Workspace {
     ui_key: u64,
     /// 已有仓库时打开另一个仓库的请求，由顶层新建标签处理
     open_request: Option<PendingOpen>,
+    /// 仓库、提交图与更改三个浮动面板的布局，未初始化时按内容区生成默认值
+    panel_layout: Option<panels::PanelLayout>,
+    /// 正在拖动的面板标签页，松开鼠标时并入目标面板或拆分为独立面板
+    panel_drag: Option<panels::TabDrag>,
+    /// 面板布局在本帧发生改动，等待鼠标松开后写入配置文件
+    layout_dirty: bool,
 }
 
 /// 工作区内发起的打开新仓库请求
@@ -1372,6 +1383,8 @@ pub struct GitGraphApp {
     side_by_side: bool,
     ssh_key: Option<String>,
     about: bool,
+    /// 各仓库标签共享的面板布局，拖动后同步到全部标签并写入配置文件
+    panel_layout: Option<panels::PanelLayout>,
     /// 首帧绘制后是否已发送最大化指令（创建窗口时直接最大化会先显示再隐藏而闪烁）
     maximize_sent: bool,
 }
@@ -1416,6 +1429,7 @@ impl Workspace {
     /// - `show_details`：是否显示右侧文件变化面板
     /// - `side_by_side`：是否默认并排显示差异
     /// - `ssh_key`：网络操作使用的 SSH 密钥
+    /// - `panel_layout`：三个浮动面板的共享布局
     ///
     /// # 返回值
     /// 空工作区实例
@@ -1425,6 +1439,7 @@ impl Workspace {
         show_details: bool,
         side_by_side: bool,
         ssh_key: Option<String>,
+        panel_layout: Option<panels::PanelLayout>,
     ) -> Self {
         Workspace {
             session: None,
@@ -1461,6 +1476,9 @@ impl Workspace {
             editors: Vec::new(),
             ui_key,
             open_request: None,
+            panel_layout,
+            panel_drag: None,
+            layout_dirty: false,
         }
     }
 
@@ -1490,6 +1508,7 @@ impl Workspace {
             show_details: self.show_details,
             side_by_side: self.side_by_side,
             ssh_key: self.ssh_key.clone(),
+            panel_layout: self.panel_layout.clone(),
         };
         if let Ok(text) = serde_json::to_string_pretty(&config) {
             let _ = std::fs::write(path, text);
@@ -2260,6 +2279,12 @@ impl Workspace {
             BarAction::ToggleDetails => {
                 self.show_details = !self.show_details;
                 self.save_config();
+            }
+            BarAction::ResetLayout => {
+                self.panel_layout = None;
+                self.layout_dirty = false;
+                self.save_config();
+                ctx.request_repaint();
             }
             BarAction::NewBranchAtHead => {
                 let at = self
@@ -4331,6 +4356,15 @@ impl Workspace {
                         action = Some(BarAction::ToggleDetails);
                         ui.close();
                     }
+                    ui.separator();
+                    if ui
+                        .add_enabled(idle, egui::Button::new("重置面板布局"))
+                        .on_hover_text("把仓库、提交图与更改三个面板恢复为默认并排位置")
+                        .clicked()
+                    {
+                        action = Some(BarAction::ResetLayout);
+                        ui.close();
+                    }
                 }
             });
             ui.menu_button("设置", |ui| {
@@ -5893,6 +5927,8 @@ impl Workspace {
                     "右键分支    合并 / --no-ff / --squash / 重命名 / 删除",
                     "右键提交    新建分支 / 标签 / 拣选 / 回退 / 重置 / 变基",
                     "右键文件    暂存 / 取消暂存 / 放弃更改",
+                    "拖动面板    拖动标题栏移动，拖动边缘缩放，可相互重叠",
+                    "拖动标签    拖到其它面板成为标签页，拖到空白处拆成独立面板",
                 ] {
                     ui.label(
                         RichText::new(line)
@@ -6781,51 +6817,11 @@ impl Workspace {
             )
             .show(ui, |ui| self.status_bar(ui));
 
-        if self.session.is_some() {
-            egui::Panel::left(Id::new("ggs_sidebar"))
-                .resizable(true)
-                .default_size(236.0)
-                .size_range(egui::Rangef::new(180.0, 420.0))
-                .frame(
-                    egui::Frame::NONE
-                        .fill(theme::BG_PANEL_ALT)
-                        .inner_margin(Margin::symmetric(8, 8)),
-                )
-                .show(ui, |ui| self.sidebar(ui, &ctx));
-
-            if self.show_details {
-                egui::Panel::right(Id::new("ggs_details"))
-                    .resizable(true)
-                    .default_size(460.0)
-                    .size_range(egui::Rangef::new(320.0, 960.0))
-                    .frame(egui::Frame::NONE.fill(theme::BG_PANEL))
-                    .show(ui, |ui| self.details_panel(ui, &ctx));
-            }
-        }
-
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG_PANEL))
+            .frame(egui::Frame::NONE.fill(theme::BG_ROOT))
             .show(ui, |ui| {
                 if self.session.is_some() {
-                    let scroll_to = self.scroll_to_row.take();
-                    let mut actions: Vec<GraphAction> = Vec::new();
-                    {
-                        let Some(session) = &self.session else { return };
-                        graph_view::show(
-                            ui,
-                            session,
-                            &session.layout,
-                            &self.rows,
-                            self.selected.as_deref(),
-                            scroll_to,
-                            self.compare_base.as_deref(),
-                            self.ui_key,
-                            &mut actions,
-                        );
-                    }
-                    for action in actions {
-                        self.apply_graph_action(action, &ctx);
-                    }
+                    self.panel_area(ui, &ctx);
                 } else {
                     self.welcome(ui, &ctx);
                 }
@@ -6836,6 +6832,140 @@ impl Workspace {
         self.show_credentials(&ctx);
         self.show_remote_prompt(&ctx);
         self.show_toast(&ctx);
+    }
+
+    /// 按叠放顺序绘制仓库、提交图与更改三个浮动面板组
+    ///
+    /// # 参数
+    /// - `ui`：工作区中央内容区
+    /// - `ctx`：egui 上下文
+    ///
+    /// # 说明
+    /// 标题栏可拖动，边缘与右下角可缩放，按下即置顶
+    /// 拖动标签页到其它面板可合并为标签页，从多标签面板拖到空白处则拆分为独立面板
+    /// 布局变化在鼠标松开后写入配置文件
+    fn panel_area(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        if area.width() < 64.0 || area.height() < 64.0 {
+            return;
+        }
+        let mut layout = self
+            .panel_layout
+            .take()
+            .unwrap_or_else(|| panels::PanelLayout::default_for(area));
+        let mut drag = self.panel_drag.take();
+        let has_repo = self.session.is_some();
+        let details_shown = has_repo && self.show_details;
+        let visible = move |view: panels::PanelId| match view {
+            panels::PanelId::Sidebar | panels::PanelId::Graph => has_repo,
+            panels::PanelId::Details => details_shown,
+        };
+        // 指针所在的最上层可见面板，滚轮只作用于该面板，避免重叠时下层先消费滚动量
+        let topmost = |layout: &panels::PanelLayout, pos: Pos2| {
+            layout.order.iter().rev().copied().find(|group| {
+                layout.rect_of(*group, area).contains(pos)
+                    && layout.effective_active(*group, &visible).is_some()
+            })
+        };
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let scroll_target = pointer.and_then(|pos| topmost(&layout, pos));
+        let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
+        let mut scroll_restored = scroll_target.is_none();
+        if !scroll_restored {
+            ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+        }
+        let mut changed = false;
+        for group in layout.order.clone() {
+            if scroll_target == Some(group) {
+                ui.input_mut(|i| i.smooth_scroll_delta = scroll_delta);
+                scroll_restored = true;
+            }
+            changed |= panels::show_group(
+                ui,
+                &mut layout,
+                area,
+                group,
+                &visible,
+                &mut drag,
+                |ui, view| match view {
+                    panels::PanelId::Sidebar => self.sidebar(ui, ctx),
+                    panels::PanelId::Graph => self.graph_panel(ui, ctx),
+                    panels::PanelId::Details => self.details_panel(ui, ctx),
+                },
+            );
+        }
+        if !scroll_restored {
+            ui.input_mut(|i| i.smooth_scroll_delta = scroll_delta);
+        }
+
+        // 松开鼠标时判定拖放结果：落在其它面板上合并为标签页，落在空白处拆出独立面板
+        if let Some(dragging) = drag {
+            let at = ui
+                .input(|i| i.pointer.interact_pos())
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()));
+            let source = layout.group_of(dragging.view);
+            let target = at
+                .and_then(|pos| topmost(&layout, pos))
+                .filter(|group| Some(*group) != source);
+            let detachable = target.is_none()
+                && source
+                    .map(|group| layout.groups[group].tabs.len() > 1)
+                    .unwrap_or(false);            let finished = !ui.input(|i| i.pointer.any_down());
+            if finished {
+                if let Some(pos) = at {
+                    match layout.drop_action(dragging.view, area, pos, &visible) {
+                        panels::DropAction::Merge(group) => {
+                            changed |= layout
+                                .move_view_into(dragging.view, group, area, Some(dragging.origin));
+                        }
+                        panels::DropAction::Detach => {
+                            changed |= layout.detach_view(dragging.view, area, pos);
+                        }
+                        panels::DropAction::Cancel => {}
+                    }
+                }
+                drag = None;
+            } else if let Some(pos) = at {
+                panels::paint_drag_preview(ui, &layout, area, dragging.view, pos, target, detachable);
+            }
+        }
+
+        self.panel_layout = Some(layout);
+        self.panel_drag = drag;
+        if changed {
+            self.layout_dirty = true;
+        }
+        if self.layout_dirty && !ui.input(|i| i.pointer.any_down()) {
+            self.layout_dirty = false;
+            self.save_config();
+        }
+    }
+
+    /// 绘制提交图面板内容并处理提交行触发的动作
+    ///
+    /// # 参数
+    /// - `ui`：提交图面板内容区
+    /// - `ctx`：egui 上下文
+    fn graph_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let scroll_to = self.scroll_to_row.take();
+        let mut actions: Vec<GraphAction> = Vec::new();
+        {
+            let Some(session) = &self.session else { return };
+            graph_view::show(
+                ui,
+                session,
+                &session.layout,
+                &self.rows,
+                self.selected.as_deref(),
+                scroll_to,
+                self.compare_base.as_deref(),
+                self.ui_key,
+                &mut actions,
+            );
+        }
+        for action in actions {
+            self.apply_graph_action(action, ctx);
+        }
     }
 
     /// 标签栏显示的仓库名称
@@ -6923,6 +7053,7 @@ impl GitGraphApp {
             side_by_side: config.as_ref().map(|c| c.side_by_side).unwrap_or(false),
             ssh_key: config.as_ref().and_then(|c| c.ssh_key.clone()),
             about: false,
+            panel_layout: config.as_ref().and_then(|c| c.panel_layout.clone()),
             maximize_sent: false,
         };
         let workspace = app.new_empty_workspace();
@@ -6959,6 +7090,7 @@ impl GitGraphApp {
             self.show_details,
             self.side_by_side,
             self.ssh_key.clone(),
+            self.panel_layout.clone(),
         )
     }
 
@@ -6972,12 +7104,14 @@ impl GitGraphApp {
         let show_details = self.show_details;
         let side_by_side = self.side_by_side;
         let about = self.about;
+        let panel_layout = self.panel_layout.clone();
         if let Some(workspace) = self.workspaces.get_mut(index) {
             workspace.recent = recent;
             workspace.ssh_key = ssh_key;
             workspace.show_details = show_details;
             workspace.side_by_side = side_by_side;
             workspace.about = about;
+            workspace.panel_layout = panel_layout;
         }
     }
 
@@ -6993,14 +7127,17 @@ impl GitGraphApp {
                 workspace.show_details,
                 workspace.side_by_side,
                 workspace.about,
+                workspace.panel_layout.clone(),
             )
         });
-        if let Some((recent, ssh_key, show_details, side_by_side, about)) = snapshot {
+        if let Some((recent, ssh_key, show_details, side_by_side, about, panel_layout)) = snapshot
+        {
             self.recent = recent;
             self.ssh_key = ssh_key;
             self.show_details = show_details;
             self.side_by_side = side_by_side;
             self.about = about;
+            self.panel_layout = panel_layout;
         }
     }
 
@@ -10735,7 +10872,7 @@ mod tests {
         std::env::set_var("APPDATA", &appdata);
 
         let ctx = egui::Context::default();
-        let mut workspace = Workspace::from_shared(0, Vec::new(), true, false, None);
+        let mut workspace = Workspace::from_shared(0, Vec::new(), true, false, None, None);
         workspace.open_repo(&dir, &ctx, false);
         assert!(workspace.session.is_some());
 
