@@ -21,6 +21,7 @@ use crate::dock;
 use crate::rebase::{self, RebaseAction, RebaseItem};
 use crate::repo::{self, CommitDetails, RepoSession, UNCOMMITTED};
 use crate::theme;
+use crate::title_bar;
 
 /* ============================================================================================
  * Git 操作
@@ -4231,22 +4232,7 @@ impl Workspace {
         }
     }
 
-    /// 绘制顶部菜单栏面板，位于仓库标签栏之上
-    ///
-    /// # 参数
-    /// - `ui`：当前界面
-    /// - `ctx`：egui 上下文
-    fn menu_bar_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        egui::Panel::top(Id::new("ggs_menu_bar"))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::BG_ROOT)
-                    .inner_margin(Margin::symmetric(6, 2)),
-            )
-            .show(ui, |ui| self.menu_bar(ui, ctx));
-    }
-
-    /// 绘制顶部菜单栏
+    /// 绘制标题栏中的菜单区
     ///
     /// # 参数
     /// - `ui`：当前界面
@@ -7489,7 +7475,7 @@ fn paint_repo_add_button(ui: &mut Ui) -> bool {
 }
 
 impl eframe::App for GitGraphApp {
-    /// 每帧更新界面：轮询全部工作区，依次绘制菜单栏、仓库标签栏与当前仓库
+    /// 每帧更新界面：轮询全部工作区，依次绘制标题栏、仓库标签栏与当前仓库
     ///
     /// # 参数
     /// - `ui`：当前界面
@@ -7513,10 +7499,14 @@ impl eframe::App for GitGraphApp {
         let active = self.active;
         self.inject_shared(active);
         let key = self.workspaces[active].ui_key;
-        // 菜单栏在仓库标签栏之上，先绘制以占据窗口最顶部
-        ui.push_id(("ggs_workspace_menu", key), |ui| {
-            self.workspaces[active].menu_bar_panel(ui, &ctx);
+        // 标题栏在仓库标签栏之上，先绘制以占据窗口最顶部
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let state = title_bar::show_panel(ui, &ctx, maximized, |ui| {
+            ui.push_id(("ggs_workspace_menu", key), |ui| {
+                self.workspaces[active].menu_bar(ui, &ctx);
+            });
         });
+        title_bar::apply_state(&ctx, maximized, state);
         self.repo_tab_bar(ui, &ctx);
         ui.push_id(("ggs_workspace", key), |ui| {
             self.workspaces[active].ui(ui, frame);

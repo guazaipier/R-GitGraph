@@ -11,6 +11,7 @@ mod graph_view;
 mod rebase;
 mod repo;
 mod theme;
+mod title_bar;
 
 /// 程序入口：作为 git 编辑器助手时处理参数后退出，否则启动桌面窗口
 ///
@@ -27,6 +28,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Git Graph Studio")
             .with_app_id("git-graph-studio")
+            .with_decorations(false)
             .with_min_inner_size([900.0, 560.0]),
         persist_window: false,
         ..Default::default()
