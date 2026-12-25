@@ -33,6 +33,8 @@ pub enum PanelId {
     Graph,
     /// 右侧更改与详情面板
     Details,
+    /// 文件内容查看与编辑面板，与更改默认同组并排
+    FileView,
 }
 
 impl PanelId {
@@ -46,6 +48,7 @@ impl PanelId {
             PanelId::Files => "文件",
             PanelId::Graph => "提交图",
             PanelId::Details => "更改",
+            PanelId::FileView => "查看",
         }
     }
 
@@ -56,7 +59,7 @@ impl PanelId {
     pub fn fill(self) -> Color32 {
         match self {
             PanelId::Sidebar | PanelId::Files => theme::BG_PANEL_ALT,
-            PanelId::Graph | PanelId::Details => theme::BG_PANEL,
+            PanelId::Graph | PanelId::Details | PanelId::FileView => theme::BG_PANEL,
         }
     }
 
@@ -69,7 +72,7 @@ impl PanelId {
             PanelId::Sidebar => Vec2::new(170.0, 140.0),
             PanelId::Files => Vec2::new(180.0, 160.0),
             PanelId::Graph => Vec2::new(260.0, 160.0),
-            PanelId::Details => Vec2::new(300.0, 160.0),
+            PanelId::Details | PanelId::FileView => Vec2::new(300.0, 160.0),
         }
     }
 
@@ -173,7 +176,7 @@ pub struct DockLayout {
 }
 
 impl DockLayout {
-    /// 按内容区生成默认布局：左侧「仓库 / 文件」并排标签，右侧为提交图与更改
+    /// 按内容区生成默认布局：左侧「仓库 / 文件」并排标签，右侧为提交图以及「更改 / 查看」标签组
     ///
     /// # 参数
     /// - `area`：工作区内容区
@@ -199,17 +202,20 @@ impl DockLayout {
                     axis: SplitAxis::Horizontal,
                     ratio: (graph / (rest_usable + GAP).max(1.0)).clamp(0.05, 0.95),
                     first: Box::new(DockNode::Group(DockGroup::single(PanelId::Graph))),
-                    second: Box::new(DockNode::Group(DockGroup::single(PanelId::Details))),
+                    second: Box::new(DockNode::Group(DockGroup {
+                        tabs: vec![PanelId::Details, PanelId::FileView],
+                        active: PanelId::Details,
+                    })),
                 }),
             },
         }
     }
 
-    /// 确保指定面板存在于停靠树中，缺失时并入参考面板所在标签组并紧挨其后
+    /// 确保指定面板存在于停靠树中，缺失时并入参考面板所在标签组且不抢占当前激活标签
     ///
     /// # 参数
     /// - `view`：要补入的面板
-    /// - `anchor`：参考面板，补入的面板作为它右侧的相邻标签
+    /// - `anchor`：参考面板，补入的标签紧挨在它后面
     ///
     /// # 返回值
     /// 本次发生了补入返回 true，原本已存在返回 false
@@ -217,6 +223,40 @@ impl DockLayout {
         if view == anchor || group_path(&self.root, view).is_some() {
             return false;
         }
+        self.insert_view_after(view, anchor, false)
+    }
+
+    /// 激活指定面板所在的标签组并把它切为当前标签
+    ///
+    /// # 参数
+    /// - `view`：要激活的面板
+    ///
+    /// # 返回值
+    /// 找到面板且原先未激活返回 true，未变化或未找到返回 false
+    pub fn activate_view(&mut self, view: PanelId) -> bool {
+        let Some(path) = group_path(&self.root, view) else {
+            return false;
+        };
+        let Some(DockNode::Group(group)) = node_at_mut(&mut self.root, &path) else {
+            return false;
+        };
+        if group.active == view {
+            return false;
+        }
+        group.active = view;
+        true
+    }
+
+    /// 把尚不在树中的面板插入到参考标签之后
+    ///
+    /// # 参数
+    /// - `view`：要插入的面板
+    /// - `anchor`：参考面板
+    /// - `activate`：是否把新标签设为所在组的当前标签
+    ///
+    /// # 返回值
+    /// 插入成功返回 true
+    fn insert_view_after(&mut self, view: PanelId, anchor: PanelId, activate: bool) -> bool {
         let rep = if group_path(&self.root, anchor).is_some() {
             anchor
         } else if let Some(first) = first_tab(&self.root) {
@@ -238,7 +278,9 @@ impl DockLayout {
             .map(|index| index + 1)
             .unwrap_or(group.tabs.len());
         group.tabs.insert(pos, view);
-        group.active = view;
+        if activate {
+            group.active = view;
+        }
         true
     }
 
@@ -1173,6 +1215,7 @@ fn paint_drop_preview(
 /// - `layout`：停靠布局
 /// - `group`：标签组布局结果
 /// - `visible`：面板是否可用
+/// - `title_of`：标签标题回调
 /// - `drag`：当前正在拖动的标签页
 /// - `changed`：布局是否发生变化
 ///
@@ -1183,6 +1226,7 @@ fn show_group(
     layout: &mut DockLayout,
     group: &GroupBox,
     visible: &dyn Fn(PanelId) -> bool,
+    title_of: &dyn Fn(PanelId) -> String,
     drag: &mut Option<TabDrag>,
     changed: &mut bool,
 ) -> Vec<(PanelId, Rect)> {
@@ -1191,7 +1235,8 @@ fn show_group(
     let mut tab_rects = Vec::new();
     let mut tab_start = group.rect.left() + 8.0;
     for tab in group.tabs.iter().copied().filter(|view| visible(*view)) {
-        let title = tab.title();
+        let title_owned = title_of(tab);
+        let title = title_owned.as_str();
         let galley = painter.layout_no_wrap(
             title.to_owned(),
             FontId::new(12.0, egui::FontFamily::Proportional),
@@ -1245,6 +1290,7 @@ fn show_group(
 /// - `layout`：停靠布局
 /// - `area`：工作区内容区矩形
 /// - `visible`：面板是否可用
+/// - `title_of`：标签标题回调，支持按打开内容返回动态名称
 /// - `drag`：当前正在拖动的标签页
 /// - `content`：按面板绘制内容区的闭包
 ///
@@ -1255,6 +1301,7 @@ pub fn show_dock<F>(
     layout: &mut DockLayout,
     area: Rect,
     visible: &dyn Fn(PanelId) -> bool,
+    title_of: &dyn Fn(PanelId) -> String,
     drag: &mut Option<TabDrag>,
     content: &mut F,
 ) -> bool
@@ -1265,7 +1312,7 @@ where
     let geometry = compute(layout, area, visible);
     let mut tab_rects: Vec<Vec<(PanelId, Rect)>> = Vec::with_capacity(geometry.groups.len());
     for group in &geometry.groups {
-        let rects = show_group(ui, layout, group, visible, drag, &mut changed);
+        let rects = show_group(ui, layout, group, visible, title_of, drag, &mut changed);
         tab_rects.push(rects);
         let inset = group.active.content_inset();
         let content_rect = Rect::from_min_max(
@@ -1424,7 +1471,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut layout = DockLayout::default_for(layout_area());
         let mut drag: Option<TabDrag> = None;
-        let visible = |_view: PanelId| true;
+        let visible = without_file_view;
         let mut content = |_ui: &mut Ui, _view: PanelId| {};
         let geometry = compute(&layout, layout_area(), &visible);
         // 标签位于面板标题栏内，按当前激活面板找到标签所在组
@@ -1492,7 +1539,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut layout = DockLayout::default_for(layout_area());
         let mut drag: Option<TabDrag> = None;
-        let visible = |_view: PanelId| true;
+        let visible = without_file_view;
         let mut content = |_ui: &mut Ui, _view: PanelId| {};
         let geometry = compute(&layout, layout_area(), &visible);
         let details_rect = geometry
@@ -1562,11 +1609,11 @@ mod tests {
             PanelId::Details,
             PanelId::Graph,
             1,
-            &|_view: PanelId| true
+            &without_file_view
         ));
         let text = serde_json::to_string(&layout).expect("停靠布局应可序列化");
         let restored: DockLayout = serde_json::from_str(&text).expect("停靠布局应可反序列化");
-        let geometry = compute(&restored, layout_area(), &|_view: PanelId| true);
+        let geometry = compute(&restored, layout_area(), &without_file_view);
         assert_eq!(geometry.groups.len(), 2);
         let group = geometry
             .groups
@@ -1595,13 +1642,31 @@ mod tests {
         let mut ran = |ui: &mut Ui| {
             let area = ui.available_size();
             let area = Rect::from_min_size(ui.min_rect().min, area);
-            show_dock(ui, layout, area, &|_view: PanelId| true, drag, content);
+            show_dock(
+                ui,
+                layout,
+                area,
+                &without_file_view,
+                &|view: PanelId| view.title().to_owned(),
+                drag,
+                content,
+            );
         };
         let mut output = ctx.run_ui(input.take(), &mut ran);
         // 测试环境不处理字体纹理，清空未应用的增量
         output.textures_delta.clear();
     }
 
+    /// 未打开文件时隐藏文件内容标签的可见性过滤
+    ///
+    /// # 参数
+    /// - `view`：待判断的面板
+    ///
+    /// # 返回值
+    /// 非文件内容面板返回 true
+    fn without_file_view(view: PanelId) -> bool {
+        view != PanelId::FileView
+    }
 
     /// 三个面板都可见
     fn visible_all(_view: PanelId) -> bool {
@@ -1626,6 +1691,22 @@ mod tests {
         assert_eq!(geometry.groups[0].active, PanelId::Files);
         assert_eq!(geometry.groups[1].active, PanelId::Graph);
         assert_eq!(geometry.groups[2].active, PanelId::Details);
+        assert_eq!(geometry.groups[2].tabs, vec![PanelId::Details, PanelId::FileView]);
+    }
+
+    /// 非激活补齐与主动激活标签互不干扰当前查看页
+    #[test]
+    fn inactive_ensure_and_activate_switch_tab_on_demand() {
+        let mut layout = DockLayout::default_for(layout_area());
+        assert!(!layout.ensure_view(PanelId::Details, PanelId::Files));
+        assert!(detach_view(&mut layout, PanelId::FileView));
+        assert!(layout.ensure_view(PanelId::FileView, PanelId::Details));
+        assert!(!layout.ensure_view(PanelId::FileView, PanelId::Details));
+        assert_eq!(layout.group_of(PanelId::Details).unwrap().active, PanelId::Details);
+        assert!(layout.activate_view(PanelId::FileView));
+        assert_eq!(layout.group_of(PanelId::Details).unwrap().active, PanelId::FileView);
+        assert!(!layout.activate_view(PanelId::FileView));
+        assert!(layout.contains(PanelId::FileView));
     }
 
     /// 补齐缺失面板时作为相邻标签并入参考面板所在组且不覆盖用户已调整的位置
@@ -1640,7 +1721,8 @@ mod tests {
         let geometry = compute(&layout, layout_area(), &visible_all);
         assert_eq!(geometry.groups.len(), 3);
         assert_eq!(geometry.groups[0].tabs, vec![PanelId::Sidebar, PanelId::Files]);
-        assert_eq!(geometry.groups[0].active, PanelId::Files);
+        assert_eq!(geometry.groups[0].active, PanelId::Sidebar);
+        assert!(layout.activate_view(PanelId::Files));
         // 用户拖动位置后再次同步不应把面板挪回去
         assert!(merge_view(
             &mut layout,
@@ -1657,7 +1739,7 @@ mod tests {
     fn hidden_panel_gives_its_space_to_sibling() {
         let area = area();
         let layout = DockLayout::default_for(area);
-        let without_details = |view: PanelId| view != PanelId::Details;
+        let without_details = |view: PanelId| view != PanelId::Details && without_file_view(view);
         let geometry = compute(&layout, area, &without_details);
         assert_eq!(geometry.groups.len(), 2);
         assert!((geometry.groups[1].rect.right() - area.right()).abs() < 0.5);
@@ -1702,9 +1784,9 @@ mod tests {
             PanelId::Details,
             PanelId::Graph,
             1,
-            &visible_all
+            &without_file_view
         ));
-        let geometry = compute(&layout, area, &visible_all);
+        let geometry = compute(&layout, area, &without_file_view);
         assert_eq!(geometry.groups.len(), 2);
         let group = geometry
             .groups
@@ -1726,7 +1808,7 @@ mod tests {
             PanelId::Graph,
             DockSide::Left
         ));
-        let geometry = compute(&layout, area, &visible_all);
+        let geometry = compute(&layout, area, &without_file_view);
         assert_eq!(geometry.groups.len(), 3);
         let details = geometry
             .groups
@@ -1753,16 +1835,16 @@ mod tests {
             PanelId::Details,
             PanelId::Graph,
             1,
-            &visible_all
+            &without_file_view
         ));
         assert!(merge_view(
             &mut layout,
             PanelId::Details,
             PanelId::Graph,
             0,
-            &visible_all
+            &without_file_view
         ));
-        let geometry = compute(&layout, area, &visible_all);
+        let geometry = compute(&layout, area, &without_file_view);
         assert_eq!(geometry.groups.len(), 2);
         let group = geometry
             .groups
@@ -1770,5 +1852,47 @@ mod tests {
             .find(|entry| entry.tabs.contains(&PanelId::Details))
             .expect("更改面板应留在提交图组");
         assert_eq!(group.tabs[0], PanelId::Details);
+    }
+
+    /// 文件内容标签未打开时不显示且组激活回退到更改，打开时显示动态文件名并切换激活
+    #[test]
+    fn file_view_tab_visibility_and_dynamic_title_follow_state() {
+        let ctx = egui::Context::default();
+        let mut layout = DockLayout::default_for(layout_area());
+        let mut drag: Option<TabDrag> = None;
+        for expected_open in [false, true, false] {
+            let file_open = expected_open;
+            if expected_open {
+                assert!(layout.activate_view(PanelId::FileView));
+            }
+            let visible = |view: PanelId| view != PanelId::FileView || file_open;
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                ..Default::default()
+            };
+            let mut ran = |ui: &mut Ui| {
+                let area = Rect::from_min_size(ui.min_rect().min, ui.available_size());
+                let title_of = |view: PanelId| match (view, file_open) {
+                    (PanelId::FileView, true) => "app.rs".to_string(),
+                    _ => view.title().to_owned(),
+                };
+                show_dock(ui, &mut layout, area, &visible, &title_of, &mut drag, &mut |_ui, _v| {});
+            };
+            let mut output = ctx.run_ui(input.take(), &mut ran);
+            output.textures_delta.clear();
+            let geometry = compute(&layout, layout_area(), &visible);
+            assert_eq!(geometry.groups.len(), 3);
+            let active = geometry
+                .groups
+                .iter()
+                .find(|group| group.tabs.contains(&PanelId::Details))
+                .unwrap()
+                .active;
+            if expected_open {
+                assert_eq!(active, PanelId::FileView);
+            } else {
+                assert_eq!(active, PanelId::Details);
+            }
+        }
     }
 }
