@@ -1215,7 +1215,18 @@ fn default_true() -> bool {
 ///
 /// # 返回值
 /// 配置路径，无法确定时为 None
+#[cfg(test)]
+thread_local! {
+    static TEST_CONFIG_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn config_path() -> Option<PathBuf> {
+    // 单测进程内默认不触碰真实用户配置，需要持久化的测试用线程局部目录隔离
+    #[cfg(test)]
+    {
+        return TEST_CONFIG_DIR.with(|slot| slot.borrow().as_ref().map(|dir| dir.join("config.json")));
+    }
+    #[cfg(not(test))]
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.is_empty() {
             return Some(PathBuf::from(appdata).join("git-graph-studio").join("config.json"));
@@ -10049,6 +10060,30 @@ mod tests {
     ///
     /// # 返回值
     /// 仓库路径
+    /// 测试专用配置目录守卫，生命周期内绑定当前线程的配置路径，结束时自动清理
+    struct TestConfigDirGuard(PathBuf);
+
+    impl TestConfigDirGuard {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("ggs_cfg_{tag}_{}_{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            TEST_CONFIG_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+            TestConfigDirGuard(dir)
+        }
+    }
+
+    impl Drop for TestConfigDirGuard {
+        fn drop(&mut self) {
+            TEST_CONFIG_DIR.with(|slot| *slot.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn test_repo(name: &str) -> std::path::PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -10918,11 +10953,8 @@ mod tests {
         let root_a = repo::discover_root(&dir_a).unwrap();
         let root_b = repo::discover_root(&dir_b).unwrap();
 
-        // 配置写入临时目录，避免污染真实用户配置
-        let appdata = std::env::temp_dir().join(format!("ggs_appdata_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&appdata);
-        let previous_appdata = std::env::var_os("APPDATA");
-        std::env::set_var("APPDATA", &appdata);
+        // 配置写入当前线程独立的临时目录，不污染真实用户配置也不与其它测试竞争
+        let _cfg = TestConfigDirGuard::new("tabs");
 
         let ctx = egui::Context::default();
         let mut app = GitGraphApp::from_config(None);
@@ -10986,11 +11018,6 @@ mod tests {
         assert_eq!(app.workspaces[0].tab_title(), "欢迎");
 
         // 恢复环境变量与临时目录
-        match previous_appdata {
-            Some(value) => std::env::set_var("APPDATA", value),
-            None => std::env::remove_var("APPDATA"),
-        }
-        let _ = std::fs::remove_dir_all(&appdata);
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
     }
@@ -11006,18 +11033,8 @@ mod tests {
         }
         let root_b = repo::discover_root(&dir_b).unwrap();
 
-        // 配置写入本测试独立的 APPDATA，避免污染真实用户配置
-        let appdata = std::env::temp_dir().join(format!(
-            "ggs_close_frame_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&appdata);
-        let previous_appdata = std::env::var_os("APPDATA");
-        std::env::set_var("APPDATA", &appdata);
+        // 配置写入本测试线程独立的临时目录，避免污染真实用户配置
+        let _cfg = TestConfigDirGuard::new("close_frame");
 
         let ctx = egui::Context::default();
         let mut app = GitGraphApp::from_config(None);
@@ -11074,11 +11091,6 @@ mod tests {
         let commands = ctx.viewport_for(ctx.viewport_id(), |vp| vp.commands.clone());
         assert!(!commands.contains(&egui::ViewportCommand::Close));
 
-        match previous_appdata {
-            Some(value) => std::env::set_var("APPDATA", value),
-            None => std::env::remove_var("APPDATA"),
-        }
-        let _ = std::fs::remove_dir_all(&appdata);
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         let _ = std::fs::remove_dir_all(&dir_c);
@@ -11126,11 +11138,7 @@ mod tests {
         git(&["commit", "-q", "-m", "init"]);
         std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
 
-        let appdata =
-            std::env::temp_dir().join(format!("ggs_appdata_editor_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&appdata);
-        let previous_appdata = std::env::var_os("APPDATA");
-        std::env::set_var("APPDATA", &appdata);
+        let _cfg = TestConfigDirGuard::new("editor");
 
         let ctx = egui::Context::default();
         let mut workspace = Workspace::from_shared(0, Vec::new(), true, false, None, None);
@@ -11181,11 +11189,6 @@ mod tests {
         workspace.close_active_editor();
         assert!(workspace.editors.is_empty());
 
-        match previous_appdata {
-            Some(value) => std::env::set_var("APPDATA", value),
-            None => std::env::remove_var("APPDATA"),
-        }
-        let _ = std::fs::remove_dir_all(&appdata);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
