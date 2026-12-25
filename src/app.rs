@@ -4324,97 +4324,26 @@ impl Workspace {
         }
     }
 
-    /// 在标题栏下拉弹层中绘制全部应用菜单项
+    /// 在标题栏 ≡ 菜单弹层中绘制菜单项，只保留界面其它位置没有重复出现的全局功能
     ///
     /// # 参数
     /// - `ui`：下拉菜单界面
     /// - `ctx`：egui 上下文
     fn app_menu(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        ui.set_min_width(240.0);
+        ui.set_min_width(220.0);
         let mut action: Option<BarAction> = None;
-        self.app_menu_repo_items(ui, &mut action);
+        let idle = self.busy.is_none();
+        push_menu_action(ui, "刷新（F5）", self.session.is_some() && idle, "重新读取分支、提交与工作区状态", BarAction::Refresh, &mut action);
+        push_menu_action(ui, "重置面板布局", idle, "把仓库、提交图与更改三个面板恢复为默认并排位置", BarAction::ResetLayout, &mut action);
         ui.separator();
-        self.app_menu_branch_items(ui, &mut action);
+        push_menu_action(ui, "身份、远程与凭据设置…", self.session.is_some(), "管理身份、远程地址、分支上游、SSH 密钥与凭据助手", BarAction::OpenCredentials, &mut action);
+        push_menu_action(ui, "关于 Git Graph Studio", true, "", BarAction::ShowAbout, &mut action);
         ui.separator();
-        self.app_menu_view_items(ui, &mut action);
-        ui.separator();
-        self.app_menu_system_items(ui, &mut action);
+        push_menu_action(ui, "退出", true, "关闭整个程序，也可直接点右上角关闭按钮", BarAction::Quit, &mut action);
         if let Some(action) = action {
             ui.close();
             self.apply_bar_action(action, ctx);
         }
-    }
-
-    /// 菜单中的仓库打开与同步分组
-    ///
-    /// # 参数
-    /// - `ui`：菜单界面
-    /// - `action`：本帧选中的动作槽位
-    fn app_menu_repo_items(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
-        let has_repo = self.session.is_some();
-        let idle = self.busy.is_none();
-        push_menu_action(ui, "打开仓库…", true, "快捷键 Ctrl+O", BarAction::OpenDialog, action);
-        push_menu_action(ui, "克隆仓库…", idle, "git clone：从远程地址克隆到本地目录并打开", BarAction::CloneDialog, action);
-        push_menu_action(ui, "新建仓库（git init）…", idle, "在指定目录初始化一个新的 Git 仓库并打开", BarAction::InitDialog, action);
-        push_menu_action(ui, "刷新（F5）", has_repo && idle, "重新读取分支、提交与工作区状态", BarAction::Refresh, action);
-        ui.separator();
-        push_menu_action(ui, "退出", true, "", BarAction::Quit, action);
-    }
-
-    /// 菜单中的分支操作分组
-    ///
-    /// # 参数
-    /// - `ui`：菜单界面
-    /// - `action`：本帧选中的动作槽位
-    fn app_menu_branch_items(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
-        let has_repo = self.session.is_some();
-        let idle = self.busy.is_none();
-        let enabled = has_repo && idle;
-        push_menu_action(ui, "新建分支…", enabled, "", BarAction::NewBranchAtHead, action);
-        push_menu_action(ui, "新建标签…", enabled, "", BarAction::NewTagAtHead, action);
-        ui.separator();
-        push_menu_action(ui, "获取远程更新", enabled, "git fetch --all --prune", BarAction::Fetch, action);
-        push_menu_action(ui, "拉取", enabled, "git pull", BarAction::Pull, action);
-        push_menu_action(ui, "拉取（rebase）", enabled, "git pull --rebase：把本地提交重放到远程更新之上", BarAction::PullRebase, action);
-        push_menu_action(ui, "推送", enabled, "git push（没有上游时推送并设置上游）", BarAction::Push, action);
-    }
-
-    /// 菜单中的视图开关分组
-    ///
-    /// # 参数
-    /// - `ui`：菜单界面
-    /// - `action`：本帧选中的动作槽位
-    fn app_menu_view_items(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
-        if let Some(session) = &self.session {
-            let mut first_parent = session.first_parent_only;
-            if ui.checkbox(&mut first_parent, "仅显示第一父提交").clicked() {
-                *action = Some(BarAction::ToggleFirstParent);
-            }
-            let mut show_tags = session.show_tags;
-            if ui.checkbox(&mut show_tags, "显示标签").clicked() {
-                *action = Some(BarAction::ToggleTags);
-            }
-            let mut show_remotes = session.show_remote_branches;
-            if ui.checkbox(&mut show_remotes, "显示远程分支").clicked() {
-                *action = Some(BarAction::ToggleRemotes);
-            }
-        }
-        ui.separator();
-        let mut show_details = self.show_details;
-        if ui.checkbox(&mut show_details, "显示文件更改面板").clicked() {
-            *action = Some(BarAction::ToggleDetails);
-        }
-        push_menu_action(ui, "重置面板布局", self.busy.is_none(), "把仓库、提交图与更改三个面板恢复为默认并排位置", BarAction::ResetLayout, action);
-    }
-
-    /// 菜单中的设置与帮助分组
-    ///
-    /// # 参数
-    /// - `ui`：菜单界面
-    /// - `action`：本帧选中的动作槽位
-    fn app_menu_system_items(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
-        push_menu_action(ui, "身份、远程、分支跟踪与凭据…", self.session.is_some(), "管理身份、远程地址、分支上游、SSH 密钥与凭据助手", BarAction::OpenCredentials, action);
-        push_menu_action(ui, "关于 Git Graph Studio", true, "", BarAction::ShowAbout, action);
     }
 
     /// 绘制精简工具栏：分支与同步、弹性搜索框与视图开关
@@ -4449,7 +4378,7 @@ impl Workspace {
                     clear_focus = true;
                     search.surrender_focus();
                 }
-                self.toolbar_right_group(ui, ctx, &mut action);
+                self.toolbar_right_group(ui, &mut action);
             }
         });
         if clear_focus {
@@ -4546,7 +4475,7 @@ impl Workspace {
     /// # 参数
     /// - `ui`：当前界面
     /// - `action`：本帧选中的动作槽位
-    fn toolbar_right_group(&mut self, ui: &mut Ui, ctx: &egui::Context, action: &mut Option<BarAction>) {
+    fn toolbar_right_group(&mut self, ui: &mut Ui, action: &mut Option<BarAction>) {
         if let Some(session) = &self.session {
             if ui
                 .selectable_label(session.first_parent_only, "第一父")
@@ -4583,9 +4512,6 @@ impl Workspace {
         {
             *action = Some(BarAction::ToggleDetails);
         }
-        ui.menu_button("≡ 更多", |ui| {
-            self.app_menu(ui, ctx);
-        });
     }
 
     /// 绘制底部状态栏
@@ -7314,11 +7240,11 @@ impl GitGraphApp {
     /// - `ctx`：egui 上下文
     fn title_bar_content(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut action: Option<RepoTabAction> = None;
-        ui.menu_button("≡ 菜单", |ui| {
+        ui.menu_button("≡", |ui| {
             self.workspaces[self.active].app_menu(ui, ctx);
         })
         .response
-        .on_hover_text("全部菜单命令（文件、分支、视图、设置与帮助）");
+        .on_hover_text("菜单：刷新、重置面板布局、身份与凭据设置、关于、退出");
         ui.separator();
         let active = self.active;
         // 预留末尾 ＋ 按钮宽度，标签过多时在栏内横向滚动
