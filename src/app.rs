@@ -4410,7 +4410,7 @@ impl Workspace {
         let mut action: Option<BarAction> = None;
         let idle = self.busy.is_none();
         push_menu_action(ui, "刷新（F5）", self.session.is_some() && idle, "重新读取分支、提交与工作区状态", BarAction::Refresh, &mut action);
-        push_menu_action(ui, "重置面板布局", idle, "把仓库、文件、提交图与更改四个面板恢复为默认并排位置", BarAction::ResetLayout, &mut action);
+        push_menu_action(ui, "重置面板布局", idle, "恢复默认布局：仓库与文件同组标签并排，右侧为提交图与更改", BarAction::ResetLayout, &mut action);
         ui.separator();
         push_menu_action(ui, "身份、远程与凭据设置…", self.session.is_some(), "管理身份、远程地址、分支上游、SSH 密钥与凭据助手", BarAction::OpenCredentials, &mut action);
         push_menu_action(ui, "关于 Git Graph Studio", true, "", BarAction::ShowAbout, &mut action);
@@ -9641,14 +9641,13 @@ fn paint_tree_row(
     let indent = (row.depth as f32) * 14.0;
     let base_x = rect.left() + 4.0 + indent;
     let cy = rect.center().y;
-    if row.is_dir {
+    let text_x = if row.is_dir {
         paint_expand_arrow(&painter, Pos2::new(base_x + 6.0, cy), row.expanded);
         paint_folder_icon(&painter, Pos2::new(base_x + 13.0, cy - 6.5));
+        base_x + 29.0
     } else {
-        paint_doc_icon(&painter, Pos2::new(base_x + 14.0, cy - 6.5));
-    }
-
-    let text_x = base_x + 29.0;
+        base_x + 14.0
+    };
     let reserve_right = if scm.is_some() || dir_dirty { 22.0 } else { 6.0 };
     let max_name = (rect.right() - reserve_right - text_x).max(16.0);
     let text_color = if selected { Color32::WHITE } else { theme::FG_PRIMARY };
@@ -9726,20 +9725,6 @@ fn paint_folder_icon(painter: &egui::Painter, origin: Pos2) {
         Rect::from_min_size(origin + Vec2::new(0.0, 2.5), Vec2::new(13.0, 9.5)),
         CornerRadius::same(2),
         color,
-    );
-}
-
-/// 绘制小型文件轮廓图标
-///
-/// # 参数
-/// - `painter`：绘制器
-/// - `origin`：图标左上角坐标
-fn paint_doc_icon(painter: &egui::Painter, origin: Pos2) {
-    painter.rect_stroke(
-        Rect::from_min_size(origin + Vec2::new(0.5, 0.0), Vec2::new(11.0, 13.0)),
-        CornerRadius::same(1),
-        Stroke::new(1.0, theme::FG_MUTED),
-        egui::StrokeKind::Inside,
     );
 }
 
@@ -12259,7 +12244,12 @@ mod tests {
         };
         run_frame(&mut app);
         let workspace = &app.workspaces[app.active];
-        assert!(workspace.dock_layout.as_ref().unwrap().contains(dock::PanelId::Files));
+        let layout = workspace.dock_layout.as_ref().unwrap();
+        assert!(layout.contains(dock::PanelId::Files));
+        let side = layout
+            .group_of(dock::PanelId::Sidebar)
+            .expect("仓库面板应在停靠树中");
+        assert_eq!(side.tabs, vec![dock::PanelId::Sidebar, dock::PanelId::Files]);
 
         // 隐藏再显示文件树面板，整帧绘制均正常；帧末 collect_shared 把开关同步到顶层共享偏好
         app.workspaces[app.active].apply_bar_action(BarAction::ToggleFiles, &ctx);
