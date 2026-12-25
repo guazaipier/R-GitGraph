@@ -1,7 +1,9 @@
 //! 应用状态、布局与全部面板：菜单栏、工具栏、带引用列表的侧栏、提交图、提交详情与差异面板
 //! 弹窗、提示消息以及后台 git 任务执行器
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Mutex;
@@ -18,6 +20,7 @@ use crate::diff::{self, parse_diff, DiffKind, DiffLine, SideRow, MAX_DIFF_LINES}
 use crate::format;
 use crate::graph_view::{self, fit_text, GraphAction, ResetKind};
 use crate::dock;
+use crate::file_tree::{FileTree, TreeRow};
 use crate::rebase::{self, RebaseAction, RebaseItem};
 use crate::repo::{self, CommitDetails, RepoSession, UNCOMMITTED};
 use crate::theme;
@@ -812,6 +815,7 @@ enum BarAction {
     ToggleRemotes,
     ToggleTags,
     ToggleDetails,
+    ToggleFiles,
     ResetLayout,
     NewBranchAtHead,
     NewTagAtHead,
@@ -866,6 +870,38 @@ enum DetailAction {
     SaveEditor,
     /// 关闭当前激活文件的编辑
     CloseEditor,
+}
+
+/// 文件树面板产生的界面动作，统一在绘制结束后执行
+enum TreeAction {
+    /// 切换目录展开状态
+    ToggleDir(String),
+    /// 展开全部目录
+    ExpandAll,
+    /// 收起全部目录
+    CollapseAll,
+    /// 复制相对路径到剪贴板
+    CopyPath(String),
+    /// 高亮选中文件行
+    Select(String),
+    /// 在更改详情面板中打开该文件的未提交差异
+    ShowDiff(String),
+    /// 在文件查看小窗中打开文本内容
+    OpenViewer(String),
+    /// 用系统默认程序打开
+    OpenExternal(String),
+    /// 在系统文件管理器中定位
+    Reveal(String),
+    /// 复用详情面板的暂存、放弃等文件操作
+    Detail(DetailAction),
+}
+
+/// 文件查看小窗中的命令
+enum ViewerCmd {
+    /// 把编辑内容写回磁盘
+    Save,
+    /// 放弃未保存修改并关闭窗口
+    DiscardClose,
 }
 
 /// 载入交互式冲突解决器的一个冲突文件
@@ -1193,12 +1229,15 @@ struct Config {
     recent: Vec<String>,
     #[serde(default = "default_true")]
     show_details: bool,
+    /// 是否显示文件树面板
+    #[serde(default = "default_true")]
+    show_files: bool,
     #[serde(default)]
     side_by_side: bool,
     /// 通过 `GIT_SSH_COMMAND` 传给网络操作的 SSH 私钥路径
     #[serde(default)]
     ssh_key: Option<String>,
-    /// 工作区三个面板的停靠布局：分割树与标签组
+    /// 工作区各面板的停靠布局：分割树与标签组
     #[serde(default)]
     dock_layout: Option<dock::DockLayout>,
 }
@@ -1211,33 +1250,35 @@ fn default_true() -> bool {
     true
 }
 
-/// 定位用户配置文件路径
-///
-/// # 返回值
-/// 配置路径，无法确定时为 None
 #[cfg(test)]
 thread_local! {
     static TEST_CONFIG_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+/// 定位用户配置文件路径
+///
+/// # 返回值
+/// 配置路径，无法确定时为 None
 fn config_path() -> Option<PathBuf> {
     // 单测进程内默认不触碰真实用户配置，需要持久化的测试用线程局部目录隔离
     #[cfg(test)]
     {
-        return TEST_CONFIG_DIR.with(|slot| slot.borrow().as_ref().map(|dir| dir.join("config.json")));
+        TEST_CONFIG_DIR.with(|slot| slot.borrow().as_ref().map(|dir| dir.join("config.json")))
     }
     #[cfg(not(test))]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.is_empty() {
-            return Some(PathBuf::from(appdata).join("git-graph-studio").join("config.json"));
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.is_empty() {
+                return Some(PathBuf::from(appdata).join("git-graph-studio").join("config.json"));
+            }
         }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home).join(".config/git-graph-studio/config.json"));
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return Some(PathBuf::from(home).join(".config/git-graph-studio/config.json"));
+            }
         }
+        None
     }
-    None
 }
 
 /* ============================================================================================
@@ -1271,6 +1312,14 @@ struct Workspace {
     reveal_tab: bool,
     side_by_side: bool,
     show_details: bool,
+    /// 是否显示仓库文件树面板
+    show_files: bool,
+    /// 工作区文件树模型与展开筛选状态
+    file_tree: FileTree,
+    /// 文件树中当前高亮选中的文件或目录路径
+    file_selected: Option<String>,
+    /// 从文件树打开的独立文本查看编辑缓冲，与提交详情标签互不干扰
+    file_viewer: Option<FileEditor>,
     /// fetch、pull、push 选用的 SSH 密钥，同时持久化到配置文件
     ssh_key: Option<String>,
     cred_ui: Option<CredUi>,
@@ -1291,7 +1340,7 @@ struct Workspace {
     ui_key: u64,
     /// 已有仓库时打开另一个仓库的请求，由顶层新建标签处理
     open_request: Option<PendingOpen>,
-    /// 仓库、提交图与更改三个面板的停靠布局，未初始化时按内容区生成默认值
+    /// 各面板的共享停靠布局，未初始化时按内容区生成默认值
     dock_layout: Option<dock::DockLayout>,
     /// 正在拖动的面板标签页，松开鼠标时并入目标标签组或拆分为独立组
     dock_drag: Option<dock::TabDrag>,
@@ -1398,6 +1447,7 @@ pub struct GitGraphApp {
     next_key: u64,
     recent: Vec<String>,
     show_details: bool,
+    show_files: bool,
     side_by_side: bool,
     ssh_key: Option<String>,
     about: bool,
@@ -1447,10 +1497,11 @@ impl Workspace {
     /// # 参数
     /// - `ui_key`：该标签的稳定界面编号
     /// - `recent`：最近打开的仓库列表
-    /// - `show_details`：是否显示右侧文件变化面板
+    /// - `show_details`：是否显示右侧更改详情面板
+    /// - `show_files`：是否显示文件树面板
     /// - `side_by_side`：是否默认并排显示差异
     /// - `ssh_key`：网络操作使用的 SSH 密钥
-    /// - `dock_layout`：三个面板的共享停靠布局
+    /// - `dock_layout`：各面板的共享停靠布局
     ///
     /// # 返回值
     /// 空工作区实例
@@ -1458,6 +1509,7 @@ impl Workspace {
         ui_key: u64,
         recent: Vec<String>,
         show_details: bool,
+        show_files: bool,
         side_by_side: bool,
         ssh_key: Option<String>,
         dock_layout: Option<dock::DockLayout>,
@@ -1482,6 +1534,10 @@ impl Workspace {
             reveal_tab: false,
             side_by_side,
             show_details,
+            show_files,
+            file_tree: FileTree::default(),
+            file_selected: None,
+            file_viewer: None,
             ssh_key,
             cred_ui: None,
             remote_prompt: None,
@@ -1528,6 +1584,7 @@ impl Workspace {
         let config = Config {
             recent: self.recent.clone(),
             show_details: self.show_details,
+            show_files: self.show_files,
             side_by_side: self.side_by_side,
             ssh_key: self.ssh_key.clone(),
             dock_layout: self.dock_layout.clone(),
@@ -1646,6 +1703,9 @@ impl Workspace {
         self.modal = None;
         self.conflict_editor = None;
         self.editors.clear();
+        self.file_selected = None;
+        self.file_viewer = None;
+        self.file_tree = FileTree::default();
         self.sync_after_reload();
         self.push_recent(&root.to_string_lossy());
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
@@ -1844,6 +1904,18 @@ impl Workspace {
             self.details_key = None;
         }
         self.refresh_details();
+        self.refresh_file_tree();
+    }
+
+    /// 从 git 索引与未跟踪列表重新加载文件树路径，自动忽略 .gitignore 排除的目录
+    fn refresh_file_tree(&mut self) {
+        let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
+            self.file_tree.set_paths(Vec::new());
+            return;
+        };
+        if let Ok(paths) = repo::list_worktree_files(&root) {
+            self.file_tree.set_paths(paths);
+        }
     }
 
     /// 请求再加载一批更早的提交
@@ -1893,7 +1965,7 @@ impl Workspace {
             self.selected_file = None;
         }
         self.details_key = None;
-        // 选中提交、分支或未提交行会展开右侧文件面板
+        // 选中提交、分支或未提交行会展开右侧更改详情面板
         // 仍可手动收起把整个窗口留给提交图
         self.show_details = true;
         let mut row = self.row_of(hash);
@@ -2369,6 +2441,10 @@ impl Workspace {
             }
             BarAction::ToggleDetails => {
                 self.show_details = !self.show_details;
+                self.save_config();
+            }
+            BarAction::ToggleFiles => {
+                self.show_files = !self.show_files;
                 self.save_config();
             }
             BarAction::ResetLayout => {
@@ -4334,7 +4410,7 @@ impl Workspace {
         let mut action: Option<BarAction> = None;
         let idle = self.busy.is_none();
         push_menu_action(ui, "刷新（F5）", self.session.is_some() && idle, "重新读取分支、提交与工作区状态", BarAction::Refresh, &mut action);
-        push_menu_action(ui, "重置面板布局", idle, "把仓库、提交图与更改三个面板恢复为默认并排位置", BarAction::ResetLayout, &mut action);
+        push_menu_action(ui, "重置面板布局", idle, "把仓库、文件、提交图与更改四个面板恢复为默认并排位置", BarAction::ResetLayout, &mut action);
         ui.separator();
         push_menu_action(ui, "身份、远程与凭据设置…", self.session.is_some(), "管理身份、远程地址、分支上游、SSH 密钥与凭据助手", BarAction::OpenCredentials, &mut action);
         push_menu_action(ui, "关于 Git Graph Studio", true, "", BarAction::ShowAbout, &mut action);
@@ -4360,7 +4436,7 @@ impl Workspace {
             self.toolbar_left_group(ui, &mut action);
             if self.session.is_some() {
                 // 右侧预留固定宽度给开关组，搜索框吃掉中间剩余空间
-                let right_reserve = 305.0;
+                let right_reserve = 340.0;
                 let search_w = (ui.available_width() - right_reserve).clamp(100.0, 360.0);
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
@@ -4506,8 +4582,15 @@ impl Workspace {
             });
         }
         if ui
-            .selectable_label(self.show_details, "文件面板")
-            .on_hover_text("展开或收起右侧的更改文件面板；收起后提交图占满整个窗口")
+            .selectable_label(self.show_files, "文件树")
+            .on_hover_text("显示或隐藏仓库文件目录面板（默认位于仓库右侧，可拖动标签调整位置）")
+            .clicked()
+        {
+            *action = Some(BarAction::ToggleFiles);
+        }
+        if ui
+            .selectable_label(self.show_details, "更改")
+            .on_hover_text("展开或收起更改详情面板；收起后其余面板获得更多宽度")
             .clicked()
         {
             *action = Some(BarAction::ToggleDetails);
@@ -5225,7 +5308,19 @@ impl Workspace {
 
 
         // ---- 应用动作 ----
+        self.apply_detail_actions(acts, ctx);
+    }
+
+    /// 应用提交详情与文件右键动作，供更改面板和文件树面板共用
+    ///
+    /// # 参数
+    /// - `acts`：待执行的动作列表
+    /// - `ctx`：egui 上下文
+    fn apply_detail_actions(&mut self, acts: Vec<DetailAction>, ctx: &egui::Context) {
         for act in acts {
+            if self.apply_detail_tab_action(&act) {
+                continue;
+            }
             match act {
                 DetailAction::Submit => {
                     let message = self.commit_message.trim().to_string();
@@ -5260,44 +5355,13 @@ impl Workspace {
                     });
                 }
                 DetailAction::SelectCommit(hash) => self.select_commit(&hash, true),
-                DetailAction::ShowSummary => {
-                    self.selected_file = None;
-                    self.reveal_tab = true;
-                }
-                DetailAction::OpenFile(index) => {
-                    let paths: Vec<String> = self
-                        .details
-                        .as_ref()
-                        .map(|details| {
-                            details
-                                .file_changes
-                                .iter()
-                                .map(|change| repo::display_path(change).to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    open_detail_tab(&mut self.tabs, &mut self.selected_file, &paths, index);
-                    self.reveal_tab = true;
-                }
-                DetailAction::CloseTab(index) => {
-                    close_detail_tab(&mut self.tabs, &mut self.selected_file, index);
-                }
-                DetailAction::CloseOtherTabs(index) => {
-                    close_other_detail_tabs(&mut self.tabs, &mut self.selected_file, index);
-                    self.reveal_tab = true;
-                }
-                DetailAction::CloseAllTabs => {
-                    self.tabs.clear();
-                    self.selected_file = None;
-                }
                 DetailAction::CopyHash => {
-                    let hash = details.hash.clone();
-                    ctx.copy_text(hash.clone());
-                    self.set_toast(format!("已复制提交哈希 {}", format::short_hash(&hash)), false);
+                    if let Some(hash) = self.details.as_ref().map(|d| d.hash.clone()) {
+                        ctx.copy_text(hash.clone());
+                        self.set_toast(format!("已复制提交哈希 {}", format::short_hash(&hash)), false);
+                    }
                 }
-                DetailAction::ResolveConflict(path) => {
-                    self.open_conflict_editor(Some(&path));
-                }
+                DetailAction::ResolveConflict(path) => self.open_conflict_editor(Some(&path)),
                 DetailAction::EditFile(path) => {
                     self.open_file_editor(&path);
                     ctx.request_repaint();
@@ -5307,8 +5371,53 @@ impl Workspace {
                     self.close_active_editor();
                     ctx.request_repaint();
                 }
+                _ => {}
             }
         }
+    }
+
+    /// 处理更改详情标签页的开关与切换动作
+    ///
+    /// # 参数
+    /// - `act`：待检查的动作
+    ///
+    /// # 返回值
+    /// 动作属于标签页管理并已执行时为 true
+    fn apply_detail_tab_action(&mut self, act: &DetailAction) -> bool {
+        match act {
+            DetailAction::ShowSummary => {
+                self.selected_file = None;
+                self.reveal_tab = true;
+            }
+            DetailAction::OpenFile(index) => {
+                let paths: Vec<String> = self
+                    .details
+                    .as_ref()
+                    .map(|details| {
+                        details
+                            .file_changes
+                            .iter()
+                            .map(|change| repo::display_path(change).to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                open_detail_tab(&mut self.tabs, &mut self.selected_file, &paths, *index);
+                self.reveal_tab = true;
+            }
+            DetailAction::CloseTab(index) => {
+                close_detail_tab(&mut self.tabs, &mut self.selected_file, *index);
+            }
+            DetailAction::CloseOtherTabs(index) => {
+                close_other_detail_tabs(&mut self.tabs, &mut self.selected_file, *index);
+                self.reveal_tab = true;
+            }
+            DetailAction::CloseAllTabs => {
+                self.tabs.clear();
+                self.selected_file = None;
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// 绘制右侧面板的页面标签栏
@@ -6814,13 +6923,14 @@ impl Workspace {
             });
 
         self.show_modal(&ctx);
+        self.show_file_viewer(&ctx);
         self.show_conflict_editor(&ctx);
         self.show_credentials(&ctx);
         self.show_remote_prompt(&ctx);
         self.show_toast(&ctx);
     }
 
-    /// 按停靠布局绘制仓库、提交图与更改三个面板
+    /// 按停靠布局绘制仓库、文件、提交图与更改面板
     ///
     /// # 参数
     /// - `ui`：工作区中央内容区
@@ -6839,16 +6949,23 @@ impl Workspace {
             .dock_layout
             .take()
             .unwrap_or_else(|| dock::DockLayout::default_for(area));
+        // 已保存的三面板布局首次加载时，在仓库右侧补出文件面板，用户拖动过的位置保持不变
+        if layout.ensure_view(dock::PanelId::Files, dock::PanelId::Sidebar) {
+            self.layout_dirty = true;
+        }
         let mut drag = self.dock_drag.take();
         let has_repo = self.session.is_some();
         let details_shown = has_repo && self.show_details;
+        let files_shown = has_repo && self.show_files;
         let visible = move |view: dock::PanelId| match view {
             dock::PanelId::Sidebar | dock::PanelId::Graph => has_repo,
             dock::PanelId::Details => details_shown,
+            dock::PanelId::Files => files_shown,
         };
         // 面板不再相互重叠，滚动由各面板内部的滚动区按悬停自行处理
         let mut content = |ui: &mut Ui, view: dock::PanelId| match view {
             dock::PanelId::Sidebar => self.sidebar(ui, ctx),
+            dock::PanelId::Files => self.files_panel(ui, ctx),
             dock::PanelId::Graph => self.graph_panel(ui, ctx),
             dock::PanelId::Details => self.details_panel(ui, ctx),
         };
@@ -6895,6 +7012,263 @@ impl Workspace {
         }
         for action in actions {
             self.apply_graph_action(action, ctx);
+        }
+    }
+
+    /// 绘制仓库文件目录树面板
+    ///
+    /// # 参数
+    /// - `ui`：文件面板内容区
+    /// - `ctx`：egui 上下文
+    fn files_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        if self.session.is_none() {
+            return;
+        }
+        let mut actions: Vec<TreeAction> = Vec::new();
+        self.files_panel_header(ui, &mut actions);
+
+        let mut status_map: HashMap<&str, &repo::ScmChange> = HashMap::new();
+        let mut dirty_dirs: HashSet<String> = HashSet::new();
+        if let Some(session) = &self.session {
+            for scm in &session.status {
+                status_map.insert(scm.path.as_str(), scm);
+                let mut parent = scm.path.rsplit_once('/').map(|(dir, _)| dir);
+                while let Some(dir) = parent {
+                    dirty_dirs.insert(dir.to_string());
+                    parent = dir.rsplit_once('/').map(|(up, _)| up);
+                }
+            }
+        }
+
+        let rows = self.file_tree.visible_rows();
+        if rows.is_empty() {
+            let text = if self.file_tree.filter().trim().is_empty() {
+                "没有可显示的文件（可能均被 .gitignore 忽略）"
+            } else {
+                "没有匹配筛选条件的文件"
+            };
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(text).size(12.0).color(theme::FG_MUTED));
+            });
+        } else {
+            let selected = self.file_selected.as_deref();
+            let filter_mode = !self.file_tree.filter().trim().is_empty();
+            let height = ui.available_height().max(40.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ScrollArea::vertical()
+                        .id_salt(("files_tree_scroll", self.ui_key))
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 22.0, rows.len(), |ui, range| {
+                            for row in &rows[range] {
+                                let scm = if row.is_dir {
+                                    None
+                                } else {
+                                    status_map.get(row.path.as_str()).copied()
+                                };
+                                let response = paint_tree_row(
+                                    ui,
+                                    row,
+                                    selected == Some(row.path.as_str()),
+                                    filter_mode,
+                                    scm,
+                                    dirty_dirs.contains(&row.path),
+                                );
+                                tree_row_interactions(response, row, scm, &mut actions);
+                            }
+                        });
+                },
+            );
+        }
+        for action in actions {
+            self.apply_tree_action(action, ctx);
+        }
+    }
+
+    /// 绘制文件树顶部的路径筛选框与展开收起按钮
+    ///
+    /// # 参数
+    /// - `ui`：面板内容区
+    /// - `actions`：收集展开与收起动作
+    fn files_panel_header(&mut self, ui: &mut Ui, actions: &mut Vec<TreeAction>) {
+        let mut filter = self.file_tree.filter().to_string();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let width = (ui.available_width() - 86.0).max(60.0);
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut filter)
+                    .hint_text("筛选文件路径…")
+                    .desired_width(width),
+            );
+            if response.changed() {
+                self.file_tree.set_filter(&filter);
+            }
+            if ui.small_button("展开").on_hover_text("展开全部目录").clicked() {
+                actions.push(TreeAction::ExpandAll);
+            }
+            if ui.small_button("收起").on_hover_text("收起全部目录").clicked() {
+                actions.push(TreeAction::CollapseAll);
+            }
+        });
+        ui.add_space(3.0);
+    }
+
+    /// 执行文件树收集到的界面动作
+    ///
+    /// # 参数
+    /// - `action`：文件树动作
+    /// - `ctx`：egui 上下文
+    fn apply_tree_action(&mut self, action: TreeAction, ctx: &egui::Context) {
+        match action {
+            TreeAction::ToggleDir(path) => self.file_tree.toggle_dir(&path),
+            TreeAction::ExpandAll => self.file_tree.expand_all(),
+            TreeAction::CollapseAll => self.file_tree.collapse_all(),
+            TreeAction::CopyPath(path) => {
+                ctx.copy_text(path.clone());
+                self.set_toast(format!("已复制相对路径 {path}"), false);
+            }
+            TreeAction::Select(path) => self.file_selected = Some(path),
+            TreeAction::ShowDiff(path) => self.open_worktree_diff(&path),
+            TreeAction::OpenViewer(path) => self.open_file_viewer(&path),
+            TreeAction::OpenExternal(path) => self.open_tree_fs(&path, false),
+            TreeAction::Reveal(path) => self.open_tree_fs(&path, true),
+            TreeAction::Detail(detail) => self.apply_detail_actions(vec![detail], ctx),
+        }
+    }
+
+    /// 打开某个未提交文件在更改详情面板中的差异标签
+    ///
+    /// # 参数
+    /// - `path`：相对仓库根目录的文件路径
+    fn open_worktree_diff(&mut self, path: &str) {
+        self.compare = None;
+        self.selected = Some(UNCOMMITTED.to_string());
+        self.details_key = None;
+        self.refresh_details();
+        self.show_details = true;
+        if let Some(details) = &self.details {
+            let paths: Vec<String> = details
+                .file_changes
+                .iter()
+                .map(|change| repo::display_path(change).to_string())
+                .collect();
+            if let Some(index) = paths.iter().position(|item| item == path) {
+                open_detail_tab(&mut self.tabs, &mut self.selected_file, &paths, index);
+                self.reveal_tab = true;
+            }
+        }
+        self.save_config();
+    }
+
+    /// 在独立查看小窗中打开一个仓库文件
+    ///
+    /// # 参数
+    /// - `path`：相对仓库根目录的文件路径
+    ///
+    /// # 说明
+    /// 已有未保存修改的查看窗口不会被其它文件覆盖，先提示用户处理
+    fn open_file_viewer(&mut self, path: &str) {
+        if let Some(current) = &self.file_viewer {
+            if current.path == path {
+                return;
+            }
+            if current.dirty() {
+                self.set_toast(
+                    "当前查看的文件有未保存修改，请先保存或放弃后再打开其它文件".to_string(),
+                    true,
+                );
+                return;
+            }
+        }
+        let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
+            return;
+        };
+        match FileEditor::load(&root, path) {
+            Ok(editor) => self.file_viewer = Some(editor),
+            Err(message) => self.set_toast(message, true),
+        }
+    }
+
+    /// 用系统默认程序打开文件或在文件管理器中定位
+    ///
+    /// # 参数
+    /// - `path`：相对仓库根目录的路径
+    /// - `reveal`：true 时在文件管理器中选中该项，false 时用默认程序打开
+    fn open_tree_fs(&mut self, path: &str, reveal: bool) {
+        let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
+            return;
+        };
+        let full = root.join(path);
+        let result = if reveal {
+            reveal_in_explorer(&full)
+        } else {
+            open_with_system(&full)
+        };
+        if let Err(message) = result {
+            self.set_toast(message, true);
+        }
+    }
+
+    /// 绘制从文件树打开的文件查看与编辑小窗
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_file_viewer(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = self.file_viewer.as_ref() else { return };
+        if self.session.is_none() {
+            self.file_viewer = None;
+            return;
+        }
+        let idle = self.busy.is_none();
+        let title = format!("文件：{}", viewer.path);
+        let mut open = true;
+        let mut cmd: Option<ViewerCmd> = None;
+        egui::Window::new(title)
+            .id(Id::new(("ggs_file_viewer", self.ui_key)))
+            .open(&mut open)
+            .default_size([780.0, 560.0])
+            .show(ctx, |ui| {
+                if let Some(editor) = self.file_viewer.as_mut() {
+                    cmd = file_viewer_body(ui, editor, self.ui_key, idle);
+                }
+            });
+        match cmd {
+            Some(ViewerCmd::Save) => self.save_file_viewer(),
+            Some(ViewerCmd::DiscardClose) => self.file_viewer = None,
+            None if !open => {
+                if self.file_viewer.as_ref().map(|e| e.dirty()).unwrap_or(false) {
+                    self.set_toast(
+                        "文件有未保存修改：请先保存，或点击窗口上方「放弃并关闭」".to_string(),
+                        true,
+                    );
+                } else {
+                    self.file_viewer = None;
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// 保存文件查看小窗中的编辑内容并刷新仓库状态
+    fn save_file_viewer(&mut self) {
+        let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
+            return;
+        };
+        let saved = self
+            .file_viewer
+            .as_mut()
+            .map(|editor| (editor.path.clone(), editor.save(&root)));
+        if let Some((path, result)) = saved {
+            match result {
+                Ok(()) => {
+                    self.reload_repo();
+                    self.set_toast(format!("已保存 {path}"), false);
+                }
+                Err(message) => self.set_toast(message, true),
+            }
         }
     }
 
@@ -6984,6 +7358,7 @@ impl GitGraphApp {
             next_key: 1,
             recent: config.as_ref().map(|c| c.recent.clone()).unwrap_or_default(),
             show_details: config.as_ref().map(|c| c.show_details).unwrap_or(true),
+            show_files: config.as_ref().map(|c| c.show_files).unwrap_or(true),
             side_by_side: config.as_ref().map(|c| c.side_by_side).unwrap_or(false),
             ssh_key: config.as_ref().and_then(|c| c.ssh_key.clone()),
             about: false,
@@ -7024,6 +7399,7 @@ impl GitGraphApp {
             key,
             self.recent.clone(),
             self.show_details,
+            self.show_files,
             self.side_by_side,
             self.ssh_key.clone(),
             self.dock_layout.clone(),
@@ -7038,6 +7414,7 @@ impl GitGraphApp {
         let recent = self.recent.clone();
         let ssh_key = self.ssh_key.clone();
         let show_details = self.show_details;
+        let show_files = self.show_files;
         let side_by_side = self.side_by_side;
         let about = self.about;
         let dock_layout = self.dock_layout.clone();
@@ -7045,6 +7422,7 @@ impl GitGraphApp {
             workspace.recent = recent;
             workspace.ssh_key = ssh_key;
             workspace.show_details = show_details;
+            workspace.show_files = show_files;
             workspace.side_by_side = side_by_side;
             workspace.about = about;
             workspace.dock_layout = dock_layout;
@@ -7061,16 +7439,18 @@ impl GitGraphApp {
                 workspace.recent.clone(),
                 workspace.ssh_key.clone(),
                 workspace.show_details,
+                workspace.show_files,
                 workspace.side_by_side,
                 workspace.about,
                 workspace.dock_layout.clone(),
             )
         });
-        if let Some((recent, ssh_key, show_details, side_by_side, about, dock_layout)) = snapshot
+        if let Some((recent, ssh_key, show_details, show_files, side_by_side, about, dock_layout)) = snapshot
         {
             self.recent = recent;
             self.ssh_key = ssh_key;
             self.show_details = show_details;
+            self.show_files = show_files;
             self.side_by_side = side_by_side;
             self.about = about;
             self.dock_layout = dock_layout;
@@ -9117,6 +9497,386 @@ fn resp_context_file(
 /// - `kind`：改动类型字符
 ///
 /// # 返回值
+/// 处理文件树一行上的点击、双击、悬停与右键事件
+///
+/// # 参数
+/// - `response`：该行交互响应
+/// - `row`：该行对应的树条目
+/// - `scm`：该文件的工作区改动状态，目录或未改动文件为 None
+/// - `actions`：收集用户动作
+fn tree_row_interactions(
+    response: egui::Response,
+    row: &TreeRow,
+    scm: Option<&repo::ScmChange>,
+    actions: &mut Vec<TreeAction>,
+) {
+    let path = row.path.clone();
+    let tip = if row.is_dir {
+        format!("{path}\n单击展开或收起目录")
+    } else {
+        format!("{path}\n单击选中（有未提交更改时同时查看差异），双击打开内容编辑")
+    };
+    let response = response.on_hover_text(tip);
+    if response.clicked() {
+        actions.push(TreeAction::Select(path.clone()));
+        if row.is_dir {
+            actions.push(TreeAction::ToggleDir(path.clone()));
+        } else if scm.is_some() {
+            actions.push(TreeAction::ShowDiff(path.clone()));
+        }
+    }
+    if response.double_clicked() && !row.is_dir {
+        actions.push(TreeAction::OpenViewer(path.clone()));
+    }
+    tree_context_menu(&response, row, scm, actions);
+}
+
+/// 绘制文件树节点上的右键菜单
+///
+/// # 参数
+/// - `response`：该行交互响应
+/// - `row`：该行对应的树条目
+/// - `scm`：该文件的工作区改动状态
+/// - `actions`：收集用户动作
+fn tree_context_menu(
+    response: &egui::Response,
+    row: &TreeRow,
+    scm: Option<&repo::ScmChange>,
+    actions: &mut Vec<TreeAction>,
+) {
+    response.context_menu(|ui| {
+        ui.set_min_width(180.0);
+        let path = row.path.clone();
+        if !row.is_dir {
+            if ui.button("打开 / 编辑内容").clicked() {
+                actions.push(TreeAction::OpenViewer(path.clone()));
+                ui.close();
+            }
+            if scm.is_some() && ui.button("查看未提交差异").clicked() {
+                actions.push(TreeAction::ShowDiff(path.clone()));
+                ui.close();
+            }
+        }
+        let open_label = if row.is_dir {
+            "在资源管理器中打开"
+        } else {
+            "用默认程序打开"
+        };
+        if ui.button(open_label).clicked() {
+            actions.push(TreeAction::OpenExternal(path.clone()));
+            ui.close();
+        }
+        if !row.is_dir && ui.button("在资源管理器中显示").clicked() {
+            actions.push(TreeAction::Reveal(path.clone()));
+            ui.close();
+        }
+        if ui.button("复制相对路径").clicked() {
+            actions.push(TreeAction::CopyPath(path.clone()));
+            ui.close();
+        }
+        if let Some(scm) = scm {
+            ui.separator();
+            let mut detail_acts = Vec::new();
+            file_context_items(ui, &mut detail_acts, scm, &path);
+            for detail in detail_acts {
+                actions.push(TreeAction::Detail(detail));
+            }
+        }
+    });
+}
+
+/// 工作区改动状态对应的徽标颜色与字母
+///
+/// # 参数
+/// - `scm`：工作区状态条目
+///
+/// # 返回值
+/// 徽标颜色与字母
+fn scm_badge(scm: &repo::ScmChange) -> (Color32, &'static str) {
+    if scm.untracked {
+        return (theme::GREEN, "U");
+    }
+    let kind = if scm.conflicted {
+        '!'
+    } else {
+        match scm.unstaged.or(scm.staged) {
+            Some("added") => 'A',
+            Some("deleted") => 'D',
+            Some("renamed") => 'R',
+            _ => 'M',
+        }
+    };
+    change_badge(kind)
+}
+
+/// 绘制文件树的一行背景、图标、名称与状态徽标
+///
+/// # 参数
+/// - `ui`：文件树面板界面
+/// - `row`：可见行数据
+/// - `selected`：是否为当前选中行
+/// - `filter_mode`：是否处于筛选模式，该模式下附带目录提示
+/// - `scm`：文件改动状态
+/// - `dir_dirty`：目录下是否含有未提交更改
+///
+/// # 返回值
+/// 该行的交互响应
+fn paint_tree_row(
+    ui: &mut Ui,
+    row: &TreeRow,
+    selected: bool,
+    filter_mode: bool,
+    scm: Option<&repo::ScmChange>,
+    dir_dirty: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, CornerRadius::same(3), theme::BG_SELECTED);
+    } else if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(3), theme::BG_HOVER);
+    }
+
+    let indent = (row.depth as f32) * 14.0;
+    let base_x = rect.left() + 4.0 + indent;
+    let cy = rect.center().y;
+    if row.is_dir {
+        paint_expand_arrow(&painter, Pos2::new(base_x + 6.0, cy), row.expanded);
+        paint_folder_icon(&painter, Pos2::new(base_x + 13.0, cy - 6.5));
+    } else {
+        paint_doc_icon(&painter, Pos2::new(base_x + 14.0, cy - 6.5));
+    }
+
+    let text_x = base_x + 29.0;
+    let reserve_right = if scm.is_some() || dir_dirty { 22.0 } else { 6.0 };
+    let max_name = (rect.right() - reserve_right - text_x).max(16.0);
+    let text_color = if selected { Color32::WHITE } else { theme::FG_PRIMARY };
+    let font = FontId::new(12.0, FontFamily::Proportional);
+    let name_galley = fit_text(painter, &row.name, font, text_color, max_name);
+    let name_w = name_galley.size().x;
+    painter.galley(Pos2::new(text_x, cy - name_galley.size().y * 0.5), name_galley, text_color);
+
+    if filter_mode && !row.detail.is_empty() {
+        let detail_x = text_x + name_w + 6.0;
+        let detail_w = (rect.right() - reserve_right - detail_x).max(0.0);
+        if detail_w > 24.0 {
+            let galley = fit_text(
+                painter,
+                &format!("({})", row.detail),
+                FontId::new(11.0, FontFamily::Proportional),
+                theme::FG_MUTED,
+                detail_w,
+            );
+            painter.galley(Pos2::new(detail_x, cy - galley.size().y * 0.5), galley, theme::FG_MUTED);
+        }
+    }
+
+    if let Some(scm) = scm {
+        let (color, letter) = scm_badge(scm);
+        painter.text(
+            Pos2::new(rect.right() - 9.0, cy),
+            Align2::RIGHT_CENTER,
+            letter,
+            FontId::new(11.0, FontFamily::Monospace),
+            color,
+        );
+    } else if row.is_dir && dir_dirty {
+        painter.circle_filled(Pos2::new(rect.right() - 11.0, cy), 3.0, theme::YELLOW);
+    }
+    response
+}
+
+/// 绘制目录展开或收起的三角箭头
+///
+/// # 参数
+/// - `painter`：绘制器
+/// - `center`：三角中心坐标
+/// - `expanded`：true 朝下，false 朝右
+fn paint_expand_arrow(painter: &egui::Painter, center: Pos2, expanded: bool) {
+    let offsets: [(f32, f32); 3] = if expanded {
+        [(-3.6, -1.8), (3.6, -1.8), (0.0, 2.8)]
+    } else {
+        [(-1.8, -3.6), (2.8, 0.0), (-1.8, 3.6)]
+    };
+    let points = offsets
+        .iter()
+        .map(|(x, y)| Pos2::new(center.x + x, center.y + y))
+        .collect();
+    painter.add(egui::Shape::convex_polygon(
+        points,
+        theme::FG_SECONDARY,
+        Stroke::NONE,
+    ));
+}
+
+/// 绘制小型文件夹图标
+///
+/// # 参数
+/// - `painter`：绘制器
+/// - `origin`：图标左上角坐标
+fn paint_folder_icon(painter: &egui::Painter, origin: Pos2) {
+    let color = Color32::from_rgb(0xc2, 0xa6, 0x6a);
+    painter.rect_filled(
+        Rect::from_min_size(origin + Vec2::new(0.0, 0.5), Vec2::new(5.5, 3.0)),
+        CornerRadius::same(1),
+        color,
+    );
+    painter.rect_filled(
+        Rect::from_min_size(origin + Vec2::new(0.0, 2.5), Vec2::new(13.0, 9.5)),
+        CornerRadius::same(2),
+        color,
+    );
+}
+
+/// 绘制小型文件轮廓图标
+///
+/// # 参数
+/// - `painter`：绘制器
+/// - `origin`：图标左上角坐标
+fn paint_doc_icon(painter: &egui::Painter, origin: Pos2) {
+    painter.rect_stroke(
+        Rect::from_min_size(origin + Vec2::new(0.5, 0.0), Vec2::new(11.0, 13.0)),
+        CornerRadius::same(1),
+        Stroke::new(1.0, theme::FG_MUTED),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// 绘制文件查看小窗的工具行与文本编辑区
+///
+/// # 参数
+/// - `ui`：窗口内容区界面
+/// - `editor`：文本编辑缓冲
+/// - `ui_key`：所属工作区编号，用于隔离滚动区标识
+/// - `idle`：当前是否没有后台任务在执行
+///
+/// # 返回值
+/// 本帧触发的保存或放弃关闭命令
+fn file_viewer_body(
+    ui: &mut Ui,
+    editor: &mut FileEditor,
+    ui_key: u64,
+    idle: bool,
+) -> Option<ViewerCmd> {
+    let dirty = editor.dirty();
+    let shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+    let mut cmd = if shortcut && dirty && idle {
+        Some(ViewerCmd::Save)
+    } else {
+        None
+    };
+    ui.horizontal(|ui| {
+        if ui.add_enabled(idle && dirty, egui::Button::new("保存")).clicked() {
+            cmd = Some(ViewerCmd::Save);
+        }
+        if dirty {
+            ui.label(RichText::new("● 未保存修改").size(11.5).color(theme::YELLOW));
+            if ui.button("放弃并关闭").clicked() {
+                cmd = Some(ViewerCmd::DiscardClose);
+            }
+        } else {
+            ui.label(
+                RichText::new("UTF-8 文本 · 保留原换行风格")
+                    .size(11.5)
+                    .color(theme::FG_MUTED),
+            );
+        }
+        if let Some(error) = &editor.error {
+            ui.label(RichText::new(error).size(11.5).color(theme::RED));
+        }
+    });
+    let path = editor.path.clone();
+    let focus = std::mem::take(&mut editor.focus_pending);
+    ScrollArea::vertical()
+        .id_salt(("file_viewer_scroll", ui_key, path))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut editor.text)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(24),
+            );
+            if focus {
+                response.request_focus();
+            }
+        });
+    cmd
+}
+
+/// 启动外部程序后立即返回，不等待外部窗口退出也不占用管道
+///
+/// # 参数
+/// - `command`：待启动命令
+/// - `label`：失败提示中的操作名称
+///
+/// # 返回值
+/// 启动成功返回 Ok，无法创建进程时返回中文错误
+fn spawn_detached(command: &mut Command, label: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("{label} 失败：{e}"))
+}
+
+/// 用系统默认关联程序打开文件或目录
+///
+/// # 参数
+/// - `path`：目标绝对路径
+///
+/// # 返回值
+/// 启动成功返回 Ok
+fn open_with_system(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("rundll32");
+        cmd.arg("url.dll,FileProtocolHandler").arg(path);
+        spawn_detached(&mut cmd, "打开文件")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        spawn_detached(Command::new("open").arg(path), "打开文件")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        spawn_detached(Command::new("xdg-open").arg(path), "打开文件")
+    }
+}
+
+/// 在系统文件管理器中选中并显示指定文件
+///
+/// # 参数
+/// - `path`：文件绝对路径
+///
+/// # 返回值
+/// 启动成功返回 Ok
+fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("explorer");
+        cmd.arg(format!("/select,{}", path.display()));
+        spawn_detached(&mut cmd, "在资源管理器中显示")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        spawn_detached(Command::new("open").arg("-R").arg(path), "在访达中显示")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        spawn_detached(Command::new("xdg-open").arg(dir), "打开所在目录")
+    }
+}
+
 /// 颜色与字母
 fn change_badge(kind: char) -> (Color32, &'static str) {
     match kind {
@@ -10371,7 +11131,7 @@ mod tests {
         repo::git(&dir, &["commit", "-q", "-m", "init"]).unwrap();
 
         let ctx = egui::Context::default();
-        let mut workspace = Workspace::from_shared(1, Vec::new(), true, false, None, None);
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
         workspace.open_repo(&dir, &ctx, false);
         assert!(workspace.session.is_some());
         assert!(workspace.details.is_some());
@@ -11067,7 +11827,7 @@ mod tests {
         let _cfg = TestConfigDirGuard::new("editor");
 
         let ctx = egui::Context::default();
-        let mut workspace = Workspace::from_shared(0, Vec::new(), true, false, None, None);
+        let mut workspace = Workspace::from_shared(0, Vec::new(), true, true, false, None, None);
         workspace.open_repo(&dir, &ctx, false);
         assert!(workspace.session.is_some());
 
@@ -11391,6 +12151,133 @@ mod tests {
         assert_eq!(lines, vec!["main work", "side work", "base"]);
         assert!(dir.join("main.txt").exists());
         assert!(dir.join("side.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证文件树遵守忽略规则并联动差异标签与独立查看窗口
+    #[test]
+    fn file_tree_lists_worktree_and_opens_diff_and_viewer() {
+        let dir = test_repo("files_tree");
+        let git = |args: &[&str]| repo::git(&dir, args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("README.md"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("target/out.txt"), "ignored\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "note\n").unwrap();
+        std::fs::write(dir.join("README.md"), "one\ntwo\n").unwrap();
+
+        let _cfg = TestConfigDirGuard::new("file_tree");
+        let ctx = egui::Context::default();
+        let mut workspace =
+            Workspace::from_shared(0, Vec::new(), true, true, false, None, None);
+        workspace.open_repo(&dir, &ctx, false);
+        assert!(workspace.session.is_some());
+
+        workspace.file_tree.expand_all();
+        let paths: Vec<&str> = workspace
+            .file_tree
+            .visible_rows()
+            .iter()
+            .map(|row| row.path.as_str())
+            .collect();
+        assert!(paths.contains(&"src/main.rs"), "{paths:?}");
+        assert!(paths.contains(&"README.md"));
+        assert!(paths.contains(&"notes.txt"));
+        assert!(paths.contains(&".gitignore"));
+        assert!(!paths.iter().any(|p| p.starts_with("target/") || p.starts_with(".git/")));
+
+        // 点击有改动的文件后跳到更改详情并打开对应标签
+        workspace.open_worktree_diff("README.md");
+        assert!(workspace.show_details);
+        assert_eq!(workspace.selected.as_deref(), Some(UNCOMMITTED));
+        assert_eq!(workspace.details.as_ref().map(|d| d.hash.as_str()), Some(UNCOMMITTED));
+        let active = workspace.selected_file.expect("应选中 README 标签");
+        assert_eq!(
+            workspace.details.as_ref().unwrap().file_changes[active].new_path,
+            "README.md"
+        );
+        assert!(workspace.tabs.iter().any(|tab| tab.index == active));
+
+        // 独立查看小窗保护未保存修改，保存后写回磁盘并保留 CRLF 风格
+        std::fs::write(dir.join("src/main.rs"), b"fn main() {\r\n}\r\n").unwrap();
+        workspace.open_file_viewer("src/main.rs");
+        assert_eq!(workspace.file_viewer.as_ref().map(|e| e.path.as_str()), Some("src/main.rs"));
+        assert!(workspace.file_viewer.as_ref().unwrap().crlf);
+        workspace.file_viewer.as_mut().unwrap().text.push_str("fn two() {}\n");
+        workspace.open_file_viewer("notes.txt");
+        assert_eq!(workspace.file_viewer.as_ref().map(|e| e.path.as_str()), Some("src/main.rs"));
+        workspace.save_file_viewer();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/main.rs")).unwrap().replace("\r\n", "\n"),
+            "fn main() {\n}\nfn two() {}\n"
+        );
+        let raw = std::fs::read(dir.join("src/main.rs")).unwrap();
+        assert!(raw.windows(2).any(|w| w == b"\r\n"));
+        assert!(!workspace.file_viewer.as_ref().unwrap().dirty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证缺少文件面板的已保存布局自动补齐，且显示开关与小窗绘制整帧无异常
+    #[test]
+    fn files_panel_docks_with_saved_layout_and_toggles_in_frames() {
+        let dir = test_repo("files_dock");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "a\n").unwrap();
+        repo::git(&dir, &["add", "."]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "init"]).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "a2\n").unwrap();
+
+        let _cfg = TestConfigDirGuard::new("files_dock");
+        let mut saved_layout = dock::DockLayout::default_for(Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(1600.0, 900.0),
+        ));
+        assert!(saved_layout.detach_panel(dock::PanelId::Files));
+        let config = Config {
+            show_details: true,
+            show_files: true,
+            dock_layout: Some(saved_layout),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut app = GitGraphApp::from_config(Some(config));
+        app.open_repo_tab(&dir, &ctx, false);
+
+        let run_frame = |app: &mut GitGraphApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.show_chrome(ui));
+            output.textures_delta.clear();
+        };
+        run_frame(&mut app);
+        let workspace = &app.workspaces[app.active];
+        assert!(workspace.dock_layout.as_ref().unwrap().contains(dock::PanelId::Files));
+
+        // 隐藏再显示文件树面板，整帧绘制均正常；帧末 collect_shared 把开关同步到顶层共享偏好
+        app.workspaces[app.active].apply_bar_action(BarAction::ToggleFiles, &ctx);
+        app.collect_shared(app.active);
+        assert!(!app.show_files);
+        run_frame(&mut app);
+        assert!(!app.workspaces[app.active].show_files);
+        app.workspaces[app.active].apply_bar_action(BarAction::ToggleFiles, &ctx);
+        app.collect_shared(app.active);
+        assert!(app.show_files);
+        run_frame(&mut app);
+        assert!(app.workspaces[app.active].show_files);
+
+        // 打开文件查看小窗后连同停靠面板一起绘制
+        app.workspaces[app.active].open_file_viewer("src/a.txt");
+        assert!(app.workspaces[app.active].file_viewer.is_some());
+        run_frame(&mut app);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

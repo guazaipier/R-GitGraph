@@ -5,6 +5,7 @@ mod conflict;
 mod creds;
 mod diff;
 mod dock;
+mod file_tree;
 mod format;
 mod graph_layout;
 mod graph_view;

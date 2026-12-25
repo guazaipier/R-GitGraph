@@ -22,11 +22,13 @@ const EDGE_RATIO: f32 = 0.28;
 /// 边缘停靠判定带的最小像素宽度
 const EDGE_MIN: f32 = 46.0;
 
-/// 工作区内的三个面板视图
+/// 工作区内的可停靠面板视图
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PanelId {
     /// 左侧仓库与分支面板
     Sidebar,
+    /// 仓库文件树目录面板
+    Files,
     /// 中间提交图面板
     Graph,
     /// 右侧更改与详情面板
@@ -41,6 +43,7 @@ impl PanelId {
     pub fn title(self) -> &'static str {
         match self {
             PanelId::Sidebar => "仓库",
+            PanelId::Files => "文件",
             PanelId::Graph => "提交图",
             PanelId::Details => "更改",
         }
@@ -52,7 +55,7 @@ impl PanelId {
     /// 与各面板原有配色一致的主题色
     pub fn fill(self) -> Color32 {
         match self {
-            PanelId::Sidebar => theme::BG_PANEL_ALT,
+            PanelId::Sidebar | PanelId::Files => theme::BG_PANEL_ALT,
             PanelId::Graph | PanelId::Details => theme::BG_PANEL,
         }
     }
@@ -64,6 +67,7 @@ impl PanelId {
     fn min_size(self) -> Vec2 {
         match self {
             PanelId::Sidebar => Vec2::new(170.0, 140.0),
+            PanelId::Files => Vec2::new(180.0, 160.0),
             PanelId::Graph => Vec2::new(260.0, 160.0),
             PanelId::Details => Vec2::new(300.0, 160.0),
         }
@@ -75,7 +79,7 @@ impl PanelId {
     /// 左、上、右、下统一使用该内边距
     fn content_inset(self) -> f32 {
         match self {
-            PanelId::Sidebar => 8.0,
+            PanelId::Sidebar | PanelId::Files => 8.0,
             _ => 0.0,
         }
     }
@@ -169,7 +173,7 @@ pub struct DockLayout {
 }
 
 impl DockLayout {
-    /// 按内容区生成默认布局：仓库、提交图与更改三栏并排
+    /// 按内容区生成默认布局：仓库、文件、提交图与更改四栏并排
     ///
     /// # 参数
     /// - `area`：工作区内容区
@@ -178,25 +182,79 @@ impl DockLayout {
     /// 默认停靠布局
     pub fn default_for(area: Rect) -> DockLayout {
         let width = area.width().max(1.0);
-        let usable = (width - GAP).max(1.0);
-        let side = 236.0_f32.min(width * 0.28);
-        let second = (usable - side).max(1.0);
-        let inner = (second - GAP).max(1.0);
-        let detail = 460.0_f32.min(inner * 0.5);
-        let graph = (inner - detail).max(1.0);
+        let root_usable = (width - GAP).max(1.0);
+        let side = 210.0_f32.min(root_usable * 0.25);
+        let tail = (root_usable - side).max(1.0);
+        let mid_usable = (tail - GAP).max(1.0);
+        let files = 230.0_f32.min(mid_usable * 0.35);
+        let rest = (mid_usable - files).max(1.0);
+        let rest_usable = (rest - GAP).max(1.0);
+        let detail = 430.0_f32.min(rest_usable * 0.48);
+        let graph = (rest_usable - detail).max(1.0);
         DockLayout {
             root: DockNode::Split {
                 axis: SplitAxis::Horizontal,
-                ratio: (side / usable).clamp(0.05, 0.6),
+                ratio: (side / root_usable).clamp(0.05, 0.6),
                 first: Box::new(DockNode::Group(DockGroup::single(PanelId::Sidebar))),
                 second: Box::new(DockNode::Split {
                     axis: SplitAxis::Horizontal,
-                    ratio: (graph / inner).clamp(0.05, 0.95),
-                    first: Box::new(DockNode::Group(DockGroup::single(PanelId::Graph))),
-                    second: Box::new(DockNode::Group(DockGroup::single(PanelId::Details))),
+                    ratio: (files / mid_usable).clamp(0.05, 0.95),
+                    first: Box::new(DockNode::Group(DockGroup::single(PanelId::Files))),
+                    second: Box::new(DockNode::Split {
+                        axis: SplitAxis::Horizontal,
+                        ratio: (graph / rest_usable).clamp(0.05, 0.95),
+                        first: Box::new(DockNode::Group(DockGroup::single(PanelId::Graph))),
+                        second: Box::new(DockNode::Group(DockGroup::single(PanelId::Details))),
+                    }),
                 }),
             },
         }
+    }
+
+    /// 确保指定面板存在于停靠树中，缺失时作为独立组放到参考面板右侧
+    ///
+    /// # 参数
+    /// - `view`：要补入的面板
+    /// - `anchor`：参考面板，补入的面板放在它右侧
+    ///
+    /// # 返回值
+    /// 本次发生了补入返回 true，原本已存在返回 false
+    pub fn ensure_view(&mut self, view: PanelId, anchor: PanelId) -> bool {
+        if view == anchor || group_path(&self.root, view).is_some() {
+            return false;
+        }
+        if split_view(self, view, anchor, DockSide::Right) {
+            return true;
+        }
+        // 参考面板也不在树中时，拆分到第一个现存标签组的右侧
+        let Some(rep) = first_tab(&self.root) else {
+            return false;
+        };
+        split_view(self, view, rep, DockSide::Right)
+    }
+
+    /// 停靠树中是否包含指定面板
+    ///
+    /// # 参数
+    /// - `view`：目标面板
+    ///
+    /// # 返回值
+    /// 找到所属标签组时返回 true
+    #[cfg(test)]
+    pub fn contains(&self, view: PanelId) -> bool {
+        group_path(&self.root, view).is_some()
+    }
+
+    /// 测试辅助：从停靠树中摘除一个面板
+    ///
+    /// # 参数
+    /// - `view`：要摘除的面板
+    ///
+    /// # 返回值
+    /// 摘除成功返回 true
+    #[cfg(test)]
+    pub(crate) fn detach_panel(&mut self, view: PanelId) -> bool {
+        detach_view(self, view)
     }
 }
 
@@ -251,6 +309,22 @@ enum DropZone {
     Merge(usize),
     /// 拆分到目标标签组的某一侧
     Split(DockSide),
+}
+
+/// 取子树中第一个标签的面板标识
+///
+/// # 参数
+/// - `node`：当前节点
+///
+/// # 返回值
+/// 首个标签对应的面板，空标签组或空树为 None
+fn first_tab(node: &DockNode) -> Option<PanelId> {
+    match node {
+        DockNode::Group(group) => group.tabs.first().copied(),
+        DockNode::Split { first, second, .. } => {
+            first_tab(first).or_else(|| first_tab(second))
+        }
+    }
 }
 
 /// 递归查找包含指定面板的标签组路径
@@ -1313,10 +1387,10 @@ mod tests {
         run_frame(&ctx, &mut input, &mut layout, &mut drag, &mut content);
         let geometry = compute(&layout, layout_area(), &visible);
         let side = geometry.groups[0].rect.width();
-        let graph = geometry.groups[1].rect.width();
-        // 分隔条右移后，左侧面板变宽、右侧面板相应变窄
-        assert!(side > 236.0, "左侧面板应变宽，实际 {side}");
-        assert!(graph < 700.0, "右侧面板应变窄，实际 {graph}");
+        let files = geometry.groups[1].rect.width();
+        // 分隔条右移后，左侧面板变宽、右侧相邻文件面板相应变窄
+        assert!(side > 210.0, "左侧面板应变宽，实际 {side}");
+        assert!(files < 230.0, "文件面板应变窄，实际 {files}");
     }
 
     /// 用无头指针事件拖动标签到另一个标签组，验证并入标签页
@@ -1328,12 +1402,22 @@ mod tests {
         let visible = |_view: PanelId| true;
         let mut content = |_ui: &mut Ui, _view: PanelId| {};
         let geometry = compute(&layout, layout_area(), &visible);
-        // 标签位于面板标题栏内，取第一个标签的中心
+        // 标签位于面板标题栏内，按当前激活面板找到标签所在组
+        let details_group = geometry
+            .groups
+            .iter()
+            .find(|group| group.active == PanelId::Details)
+            .expect("默认布局应包含更改面板");
         let details_tab = Pos2::new(
-            geometry.groups[2].rect.left() + 20.0,
-            geometry.groups[2].rect.top() + 13.0,
+            details_group.rect.left() + 20.0,
+            details_group.rect.top() + 13.0,
         );
-        let graph_tab = geometry.groups[1].rect;
+        let graph_tab = geometry
+            .groups
+            .iter()
+            .find(|group| group.active == PanelId::Graph)
+            .expect("默认布局应包含提交图面板")
+            .rect;
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
             ..Default::default()
@@ -1367,7 +1451,7 @@ mod tests {
         });
         run_frame(&ctx, &mut input, &mut layout, &mut drag, &mut content);
         let geometry = compute(&layout, layout_area(), &visible);
-        assert_eq!(geometry.groups.len(), 2);
+        assert_eq!(geometry.groups.len(), 3);
         let group = geometry
             .groups
             .iter()
@@ -1386,12 +1470,20 @@ mod tests {
         let visible = |_view: PanelId| true;
         let mut content = |_ui: &mut Ui, _view: PanelId| {};
         let geometry = compute(&layout, layout_area(), &visible);
-        let details_tab = Pos2::new(
-            geometry.groups[2].rect.left() + 20.0,
-            geometry.groups[2].rect.top() + 13.0,
-        );
+        let details_rect = geometry
+            .groups
+            .iter()
+            .find(|group| group.active == PanelId::Details)
+            .expect("默认布局应包含更改面板")
+            .rect;
+        let details_tab = Pos2::new(details_rect.left() + 20.0, details_rect.top() + 13.0);
         // 提交图面板的左边缘
-        let graph_rect = geometry.groups[1].rect;
+        let graph_rect = geometry
+            .groups
+            .iter()
+            .find(|group| group.active == PanelId::Graph)
+            .expect("默认布局应包含提交图面板")
+            .rect;
         let edge = Pos2::new(graph_rect.left() + 6.0, graph_rect.center().y);
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
@@ -1421,8 +1513,8 @@ mod tests {
         });
         run_frame(&ctx, &mut input, &mut layout, &mut drag, &mut content);
         let geometry = compute(&layout, layout_area(), &visible);
-        // 仍是三个标签组，但“更改”已独立并排在“提交图”左侧
-        assert_eq!(geometry.groups.len(), 3);
+        // 仍是四个标签组，但“更改”已独立并排在“提交图”左侧
+        assert_eq!(geometry.groups.len(), 4);
         let details = geometry
             .groups
             .iter()
@@ -1450,7 +1542,7 @@ mod tests {
         let text = serde_json::to_string(&layout).expect("停靠布局应可序列化");
         let restored: DockLayout = serde_json::from_str(&text).expect("停靠布局应可反序列化");
         let geometry = compute(&restored, layout_area(), &|_view: PanelId| true);
-        assert_eq!(geometry.groups.len(), 2);
+        assert_eq!(geometry.groups.len(), 3);
         let group = geometry
             .groups
             .iter()
@@ -1491,34 +1583,81 @@ mod tests {
         true
     }
 
+    /// 默认布局按仓库、文件、提交图、更改四栏无缝排布
     #[test]
-    fn default_layout_tiles_three_columns_without_gaps() {
+    fn default_layout_tiles_four_columns_in_order() {
         let area = area();
         let layout = DockLayout::default_for(area);
         let geometry = compute(&layout, area, &visible_all);
-        assert_eq!(geometry.groups.len(), 3);
+        assert_eq!(geometry.groups.len(), 4);
         let side = geometry.groups[0].rect;
-        let graph = geometry.groups[1].rect;
-        let details = geometry.groups[2].rect;
+        let files = geometry.groups[1].rect;
+        let graph = geometry.groups[2].rect;
+        let details = geometry.groups[3].rect;
         assert!((side.left() - area.left()).abs() < 0.5);
-        assert!((side.right() - graph.left()).abs() <= GAP + 0.5);
+        assert!((side.right() - files.left()).abs() <= GAP + 0.5);
+        assert!((files.right() - graph.left()).abs() <= GAP + 0.5);
         assert!((graph.right() - details.left()).abs() <= GAP + 0.5);
         assert!((details.right() - area.right()).abs() < 0.5);
         assert_eq!(geometry.groups[0].active, PanelId::Sidebar);
-        assert_eq!(geometry.groups[2].active, PanelId::Details);
+        assert_eq!(geometry.groups[1].active, PanelId::Files);
+        assert_eq!(geometry.groups[2].active, PanelId::Graph);
+        assert_eq!(geometry.groups[3].active, PanelId::Details);
     }
 
+    /// 补齐缺失面板时放在参考面板右侧且不覆盖用户已调整的位置
+    #[test]
+    fn ensure_view_adds_missing_panel_next_to_anchor_once() {
+        // 模拟尚未包含文件面板的已保存布局
+        let mut layout = DockLayout::default_for(layout_area());
+        assert!(detach_view(&mut layout, PanelId::Files));
+        assert!(!layout.ensure_view(PanelId::Files, PanelId::Files));
+        assert!(layout.ensure_view(PanelId::Files, PanelId::Sidebar));
+
+        let geometry = compute(&layout, layout_area(), &visible_all);
+        assert_eq!(geometry.groups.len(), 4);
+        let side_index = geometry
+            .groups
+            .iter()
+            .position(|group| group.tabs.contains(&PanelId::Sidebar))
+            .unwrap();
+        let files_index = geometry
+            .groups
+            .iter()
+            .position(|group| group.tabs.contains(&PanelId::Files))
+            .unwrap();
+        assert_eq!(files_index, side_index + 1);
+        // 用户拖动位置后再次同步不应把面板挪回去
+        assert!(merge_view(
+            &mut layout,
+            PanelId::Files,
+            PanelId::Graph,
+            0,
+            &visible_all
+        ));
+        assert!(!layout.ensure_view(PanelId::Files, PanelId::Sidebar));
+    }
+
+    /// 隐藏面板后兄弟面板获得其空间并贴满内容区边缘
     #[test]
     fn hidden_panel_gives_its_space_to_sibling() {
         let area = area();
         let layout = DockLayout::default_for(area);
-        let visible = |view: PanelId| view != PanelId::Details;
-        let geometry = compute(&layout, area, &visible);
-        assert_eq!(geometry.groups.len(), 2);
+        let without_details = |view: PanelId| view != PanelId::Details;
+        let geometry = compute(&layout, area, &without_details);
+        assert_eq!(geometry.groups.len(), 3);
+        assert!((geometry.groups[2].rect.right() - area.right()).abs() < 0.5);
+
+        let without_files = |view: PanelId| view != PanelId::Files;
+        let geometry = compute(&layout, area, &without_files);
+        assert_eq!(geometry.groups.len(), 3);
+        let side = geometry.groups[0].rect;
         let graph = geometry.groups[1].rect;
-        assert!((graph.right() - area.right()).abs() < 0.5);
+        assert_eq!(geometry.groups[1].active, PanelId::Graph);
+        assert!((graph.left() - (side.right() + GAP)).abs() < 0.5);
     }
 
+    /// 分隔条比例计算保证两侧不小于最小尺寸
     #[test]
     fn splitter_drag_resizes_both_sides_and_keeps_minimum() {
         let area = area();
@@ -1539,6 +1678,7 @@ mod tests {
         assert!(side < graph);
     }
 
+    /// 并入其它标签组后被掏空的组从树中移除
     #[test]
     fn merging_tab_moves_view_and_removes_emptied_group() {
         let area = area();
@@ -1551,7 +1691,7 @@ mod tests {
             &visible_all
         ));
         let geometry = compute(&layout, area, &visible_all);
-        assert_eq!(geometry.groups.len(), 2);
+        assert_eq!(geometry.groups.len(), 3);
         let group = geometry
             .groups
             .iter()
@@ -1561,6 +1701,7 @@ mod tests {
         assert_eq!(group.tabs.len(), 2);
     }
 
+    /// 标签拆分到指定侧后形成同宽且等高相邻的新组
     #[test]
     fn splitting_tab_creates_group_on_requested_side() {
         let area = area();
@@ -1572,7 +1713,7 @@ mod tests {
             DockSide::Left
         ));
         let geometry = compute(&layout, area, &visible_all);
-        assert_eq!(geometry.groups.len(), 3);
+        assert_eq!(geometry.groups.len(), 4);
         let details = geometry
             .groups
             .iter()
@@ -1588,6 +1729,7 @@ mod tests {
         assert!((details.rect.width() - graph.rect.width()).abs() < 1.0);
     }
 
+    /// 拖回自身所在组只调整标签顺序不新增分组
     #[test]
     fn dropping_tab_on_own_group_reorders_without_new_group() {
         let area = area();
@@ -1607,7 +1749,7 @@ mod tests {
             &visible_all
         ));
         let geometry = compute(&layout, area, &visible_all);
-        assert_eq!(geometry.groups.len(), 2);
+        assert_eq!(geometry.groups.len(), 3);
         let group = geometry
             .groups
             .iter()

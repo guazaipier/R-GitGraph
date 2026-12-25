@@ -1226,6 +1226,32 @@ pub fn untracked_diff(root: &Path, path: &str) -> String {
     out
 }
 
+/// 列出工作区中已跟踪与未被忽略的未跟踪文件
+///
+/// # 参数
+/// - `root`：仓库工作区根目录
+///
+/// # 返回值
+/// 相对根目录的正斜杠分隔路径列表，自动排除 `.git` 与 `.gitignore` 忽略的目录
+pub(crate) fn list_worktree_files(root: &Path) -> Result<Vec<String>, String> {
+    let out = git(
+        root,
+        &[
+            "--no-optional-locks",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+    )?;
+    Ok(out
+        .split('\0')
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 /// 取文件变更的显示路径，新路径为空时退回旧路径
 ///
 /// # 参数
