@@ -1,28 +1,25 @@
-//! 自绘窗口标题栏：应用标题、菜单区与窗口控制按钮
+//! 自绘窗口标题栏：菜单入口、仓库标签与窗口控制按钮
 //!
-//! 窗口关闭系统装饰后由本模块绘制最顶行，菜单栏与窗口控制按钮同处一行
+//! 窗口关闭系统装饰后由本模块绘制最顶行，左侧内容由调用方排布，右侧为窗口控制按钮
 
 use egui::{
-    Align, Color32, Context, CornerRadius, Id, Layout, Margin, Pos2, Rect, RichText, Sense,
-    Stroke, Ui, Vec2,
+    Align, Color32, Context, CornerRadius, Id, Layout, Margin, Pos2, Rect, Sense, Stroke, Ui,
+    Vec2,
 };
 
 use crate::theme;
 
 /// 标题栏高度
-pub const TITLE_BAR_H: f32 = 30.0;
+pub const TITLE_BAR_H: f32 = 34.0;
 
 /// 标题栏左右留白
 const MARGIN_X: i8 = 8;
 
-/// 菜单区预留宽度
-const MENUS_W: f32 = 270.0;
-
 /// 窗口控制按钮宽度
 const BUTTON_W: f32 = 44.0;
 
-/// 标题栏显示的应用名
-const APP_TITLE: &str = "Git Graph Studio";
+/// 标题栏左侧菜单与标签之后最少保留的窗口拖动空白宽度
+const MIN_DRAG_GAP: f32 = 24.0;
 
 /// 窗口控制按钮触发的动作
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,7 +51,7 @@ pub struct TitleBarState {
 /// - `ui`：当前界面
 /// - `ctx`：egui 上下文
 /// - `maximized`：窗口是否处于最大化状态
-/// - `menus`：菜单区绘制回调
+/// - `content`：左侧菜单与仓库标签绘制回调
 ///
 /// # 返回值
 /// 标题栏交互结果
@@ -62,17 +59,17 @@ pub fn show_panel(
     ui: &mut Ui,
     ctx: &Context,
     maximized: bool,
-    menus: impl FnOnce(&mut Ui),
+    content: impl FnOnce(&mut Ui),
 ) -> TitleBarState {
     egui::Panel::top(Id::new("ggs_title_bar"))
         .exact_size(TITLE_BAR_H)
         .frame(
             egui::Frame::NONE
-                .fill(theme::BG_ROOT)
+                .fill(theme::BG_PANEL_ALT)
                 .inner_margin(Margin::symmetric(MARGIN_X, 0))
                 .stroke(Stroke::new(1.0, theme::BORDER_SOFT)),
         )
-        .show(ui, |ui| show(ui, ctx, maximized, menus))
+        .show(ui, |ui| show(ui, ctx, maximized, content))
         .inner
 }
 
@@ -82,7 +79,7 @@ pub fn show_panel(
 /// - `ui`：当前界面
 /// - `ctx`：egui 上下文
 /// - `maximized`：窗口是否处于最大化状态
-/// - `menus`：菜单区绘制回调
+/// - `content`：左侧菜单与仓库标签绘制回调
 ///
 /// # 返回值
 /// 标题栏交互结果
@@ -90,40 +87,31 @@ fn show(
     ui: &mut Ui,
     ctx: &Context,
     maximized: bool,
-    menus: impl FnOnce(&mut Ui),
+    content: impl FnOnce(&mut Ui),
 ) -> TitleBarState {
     let mut state = TitleBarState::default();
     let area = ui.available_rect_before_wrap();
     // 窗口控制按钮固定在标题栏右端
     let buttons_width = BUTTON_W * 3.0;
-    let buttons_left = area.right() - buttons_width;
-    let mut title_rect = Rect::ZERO;
-    let mut menus_rect = Rect::ZERO;
-    let mut title_double = false;
+    let buttons_left = (area.right() - buttons_width).max(area.left());
     ui.spacing_mut().interact_size.y = TITLE_BAR_H;
-    ui.horizontal(|ui| {
-        // 应用标题同时是拖动窗口的手柄
-        let title = ui.add(
-            egui::Label::new(RichText::new(APP_TITLE).strong()).sense(Sense::click()),
-        );
-        title_rect = title.rect;
-        title_double = title.double_clicked();
-        // 菜单区宽度固定，右侧留给窗口控制按钮
-        let menus_width = MENUS_W.min((buttons_left - title_rect.right()).max(0.0));
-        let (allocated, _) =
-            ui.allocate_exact_size(Vec2::new(menus_width, TITLE_BAR_H), Sense::empty());
-        let mut menus_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(allocated)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        menus(&mut menus_ui);
-        menus_rect = allocated;
-    });
-    // 菜单与窗口按钮之间的空白同样可以拖动窗口
-    let gap_rect = Rect::from_min_size(
-        Pos2::new(menus_rect.right(), area.top()),
-        Vec2::new((buttons_left - menus_rect.right()).max(0.0), TITLE_BAR_H),
+    // 内容子界面限制在窗口按钮左侧，避免标签过多时把窗口按钮挤出屏幕
+    let content_rect = Rect::from_min_max(
+        area.min,
+        Pos2::new((buttons_left - MIN_DRAG_GAP).max(area.left()), area.bottom()),
+    );
+    let mut content_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(content_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    content_ui.spacing_mut().item_spacing.x = 6.0;
+    content(&mut content_ui);
+    let content_right = content_ui.min_rect().right().min(buttons_left - MIN_DRAG_GAP);
+    // 内容区与窗口按钮之间的空白拖动窗口，双击切换最大化
+    let gap_rect = Rect::from_min_max(
+        Pos2::new(content_right.max(area.left()), area.top()),
+        Pos2::new(buttons_left, area.bottom()),
     );
     let gap = ui.interact(gap_rect, ui.id().with("gap"), Sense::click());
     // 窗口控制按钮
@@ -139,9 +127,8 @@ fn show(
             state.action = Some(*button);
         }
     }
-    let drag_rects = [title_rect, gap_rect];
-    state.drag = drag_requested(ctx, &drag_rects);
-    state.toggle_maximize = gap.double_clicked() || title_double;
+    state.drag = drag_requested(ctx, &[gap_rect]);
+    state.toggle_maximize = gap.double_clicked();
     state
 }
 
@@ -295,7 +282,9 @@ mod tests {
     fn run_frame(ctx: &egui::Context, input: &mut egui::RawInput, maximized: bool) -> TitleBarState {
         let mut result = TitleBarState::default();
         let mut ran = |ui: &mut Ui| {
-            result = show_panel(ui, ctx, maximized, |_ui| {});
+            result = show_panel(ui, ctx, maximized, |ui| {
+                ui.add(egui::Button::new("菜单").min_size(Vec2::new(120.0, 26.0)));
+            });
         };
         let mut output = ctx.run_ui(input.take(), &mut ran);
         output.textures_delta.clear();
@@ -359,15 +348,15 @@ mod tests {
     }
 
     #[test]
-    fn title_bar_press_on_title_requests_drag() {
+    fn title_bar_press_on_blank_gap_requests_drag() {
         let (ctx, mut input) = headless();
         run_frame(&ctx, &mut input, false);
         input.events.push(egui::Event::PointerMoved(Pos2::new(
-            MARGIN_X as f32 + 20.0,
+            600.0,
             TITLE_BAR_H * 0.5,
         )));
         input.events.push(egui::Event::PointerButton {
-            pos: Pos2::new(MARGIN_X as f32 + 20.0, TITLE_BAR_H * 0.5),
+            pos: Pos2::new(600.0, TITLE_BAR_H * 0.5),
             button: egui::PointerButton::Primary,
             pressed: true,
             modifiers: Default::default(),
@@ -378,15 +367,15 @@ mod tests {
     }
 
     #[test]
-    fn title_bar_press_on_menu_area_does_not_drag() {
+    fn title_bar_press_on_content_area_does_not_drag() {
         let (ctx, mut input) = headless();
         run_frame(&ctx, &mut input, false);
         input.events.push(egui::Event::PointerMoved(Pos2::new(
-            MARGIN_X as f32 + 160.0,
+            MARGIN_X as f32 + 20.0,
             TITLE_BAR_H * 0.5,
         )));
         input.events.push(egui::Event::PointerButton {
-            pos: Pos2::new(MARGIN_X as f32 + 160.0, TITLE_BAR_H * 0.5),
+            pos: Pos2::new(MARGIN_X as f32 + 20.0, TITLE_BAR_H * 0.5),
             button: egui::PointerButton::Primary,
             pressed: true,
             modifiers: Default::default(),
@@ -408,10 +397,10 @@ mod tests {
     }
 
     #[test]
-    fn title_bar_press_on_title_sends_start_drag() {
+    fn title_bar_press_on_blank_gap_sends_start_drag() {
         let (ctx, mut input) = headless();
         run_frame(&ctx, &mut input, false);
-        let pos = Pos2::new(MARGIN_X as f32 + 20.0, TITLE_BAR_H * 0.5);
+        let pos = Pos2::new(600.0, TITLE_BAR_H * 0.5);
         input.events.push(egui::Event::PointerMoved(pos));
         input.events.push(egui::Event::PointerButton {
             pos,
@@ -480,4 +469,26 @@ mod tests {
             ]
         );
     }
-}
+
+    /// 左侧内容占满剩余宽度时，窗口控制按钮仍固定在右端且不触发拖动
+    #[test]
+    fn wide_content_keeps_window_buttons_pinned() {
+        let (ctx, mut input) = headless();
+        let run_wide = |input: &mut egui::RawInput| -> TitleBarState {
+            let mut result = TitleBarState::default();
+            let mut ran = |ui: &mut Ui| {
+                result = show_panel(ui, &ctx, false, |ui| {
+                    ui.add(egui::Button::new("很长的一组标签内容").min_size(Vec2::new(1400.0, 26.0)));
+                });
+            };
+            let mut output = ctx.run_ui(input.take(), &mut ran);
+            output.textures_delta.clear();
+            result
+        };
+        run_wide(&mut input);
+        let close_x = button_centers(1200.0)[2];
+        click(&mut input, Pos2::new(close_x, TITLE_BAR_H * 0.5));
+        let state = run_wide(&mut input);
+        assert_eq!(state.action, Some(WindowAction::Close));
+        assert!(!state.drag);
+    }}

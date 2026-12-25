@@ -816,6 +816,10 @@ enum BarAction {
     NewBranchAtHead,
     NewTagAtHead,
     OpenCredentials,
+    /// 打开关于弹窗
+    ShowAbout,
+    /// 退出整个程序
+    Quit,
 }
 
 enum SideAction {
@@ -2397,6 +2401,8 @@ impl Workspace {
                 });
             }
             BarAction::OpenCredentials => self.open_credentials(),
+            BarAction::ShowAbout => self.about = true,
+            BarAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
 
@@ -4307,150 +4313,100 @@ impl Workspace {
         }
     }
 
-    /// 绘制标题栏中的菜单区
+    /// 在标题栏下拉弹层中绘制全部应用菜单项
     ///
     /// # 参数
-    /// - `ui`：当前界面
+    /// - `ui`：下拉菜单界面
     /// - `ctx`：egui 上下文
-    fn menu_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let has_repo = self.session.is_some();
-        let idle = self.busy.is_none();
+    fn app_menu(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        ui.set_min_width(240.0);
         let mut action: Option<BarAction> = None;
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("文件", |ui| {
-                if ui.button("打开仓库…").clicked() {
-                    action = Some(BarAction::OpenDialog);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(self.busy.is_none(), egui::Button::new("克隆仓库…"))
-                    .on_hover_text("git clone：从远程地址克隆到本地目录并打开")
-                    .clicked()
-                {
-                    action = Some(BarAction::CloneDialog);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(self.busy.is_none(), egui::Button::new("新建仓库（git init）…"))
-                    .on_hover_text("在指定目录初始化一个新的 Git 仓库并打开")
-                    .clicked()
-                {
-                    action = Some(BarAction::InitDialog);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.add_enabled(has_repo, egui::Button::new("刷新")).clicked() {
-                    action = Some(BarAction::Refresh);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("退出").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            ui.menu_button("分支", |ui| {
-                if ui
-                    .add_enabled(has_repo && idle, egui::Button::new("新建分支…"))
-                    .clicked()
-                {
-                    action = Some(BarAction::NewBranchAtHead);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(has_repo && idle, egui::Button::new("新建标签…"))
-                    .clicked()
-                {
-                    action = Some(BarAction::NewTagAtHead);
-                    ui.close();
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(has_repo && idle, egui::Button::new("获取远程更新"))
-                    .clicked()
-                {
-                    action = Some(BarAction::Fetch);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(has_repo && idle, egui::Button::new("拉取"))
-                    .clicked()
-                {
-                    action = Some(BarAction::Pull);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(has_repo && idle, egui::Button::new("拉取（rebase）"))
-                    .on_hover_text("git pull --rebase：把本地提交重放到远程更新之上")
-                    .clicked()
-                {
-                    action = Some(BarAction::PullRebase);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(has_repo && idle, egui::Button::new("推送"))
-                    .clicked()
-                {
-                    action = Some(BarAction::Push);
-                    ui.close();
-                }
-            });
-            ui.menu_button("视图", |ui| {
-                if let Some(session) = &self.session {
-                    let mut first_parent = session.first_parent_only;
-                    if ui.checkbox(&mut first_parent, "仅显示第一父提交").clicked() {
-                        action = Some(BarAction::ToggleFirstParent);
-                        ui.close();
-                    }
-                    let mut show_tags = session.show_tags;
-                    if ui.checkbox(&mut show_tags, "显示标签").clicked() {
-                        action = Some(BarAction::ToggleTags);
-                        ui.close();
-                    }
-                    let mut show_remotes = session.show_remote_branches;
-                    if ui.checkbox(&mut show_remotes, "显示远程分支").clicked() {
-                        action = Some(BarAction::ToggleRemotes);
-                        ui.close();
-                    }
-                    ui.separator();
-                    let mut show_details = self.show_details;
-                    if ui.checkbox(&mut show_details, "显示文件更改面板").clicked() {
-                        action = Some(BarAction::ToggleDetails);
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(idle, egui::Button::new("重置面板布局"))
-                        .on_hover_text("把仓库、提交图与更改三个面板恢复为默认并排位置")
-                        .clicked()
-                    {
-                        action = Some(BarAction::ResetLayout);
-                        ui.close();
-                    }
-                }
-            });
-            ui.menu_button("设置", |ui| {
-                if ui
-                    .add_enabled(has_repo, egui::Button::new("身份、远程、分支跟踪与凭据…"))
-                    .on_hover_text("管理仓库/全局/系统身份、远程地址、本地分支的上游跟踪、SSH 密钥、HTTPS 凭据助手与网络代理")
-                    .clicked()
-                {
-                    action = Some(BarAction::OpenCredentials);
-                    ui.close();
-                }
-            });
-            ui.menu_button("帮助", |ui| {
-                if ui.button("关于 Git Graph Studio").clicked() {
-                    self.about = true;
-                    ui.close();
-                }
-            });
-        });
+        self.app_menu_repo_items(ui, &mut action);
+        ui.separator();
+        self.app_menu_branch_items(ui, &mut action);
+        ui.separator();
+        self.app_menu_view_items(ui, &mut action);
+        ui.separator();
+        self.app_menu_system_items(ui, &mut action);
         if let Some(action) = action {
+            ui.close();
             self.apply_bar_action(action, ctx);
         }
     }
 
-    /// 绘制操作工具栏
+    /// 菜单中的仓库打开与同步分组
+    ///
+    /// # 参数
+    /// - `ui`：菜单界面
+    /// - `action`：本帧选中的动作槽位
+    fn app_menu_repo_items(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
+        let has_repo = self.session.is_some();
+        let idle = self.busy.is_none();
+        push_menu_action(ui, "打开仓库…", true, "快捷键 Ctrl+O", BarAction::OpenDialog, action);
+        push_menu_action(ui, "克隆仓库…", idle, "git clone：从远程地址克隆到本地目录并打开", BarAction::CloneDialog, action);
+        push_menu_action(ui, "新建仓库（git init）…", idle, "在指定目录初始化一个新的 Git 仓库并打开", BarAction::InitDialog, action);
+        push_menu_action(ui, "刷新（F5）", has_repo && idle, "重新读取分支、提交与工作区状态", BarAction::Refresh, action);
+        ui.separator();
+        push_menu_action(ui, "退出", true, "", BarAction::Quit, action);
+    }
+
+    /// 菜单中的分支操作分组
+    ///
+    /// # 参数
+    /// - `ui`：菜单界面
+    /// - `action`：本帧选中的动作槽位
+    fn app_menu_branch_items(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
+        let has_repo = self.session.is_some();
+        let idle = self.busy.is_none();
+        let enabled = has_repo && idle;
+        push_menu_action(ui, "新建分支…", enabled, "", BarAction::NewBranchAtHead, action);
+        push_menu_action(ui, "新建标签…", enabled, "", BarAction::NewTagAtHead, action);
+        ui.separator();
+        push_menu_action(ui, "获取远程更新", enabled, "git fetch --all --prune", BarAction::Fetch, action);
+        push_menu_action(ui, "拉取", enabled, "git pull", BarAction::Pull, action);
+        push_menu_action(ui, "拉取（rebase）", enabled, "git pull --rebase：把本地提交重放到远程更新之上", BarAction::PullRebase, action);
+        push_menu_action(ui, "推送", enabled, "git push（没有上游时推送并设置上游）", BarAction::Push, action);
+    }
+
+    /// 菜单中的视图开关分组
+    ///
+    /// # 参数
+    /// - `ui`：菜单界面
+    /// - `action`：本帧选中的动作槽位
+    fn app_menu_view_items(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
+        if let Some(session) = &self.session {
+            let mut first_parent = session.first_parent_only;
+            if ui.checkbox(&mut first_parent, "仅显示第一父提交").clicked() {
+                *action = Some(BarAction::ToggleFirstParent);
+            }
+            let mut show_tags = session.show_tags;
+            if ui.checkbox(&mut show_tags, "显示标签").clicked() {
+                *action = Some(BarAction::ToggleTags);
+            }
+            let mut show_remotes = session.show_remote_branches;
+            if ui.checkbox(&mut show_remotes, "显示远程分支").clicked() {
+                *action = Some(BarAction::ToggleRemotes);
+            }
+        }
+        ui.separator();
+        let mut show_details = self.show_details;
+        if ui.checkbox(&mut show_details, "显示文件更改面板").clicked() {
+            *action = Some(BarAction::ToggleDetails);
+        }
+        push_menu_action(ui, "重置面板布局", self.busy.is_none(), "把仓库、提交图与更改三个面板恢复为默认并排位置", BarAction::ResetLayout, action);
+    }
+
+    /// 菜单中的设置与帮助分组
+    ///
+    /// # 参数
+    /// - `ui`：菜单界面
+    /// - `action`：本帧选中的动作槽位
+    fn app_menu_system_items(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
+        push_menu_action(ui, "身份、远程、分支跟踪与凭据…", self.session.is_some(), "管理身份、远程地址、分支上游、SSH 密钥与凭据助手", BarAction::OpenCredentials, action);
+        push_menu_action(ui, "关于 Git Graph Studio", true, "", BarAction::ShowAbout, action);
+    }
+
+    /// 绘制精简工具栏：分支与同步、弹性搜索框与视图开关
     ///
     /// # 参数
     /// - `ui`：当前界面
@@ -4461,88 +4417,15 @@ impl Workspace {
         let mut clear_focus = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if ui
-                .button("打开仓库")
-                .on_hover_text("选择一个本地 Git 仓库文件夹")
-                .clicked()
-            {
-                action = Some(BarAction::OpenDialog);
-            }
-            if ui
-                .add_enabled(self.busy.is_none(), egui::Button::new("刷新"))
-                .on_hover_text("重新读取分支、提交与工作区状态（F5）")
-                .clicked()
-            {
-                action = Some(BarAction::Refresh);
-            }
-            if let Some(session) = &self.session {
-                ui.separator();
-                let head_text = match (&session.branch_head, &session.head_commit) {
-                    (Some(name), _) => format!("HEAD → {name}"),
-                    (None, Some(hash)) => format!("分离 HEAD @ {}", format::short_hash(hash)),
-                    (None, None) => "空仓库（尚无提交）".to_string(),
-                };
-                egui::ComboBox::from_id_salt("branch_picker")
-                    .selected_text(RichText::new(head_text).color(theme::ACCENT))
-                    .width(170.0)
-                    .show_ui(ui, |ui| {
-                        if session.branch_refs.is_empty() {
-                            ui.label(RichText::new("没有本地分支").color(theme::FG_MUTED));
-                        }
-                        for (name, _) in &session.branch_refs {
-                            let is_head = session.branch_head.as_deref() == Some(name.as_str());
-                            if ui.selectable_label(is_head, name).clicked() {
-                                if !is_head {
-                                    action = Some(BarAction::Checkout(name.clone()));
-                                }
-                                ui.close();
-                            }
-                        }
-                    });
-                ui.separator();
-                let idle = self.busy.is_none();
-                if ui
-                    .add_enabled(idle, egui::Button::new("拉取"))
-                    .on_hover_text("git pull；右侧下拉箭头可选择 pull --rebase")
-                    .clicked()
-                {
-                    action = Some(BarAction::Pull);
-                }
-                ui.add_enabled_ui(idle, |ui| {
-                    ui.menu_button("▾", |ui| {
-                        if ui.button("拉取（merge，默认）").clicked() {
-                            action = Some(BarAction::Pull);
-                            ui.close();
-                        }
-                        if ui
-                            .button("拉取（rebase 变基）")
-                            .on_hover_text("git pull --rebase：把本地提交重放到远程更新之上")
-                            .clicked()
-                        {
-                            action = Some(BarAction::PullRebase);
-                            ui.close();
-                        }
-                    });
-                });
-                if ui
-                    .add_enabled(idle, egui::Button::new("推送"))
-                    .on_hover_text("git push（没有上游时推送并设置上游）")
-                    .clicked()
-                {
-                    action = Some(BarAction::Push);
-                }
-                if ui
-                    .add_enabled(idle, egui::Button::new("获取"))
-                    .on_hover_text("git fetch --all --prune")
-                    .clicked()
-                {
-                    action = Some(BarAction::Fetch);
-                }
-                ui.separator();
+            self.toolbar_left_group(ui, &mut action);
+            if self.session.is_some() {
+                // 右侧预留固定宽度给开关组，搜索框吃掉中间剩余空间
+                let right_reserve = 305.0;
+                let search_w = (ui.available_width() - right_reserve).clamp(100.0, 360.0);
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
                         .hint_text("搜索提交 / 作者 / 哈希 / 分支（Ctrl+F）")
-                        .desired_width(230.0),
+                        .desired_width(search_w),
                 );
                 if search.changed() {
                     filter_changed = true;
@@ -4555,36 +4438,7 @@ impl Workspace {
                     clear_focus = true;
                     search.surrender_focus();
                 }
-                ui.separator();
-                if ui
-                    .selectable_label(session.first_parent_only, "仅第一父")
-                    .on_hover_text("只跟随每个合并提交的第一父提交")
-                    .clicked()
-                {
-                    action = Some(BarAction::ToggleFirstParent);
-                }
-                if ui
-                    .selectable_label(session.show_tags, "标签")
-                    .on_hover_text("在图中显示标签引用")
-                    .clicked()
-                {
-                    action = Some(BarAction::ToggleTags);
-                }
-                if ui
-                    .selectable_label(session.show_remote_branches, "远程分支")
-                    .on_hover_text("在图中显示远程跟踪分支")
-                    .clicked()
-                {
-                    action = Some(BarAction::ToggleRemotes);
-                }
-                ui.separator();
-                if ui
-                    .selectable_label(self.show_details, "文件面板")
-                    .on_hover_text("展开或收起右侧的更改文件面板；收起后提交图占满整个窗口")
-                    .clicked()
-                {
-                    action = Some(BarAction::ToggleDetails);
-                }
+                self.toolbar_right_group(ui, ctx, &mut action);
             }
         });
         if clear_focus {
@@ -4600,6 +4454,127 @@ impl Workspace {
         if let Some(action) = action {
             self.apply_bar_action(action, ctx);
         }
+    }
+
+    /// 工具栏左侧的分支下拉与获取、拉取、推送按钮
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `action`：本帧选中的动作槽位
+    fn toolbar_left_group(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
+        let Some(session) = &self.session else {
+            push_toolbar_button(ui, "打开仓库", true, "选择一个本地 Git 仓库文件夹（Ctrl+O）", BarAction::OpenDialog, action);
+            push_toolbar_button(ui, "克隆仓库", self.busy.is_none(), "从远程地址克隆到本地目录并打开", BarAction::CloneDialog, action);
+            push_toolbar_button(ui, "新建仓库", self.busy.is_none(), "在指定目录初始化一个新的 Git 仓库并打开", BarAction::InitDialog, action);
+            return;
+        };
+        ui.separator();
+        let head_text = match (&session.branch_head, &session.head_commit) {
+            (Some(name), _) => name.clone(),
+            (None, Some(hash)) => format!("分离 @ {}", format::short_hash(hash)),
+            (None, None) => "空仓库".to_string(),
+        };
+        egui::ComboBox::from_id_salt("branch_picker")
+            .selected_text(RichText::new(head_text).color(theme::ACCENT))
+            .width(160.0)
+            .show_ui(ui, |ui| {
+                ui.set_min_width(180.0);
+                if session.branch_refs.is_empty() {
+                    ui.label(RichText::new("没有本地分支").color(theme::FG_MUTED));
+                }
+                for (name, _) in &session.branch_refs {
+                    let is_head = session.branch_head.as_deref() == Some(name.as_str());
+                    if ui.selectable_label(is_head, name).clicked() {
+                        if !is_head {
+                            *action = Some(BarAction::Checkout(name.clone()));
+                        }
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                let idle = self.busy.is_none();
+                if ui.add_enabled(idle, egui::Button::new("新建分支…")).clicked() {
+                    *action = Some(BarAction::NewBranchAtHead);
+                    ui.close();
+                }
+                if ui.add_enabled(idle, egui::Button::new("新建标签…")).clicked() {
+                    *action = Some(BarAction::NewTagAtHead);
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("当前分支，点击切换分支或新建分支与标签");
+        ui.separator();
+        let idle = self.busy.is_none();
+        push_toolbar_button(ui, "获取", idle, "git fetch --all --prune", BarAction::Fetch, action);
+        push_toolbar_button(ui, "拉取", idle, "git pull；右侧「方式」菜单可选 pull --rebase", BarAction::Pull, action);
+        ui.add_enabled_ui(idle, |ui| {
+            ui.menu_button("方式", |ui| {
+                if ui.button("拉取（merge，默认）").clicked() {
+                    *action = Some(BarAction::Pull);
+                    ui.close();
+                }
+                if ui
+                    .button("拉取（rebase 变基）")
+                    .on_hover_text("git pull --rebase：把本地提交重放到远程更新之上")
+                    .clicked()
+                {
+                    *action = Some(BarAction::PullRebase);
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("选择拉取方式：默认 merge，也可选 rebase");
+        });
+        push_toolbar_button(ui, "推送", idle, "git push（没有上游时推送并设置上游）", BarAction::Push, action);
+        ui.separator();
+    }
+
+    /// 工具栏右侧的紧凑视图开关与更多菜单
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `action`：本帧选中的动作槽位
+    fn toolbar_right_group(&mut self, ui: &mut Ui, ctx: &egui::Context, action: &mut Option<BarAction>) {
+        if let Some(session) = &self.session {
+            if ui
+                .selectable_label(session.first_parent_only, "第一父")
+                .on_hover_text("只跟随每个合并提交的第一父提交")
+                .clicked()
+            {
+                *action = Some(BarAction::ToggleFirstParent);
+            }
+            let filtered = !session.show_tags || !session.show_remote_branches;
+            ui.menu_button("过滤", |ui| {
+                ui.set_min_width(170.0);
+                let mut show_tags = session.show_tags;
+                if ui.checkbox(&mut show_tags, "显示标签").clicked() {
+                    *action = Some(BarAction::ToggleTags);
+                    ui.close();
+                }
+                let mut show_remotes = session.show_remote_branches;
+                if ui.checkbox(&mut show_remotes, "显示远程分支").clicked() {
+                    *action = Some(BarAction::ToggleRemotes);
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text(if filtered {
+                "当前隐藏了部分引用，点击查看标签与远程分支显隐"
+            } else {
+                "设置提交图中显示标签与远程分支"
+            });
+        }
+        if ui
+            .selectable_label(self.show_details, "文件面板")
+            .on_hover_text("展开或收起右侧的更改文件面板；收起后提交图占满整个窗口")
+            .clicked()
+        {
+            *action = Some(BarAction::ToggleDetails);
+        }
+        ui.menu_button("≡ 更多", |ui| {
+            self.app_menu(ui, ctx);
+        });
     }
 
     /// 绘制底部状态栏
@@ -5994,6 +5969,8 @@ impl Workspace {
                 );
                 for line in [
                     "F5            刷新仓库",
+                    "Ctrl+O     打开仓库（新标签页）",
+                    "Ctrl+W     关闭当前仓库标签",
                     "Ctrl+F    聚焦搜索框（Esc 清空）",
                     "Ctrl+S    保存正在编辑的未提交文件",
                     "双击分支    检出分支",
@@ -7023,6 +7000,10 @@ enum RepoTabAction {
     Close(usize),
     /// 打开新的仓库标签
     OpenDialog,
+    /// 打开克隆仓库弹窗
+    CloneDialog,
+    /// 打开初始化仓库弹窗
+    InitDialog,
 }
 
 impl GitGraphApp {
@@ -7315,65 +7296,142 @@ impl GitGraphApp {
         }
     }
 
-    /// 绘制顶部仓库标签栏并处理切换、关闭与新建
+    /// 在自绘标题栏左侧绘制菜单入口、仓库标签与新建下拉
     ///
     /// # 参数
-    /// - `ui`：当前界面
+    /// - `ui`：标题栏分配的内容子界面
     /// - `ctx`：egui 上下文
-    fn repo_tab_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    fn title_bar_content(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut action: Option<RepoTabAction> = None;
+        ui.menu_button("≡ 菜单", |ui| {
+            self.workspaces[self.active].app_menu(ui, ctx);
+        })
+        .response
+        .on_hover_text("全部菜单命令（文件、分支、视图、设置与帮助）");
+        ui.separator();
         let active = self.active;
-        egui::Panel::top(Id::new("ggs_repo_tabs"))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::BG_PANEL_ALT)
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .stroke(Stroke::new(1.0, theme::BORDER_SOFT)),
-            )
+        // 预留末尾 ＋ 按钮宽度，标签过多时在栏内横向滚动
+        let tabs_width = (ui.available_width() - 52.0).max(80.0);
+        ScrollArea::horizontal()
+            .id_salt("repo_tabs_scroll")
+            .max_width(tabs_width)
+            .auto_shrink([true, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let tabs_width = (ui.available_width() - 32.0).max(80.0);
-                    ScrollArea::horizontal()
-                        .id_salt("repo_tabs_scroll")
-                        .max_width(tabs_width)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                for (index, workspace) in self.workspaces.iter().enumerate() {
-                                    let name = workspace.tab_title();
-                                    let tooltip = workspace.tab_tooltip();
-                                    let busy = workspace.busy.is_some();
-                                    let show_close = workspace.session.is_some()
-                                        || self.workspaces.len() > 1;
-                                    let (switch, close) = paint_repo_tab(
-                                        ui,
-                                        &name,
-                                        &tooltip,
-                                        index == active,
-                                        busy,
-                                        show_close,
-                                    );
-                                    if close {
-                                        action = Some(RepoTabAction::Close(index));
-                                    } else if switch {
-                                        action = Some(RepoTabAction::Switch(index));
-                                    }
-                                }
-                            });
-                        });
-                    if paint_repo_add_button(ui) {
-                        action = Some(RepoTabAction::OpenDialog);
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (index, workspace) in self.workspaces.iter().enumerate() {
+                        let name = workspace.tab_title();
+                        let tooltip = workspace.tab_tooltip();
+                        let busy = workspace.busy.is_some();
+                        let show_close =
+                            workspace.session.is_some() || self.workspaces.len() > 1;
+                        let (switch, close) = paint_repo_tab(
+                            ui,
+                            &name,
+                            &tooltip,
+                            index == active,
+                            busy,
+                            show_close,
+                        );
+                        if close {
+                            action = Some(RepoTabAction::Close(index));
+                        } else if switch {
+                            action = Some(RepoTabAction::Switch(index));
+                        }
                     }
                 });
             });
+        ui.menu_button("＋", |ui| {
+            ui.set_min_width(210.0);
+            push_tab_menu_item(ui, "打开本地仓库…", "快捷键 Ctrl+O；已有仓库时在新标签中打开", RepoTabAction::OpenDialog, &mut action);
+            push_tab_menu_item(ui, "克隆远程仓库…", "从远程地址克隆到本地目录并在新标签中打开", RepoTabAction::CloneDialog, &mut action);
+            push_tab_menu_item(ui, "新建仓库（git init）…", "在指定目录初始化一个新的 Git 仓库", RepoTabAction::InitDialog, &mut action);
+        })
+        .response
+        .on_hover_text("打开本地仓库、克隆远程仓库或新建仓库");
         match action {
             Some(RepoTabAction::Switch(index)) => self.switch_to(index, ctx),
             Some(RepoTabAction::Close(index)) => self.close_tab(index, ctx),
             Some(RepoTabAction::OpenDialog) => self.open_repo_dialog_new_tab(ctx),
+            Some(RepoTabAction::CloneDialog) => {
+                self.workspaces[self.active].apply_bar_action(BarAction::CloneDialog, ctx);
+            }
+            Some(RepoTabAction::InitDialog) => {
+                self.workspaces[self.active].apply_bar_action(BarAction::InitDialog, ctx);
+            }
             None => {}
         }
+    }
+}
+
+/// 添加一个带启用状态与悬停提示的下拉菜单项，点击后把动作写入槽位
+///
+/// # 参数
+/// - `ui`：菜单界面
+/// - `label`：按钮文字
+/// - `enabled`：是否可点击
+/// - `hint`：悬停提示，空串表示不设置
+/// - `act`：点击后写入的动作
+/// - `slot`：动作槽位
+fn push_menu_action(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    hint: &str,
+    act: BarAction,
+    slot: &mut Option<BarAction>,
+) {
+    let button = ui.add_enabled(enabled, egui::Button::new(label));
+    let button = if hint.is_empty() { button } else { button.on_hover_text(hint) };
+    if button.clicked() {
+        *slot = Some(act);
+    }
+}
+
+/// 添加一个带启用状态与悬停提示的工具栏文字按钮
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `label`：按钮文字
+/// - `enabled`：是否可点击
+/// - `hint`：悬停提示
+/// - `act`：点击后写入的动作
+/// - `slot`：动作槽位
+fn push_toolbar_button(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    hint: &str,
+    act: BarAction,
+    slot: &mut Option<BarAction>,
+) {
+    if ui
+        .add_enabled(enabled, egui::Button::new(label))
+        .on_hover_text(hint)
+        .clicked()
+    {
+        *slot = Some(act);
+    }
+}
+
+/// 添加一个标题栏 ＋ 下拉中的新建入口
+///
+/// # 参数
+/// - `ui`：菜单界面
+/// - `label`：菜单项文字
+/// - `hint`：悬停提示
+/// - `act`：点击后的标签栏动作
+/// - `slot`：动作槽位
+fn push_tab_menu_item(
+    ui: &mut Ui,
+    label: &str,
+    hint: &str,
+    act: RepoTabAction,
+    slot: &mut Option<RepoTabAction>,
+) {
+    if ui.button(label).on_hover_text(hint).clicked() {
+        *slot = Some(act);
+        ui.close();
     }
 }
 
@@ -7543,39 +7601,6 @@ fn paint_repo_tab(
     (clicked && !on_close, clicked && on_close)
 }
 
-/// 绘制仓库标签栏末尾的加号按钮
-///
-/// # 参数
-/// - `ui`：当前界面
-///
-/// # 返回值
-/// 是否被点击
-fn paint_repo_add_button(ui: &mut Ui) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
-    let painter = ui.painter().clone();
-    let hovered = response.hovered();
-    if hovered {
-        painter.rect_filled(rect, CornerRadius::same(5), theme::BG_HOVER);
-    }
-    let colour = if hovered {
-        Color32::WHITE
-    } else {
-        theme::FG_SECONDARY
-    };
-    let c = rect.center();
-    painter.line_segment(
-        [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)],
-        Stroke::new(1.4, colour),
-    );
-    painter.line_segment(
-        [Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x, c.y + 5.0)],
-        Stroke::new(1.4, colour),
-    );
-    let clicked = response.clicked();
-    let _ = response.on_hover_text("在新标签页中打开另一个仓库");
-    clicked
-}
-
 impl eframe::App for GitGraphApp {
     /// 每帧更新界面：轮询全部工作区，依次绘制标题栏、仓库标签栏与当前仓库
     ///
@@ -7612,17 +7637,24 @@ impl GitGraphApp {
         if self.active >= self.workspaces.len() {
             self.active = self.workspaces.len() - 1;
         }
-        let menu_key = self.workspaces[self.active].ui_key;
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            self.workspaces[self.active].open_repo_dialog(&ctx);
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
+            self.close_tab(self.active, &ctx);
+        }
+        if self.workspaces.is_empty() {
+            return;
+        }
         self.inject_shared(self.active);
-        // 标题栏在仓库标签栏之上，先绘制以占据窗口最顶部
+        // 单行标题栏同时承载菜单与仓库标签，仓库标签关闭后只需重取 active
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let state = title_bar::show_panel(ui, &ctx, maximized, |ui| {
-            ui.push_id(("ggs_workspace_menu", menu_key), |ui| {
-                self.workspaces[self.active].menu_bar(ui, &ctx);
+            ui.push_id(("ggs_title_bar_content", self.workspaces[self.active].ui_key), |ui| {
+                self.title_bar_content(ui, &ctx);
             });
         });
         title_bar::apply_state(&ctx, maximized, state);
-        self.repo_tab_bar(ui, &ctx);
         #[cfg(test)]
         if let Some(index) = self.test_close_tab.take() {
             self.close_tab(index, &ctx);
@@ -11020,9 +11052,23 @@ mod tests {
         assert_eq!(app.active, 0);
         assert_eq!(app.workspaces[0].session.as_ref().unwrap().root, root_b);
 
-        // 关闭最后一个仓库标签回到欢迎页，且不向窗口发送关闭指令
-        app.test_close_tab = Some(0);
-        run_frame(&mut app);
+        // 按 Ctrl+W 快捷键关闭最后一个仓库标签回到欢迎页，且不向窗口发送关闭指令
+        let ctrl_w = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+            events: vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                egui::Event::Key {
+                key: egui::Key::W,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(ctrl_w, |ui| app.show_chrome(ui));
+        output.textures_delta.clear();
         assert_eq!(app.workspaces.len(), 1);
         assert!(app.workspaces[0].session.is_none());
         let commands = ctx.viewport_for(ctx.viewport_id(), |vp| vp.commands.clone());
