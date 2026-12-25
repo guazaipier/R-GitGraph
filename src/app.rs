@@ -1248,6 +1248,8 @@ struct Workspace {
     /// 由 `diff_cache` 对齐得到的并排行（单文件模式）
     side_cache: Option<(String, Vec<SideRow>)>,
     all_diff_cache: Option<(String, AllDiff)>,
+    /// 后台合并差异构建任务的接收端，进行中时不重复起任务
+    all_diff_rx: Option<Receiver<(String, AllDiff)>>,
     /// 当前提交或比较已打开的改动文件标签，按标签栏顺序
     tabs: Vec<DetailTab>,
     /// 下一帧需要把当前标签滚动到可见区域
@@ -1460,6 +1462,7 @@ impl Workspace {
             diff_cache: None,
             side_cache: None,
             all_diff_cache: None,
+            all_diff_rx: None,
             tabs: Vec::new(),
             reveal_tab: false,
             side_by_side,
@@ -1562,44 +1565,79 @@ impl Workspace {
             return;
         }
         match RepoSession::open(path) {
-            Ok(session) => {
-                let name = session.name();
-                let root = session.root.clone();
-                self.session = Some(session);
-                self.selected = None;
-                self.compare_base = None;
-                self.compare = None;
-                self.filter.clear();
-                self.rows.clear();
-                self.scroll_to_row = None;
-                self.details = None;
-                self.details_key = None;
-                self.selected_file = None;
-                self.diff_cache = None;
-                self.side_cache = None;
-                self.all_diff_cache = None;
-                self.tabs.clear();
-                self.reveal_tab = false;
-                self.commit_message.clear();
-                self.amend = false;
-                self.modal = None;
-                self.conflict_editor = None;
-                self.editors.clear();
-                self.reload_counter += 1;
-                self.reload_repo();
-                self.push_recent(&root.to_string_lossy());
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                    "{name} — Git Graph Studio"
-                )));
-                if announce {
-                    self.set_toast(format!("已打开仓库 {name}"), false);
-                }
-            }
+            Ok(session) => self.apply_opened_session(session, ctx, announce),
             Err(err) => {
                 if announce {
                     self.set_toast(format!("无法打开仓库：{err}"), true);
                 }
             }
+        }
+    }
+
+    /// 用已解析的根目录与 git 目录在当前空工作区打开仓库，只执行一次会话加载
+    ///
+    /// # 参数
+    /// - `root`：已解析的仓库根目录
+    /// - `git_dir`：已解析的 git 目录
+    /// - `ctx`：egui 上下文
+    /// - `announce`：是否弹出打开结果提示
+    ///
+    /// # 说明
+    /// RepoSession::open_root 内部已做首次 reload，这里不再重复调用 reload_repo 的 git 部分
+    fn open_repo_at(
+        &mut self,
+        root: PathBuf,
+        git_dir: PathBuf,
+        ctx: &egui::Context,
+        announce: bool,
+    ) {
+        match RepoSession::open_root(root, git_dir) {
+            Ok(session) => self.apply_opened_session(session, ctx, announce),
+            Err(err) => {
+                if announce {
+                    self.set_toast(format!("无法打开仓库：{err}"), true);
+                }
+            }
+        }
+    }
+
+    /// 会话首次加载完成后重置工作区界面状态并选中首个提交
+    ///
+    /// # 参数
+    /// - `session`：已完成首次加载的仓库会话
+    /// - `ctx`：egui 上下文
+    /// - `announce`：是否弹出打开结果提示
+    fn apply_opened_session(&mut self, session: RepoSession, ctx: &egui::Context, announce: bool) {
+        let name = session.name();
+        let root = session.root.clone();
+        self.session = Some(session);
+        self.selected = None;
+        self.compare_base = None;
+        self.compare = None;
+        self.filter.clear();
+        self.rows.clear();
+        self.scroll_to_row = None;
+        self.details = None;
+        self.details_key = None;
+        self.selected_file = None;
+        self.diff_cache = None;
+        self.side_cache = None;
+        self.all_diff_cache = None;
+        self.all_diff_rx = None;
+        self.tabs.clear();
+        self.reveal_tab = false;
+        self.commit_message.clear();
+        self.amend = false;
+        self.modal = None;
+        self.conflict_editor = None;
+        self.editors.clear();
+        self.sync_after_reload();
+        self.push_recent(&root.to_string_lossy());
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "{name} — Git Graph Studio"
+        )));
+        if announce {
+            self.set_toast(format!("已打开仓库 {name}"), false);
         }
     }
 
@@ -1768,6 +1806,11 @@ impl Workspace {
         if let Err(err) = result {
             self.set_toast(format!("刷新失败：{err}"), true);
         }
+        self.sync_after_reload();
+    }
+
+    /// 会话数据更新后同步行列表、选中提交与右侧详情，不触发 git 重读
+    fn sync_after_reload(&mut self) {
         self.reload_counter += 1;
         self.rebuild_rows();
         let still_valid = match (&self.selected, &self.session) {
@@ -2152,8 +2195,11 @@ impl Workspace {
         self.side_cache = Some((key, rows));
     }
 
-    /// 构建全部改动文件的合并差异缓存
-    fn ensure_all_diff(&mut self) {
+    /// 在后台线程构建全部改动文件的合并差异，避免首帧同步跑几十个 git 进程卡住界面
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文，完成后唤醒重绘
+    fn ensure_all_diff(&mut self, ctx: &egui::Context) {
         let key = match &self.details {
             Some(details) => format!("{}:{}", details.hash, self.reload_counter),
             None => return,
@@ -2166,10 +2212,36 @@ impl Workspace {
         {
             return;
         }
+        if self.all_diff_rx.is_some() {
+            return;
+        }
         let Some(details) = self.details.clone() else { return };
         let Some(session) = self.session.as_ref() else { return };
-        let diff = build_all_diff(session, &details);
-        self.all_diff_cache = Some((key, diff));
+        let root = session.root.clone();
+        let head_commit = session.head_commit.clone();
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        self.all_diff_rx = Some(rx);
+        std::thread::spawn(move || {
+            let diff = build_all_diff(&root, head_commit.as_deref(), &details);
+            let _ = tx.send((key, diff));
+            ctx.request_repaint();
+        });
+    }
+
+    /// 收取后台合并差异构建结果，非阻塞
+    fn poll_all_diff(&mut self) {
+        let Some(rx) = &self.all_diff_rx else { return };
+        match rx.try_recv() {
+            Ok((key, diff)) => {
+                self.all_diff_cache = Some((key, diff));
+                self.all_diff_rx = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.all_diff_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
     }
 
     /* ---------- 动作分发 ---------- */
@@ -5178,16 +5250,28 @@ impl Workspace {
                     }
                 });
             ui.separator();
-            self.ensure_all_diff();
-            let ready = self
+            self.ensure_all_diff(ctx);
+            let current_key = format!("{}:{}", details.hash, self.reload_counter);
+            let fresh = self
                 .all_diff_cache
                 .as_ref()
-                .map(|(_, diff)| !diff.rows.is_empty())
-                .unwrap_or(false);
+                .filter(|(cached, _)| cached == &current_key);
+            let ready = fresh.map(|(_, diff)| !diff.rows.is_empty()).unwrap_or(false);
             if details.file_changes.is_empty() {
                 ui.add_space(22.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("没有文件更改").size(12.0).color(theme::FG_MUTED));
+                });
+            } else if fresh.is_none() {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("正在后台加载合并差异，可先点击下方文件标签查看…")
+                            .size(12.0)
+                            .color(theme::FG_SECONDARY),
+                    );
                 });
             } else if !ready {
                 ui.add_space(22.0);
@@ -5212,7 +5296,7 @@ impl Workspace {
                             );
                         });
                 }
-                if let Some((_, diff)) = &self.all_diff_cache {
+                if let Some((_, diff)) = fresh {
                     render_all_diffs(
                         ui,
                         diff,
@@ -7156,12 +7240,13 @@ impl GitGraphApp {
     /// - `ctx`：egui 上下文
     /// - `announce`：是否弹出打开结果提示
     fn open_repo_tab(&mut self, path: &Path, ctx: &egui::Context, announce: bool) {
-        if let Ok(root) = repo::discover_root(path) {
+        let dirs = repo::resolve_repo_dirs(path).ok();
+        if let Some((root, _)) = &dirs {
             let existing = self.workspaces.iter().position(|workspace| {
                 workspace
                     .session
                     .as_ref()
-                    .map(|session| session.root == root)
+                    .map(|session| &session.root == root)
                     .unwrap_or(false)
             });
             if let Some(index) = existing {
@@ -7193,7 +7278,15 @@ impl GitGraphApp {
             .map(|workspace| workspace.session.is_none())
             .unwrap_or(false);
         if active_is_empty {
-            self.workspaces[self.active].open_repo(path, ctx, announce);
+            match &dirs {
+                Some((root, git_dir)) => self.workspaces[self.active].open_repo_at(
+                    root.clone(),
+                    git_dir.clone(),
+                    ctx,
+                    announce,
+                ),
+                None => self.workspaces[self.active].open_repo(path, ctx, announce),
+            }
             if self.workspaces[self.active].session.is_some() {
                 self.collect_shared(self.active);
                 self.update_window_title(ctx);
@@ -7202,7 +7295,12 @@ impl GitGraphApp {
             return;
         }
         let mut workspace = self.new_empty_workspace();
-        workspace.open_repo(path, ctx, announce);
+        match &dirs {
+            Some((root, git_dir)) => {
+                workspace.open_repo_at(root.clone(), git_dir.clone(), ctx, announce);
+            }
+            None => workspace.open_repo(path, ctx, announce),
+        }
         if workspace.session.is_some() {
             self.recent = workspace.recent.clone();
             self.workspaces.push(workspace);
@@ -7503,6 +7601,7 @@ impl GitGraphApp {
         for workspace in &mut self.workspaces {
             workspace.poll_job(&ctx);
             workspace.poll_cred_test(&ctx);
+            workspace.poll_all_diff();
         }
         if self.workspaces.iter().any(|ws| ws.busy.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -9234,15 +9333,16 @@ fn paint_detail_tab(
 /// 为全部改动文件构建合并差异
 ///
 /// # 参数
-/// - `session`：当前仓库会话
+/// - `root`：仓库工作区根目录
+/// - `head_commit`：当前 HEAD 提交哈希
 /// - `details`：当前提交详情
 ///
 /// # 返回值
 /// 合并差异数据
 ///
 /// # 说明
-/// 每个文件的差异由一个 git 子进程生成，因此并行构建
-fn build_all_diff(session: &RepoSession, details: &CommitDetails) -> AllDiff {
+/// 每个文件的差异由一个 git 子进程生成，因此在后台线程中并行构建
+fn build_all_diff(root: &Path, head_commit: Option<&str>, details: &CommitDetails) -> AllDiff {
     const MAX_FILES: usize = 60;
     let take = details.file_changes.len().min(MAX_FILES);
     let threads = std::thread::available_parallelism()
@@ -9259,7 +9359,8 @@ fn build_all_diff(session: &RepoSession, details: &CommitDetails) -> AllDiff {
                 if index >= take {
                     break;
                 }
-                let text = session.file_diff(details, &details.file_changes[index]);
+                let text =
+                    repo::file_diff_at(root, head_commit, details, &details.file_changes[index]);
                 *slots[index].lock().unwrap() = Some(text);
             });
         }
@@ -10189,7 +10290,7 @@ mod tests {
         let session = RepoSession::open(&dir).unwrap();
         let details = session.commit_details(UNCOMMITTED).unwrap();
         assert_eq!(details.file_changes.len(), 3);
-        let diff = build_all_diff(&session, &details);
+        let diff = build_all_diff(&session.root, session.head_commit.as_deref(), &details);
         assert_eq!(diff.sections.len(), 3);
         let headers = diff
             .rows
@@ -10224,9 +10325,84 @@ mod tests {
         let session = RepoSession::open(&dir).unwrap();
         let details = session.commit_details(UNCOMMITTED).unwrap();
         assert_eq!(details.file_changes.len(), 65);
-        let diff = build_all_diff(&session, &details);
+        let diff = build_all_diff(&session.root, session.head_commit.as_deref(), &details);
         assert_eq!(diff.sections.len(), 60);
         assert!(matches!(diff.rows.last(), Some(AllRow::Truncated(5))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证单次 diff 合并解析在根提交与重命名提交上都与预期一致
+    #[test]
+    fn commit_details_single_diff_handles_root_and_rename() {
+        let dir = test_repo("single_diff");
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("keep.txt"), "same content line1\nline2\nline3\nline4\n").unwrap();
+        repo::git(&dir, &["add", "."]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "root"]).unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        let root_details = session.commit_details(session.head_commit.as_deref().unwrap()).unwrap();
+        assert_eq!(root_details.file_changes.len(), 2);
+        assert!(root_details.file_changes.iter().all(|c| c.kind == 'A'));
+        let a_change = root_details.file_changes.iter().find(|c| c.new_path == "a.txt").unwrap();
+        assert_eq!(a_change.additions, Some(3));
+
+        repo::git(&dir, &["mv", "keep.txt", "moved.txt"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        repo::git(&dir, &["add", "."]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "rename_and_edit"]).unwrap();
+        let session = RepoSession::open(&dir).unwrap();
+        let details = session.commit_details(session.head_commit.as_deref().unwrap()).unwrap();
+        assert_eq!(details.file_changes.len(), 2);
+        let moved = details.file_changes.iter().find(|c| c.new_path == "moved.txt").unwrap();
+        assert_eq!(moved.kind, 'R');
+        assert_eq!(moved.old_path, "keep.txt");
+        assert_eq!(moved.additions, Some(0));
+        assert_eq!(moved.deletions, Some(0));
+        let edited = details.file_changes.iter().find(|c| c.new_path == "a.txt").unwrap();
+        assert_eq!(edited.kind, 'M');
+        assert_eq!(edited.additions, Some(1));
+
+        let (resolved_root, git_dir) = repo::resolve_repo_dirs(&dir).unwrap();
+        assert_eq!(resolved_root, repo::discover_root(&dir).unwrap());
+        assert!(git_dir.ends_with(".git"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证合并差异不在 UI 线程同步构建，而是后台完成后回填缓存
+    #[test]
+    fn all_diff_is_built_in_background_and_cached() {
+        let dir = test_repo("async_all_diff");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "."]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "init"]).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, false, None, None);
+        workspace.open_repo(&dir, &ctx, false);
+        assert!(workspace.session.is_some());
+        assert!(workspace.details.is_some());
+        assert!(workspace.all_diff_cache.is_none());
+
+        workspace.ensure_all_diff(&ctx);
+        assert!(workspace.all_diff_rx.is_some());
+        assert!(workspace.all_diff_cache.is_none());
+        for _ in 0..150 {
+            workspace.poll_all_diff();
+            if workspace.all_diff_cache.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(workspace.all_diff_rx.is_none());
+        let (cached_key, diff) = workspace.all_diff_cache.as_ref().expect("后台差异应已回填");
+        let expected_key = format!(
+            "{}:{}",
+            workspace.details.as_ref().unwrap().hash,
+            workspace.reload_counter
+        );
+        assert_eq!(cached_key, &expected_key);
+        assert!(!diff.rows.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10257,7 +10433,7 @@ mod tests {
         let diff = session.file_diff(&cmp, a_change);
         assert!(diff.contains("+two"), "diff was {diff:?}");
 
-        let built = build_all_diff(&session, &cmp);
+        let built = build_all_diff(&session.root, session.head_commit.as_deref(), &cmp);
         assert_eq!(built.sections.len(), 2);
         assert!(built
             .side_rows
@@ -10796,7 +10972,6 @@ mod tests {
         for dir in [&dir_a, &dir_b, &dir_c] {
             repo::git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
         }
-        let root_a = repo::discover_root(&dir_a).unwrap();
         let root_b = repo::discover_root(&dir_b).unwrap();
 
         // 配置写入本测试独立的 APPDATA，避免污染真实用户配置

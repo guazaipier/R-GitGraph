@@ -4,13 +4,14 @@
 //! 提交图数据模型与 VS Code Git Graph 扩展的引擎一致：提交携带父提交及挂载的本地分支、标签与远程分支，
 //! stash 以合成行插在基提交正上方，HEAD 上方另有合成行 `*` 表示“未提交的更改”
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const UNCOMMITTED: &str = "*";
 pub const PAGE_SIZE: u32 = 300;
+/// Git 空树哈希，根提交没有父提交时以它为比较基准
+pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// 两提交比较视图使用的合成提交哈希前缀
 pub const COMPARE_PREFIX: &str = "cmp:";
@@ -165,12 +166,19 @@ impl RepoSession {
     /// # 返回值
     /// 已加载的仓库会话，失败返回中文错误
     pub fn open(path: &Path) -> Result<RepoSession, String> {
-        let root = discover_root(path)?;
-        let git_dir = git(&root, &["rev-parse", "--absolute-git-dir"])
-            .ok()
-            .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| root.join(".git"));
+        let (root, git_dir) = resolve_repo_dirs(path)?;
+        Self::open_root(root, git_dir)
+    }
+
+    /// 用已解析的仓库根目录与 git 目录创建会话，省去重复的目录探测
+    ///
+    /// # 参数
+    /// - `root`：已解析的仓库工作区根目录
+    /// - `git_dir`：已解析的 git 目录绝对路径
+    ///
+    /// # 返回值
+    /// 已完成首次加载的仓库会话，失败返回中文错误
+    pub fn open_root(root: PathBuf, git_dir: PathBuf) -> Result<RepoSession, String> {
         let mut session = RepoSession {
             root,
             commits: Vec::new(),
@@ -564,7 +572,13 @@ impl RepoSession {
     fn read_status(&self) -> Result<Vec<ScmChange>, String> {
         let out = git(
             &self.root,
-            &["status", "--porcelain", "-z", "--untracked-files=normal"],
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=normal",
+            ],
         )?;
         let mut changes = Vec::new();
         let mut tokens = out.split('\0');
@@ -703,36 +717,24 @@ impl RepoSession {
     /// # 返回值
     /// 变更文件列表
     fn commit_file_changes(&self, parents: &[String], hash: &str) -> Result<Vec<FileChange>, String> {
-        let (name_status, numstat) = if let Some(parent) = parents.first() {
-            (
-                git(
-                    &self.root,
-                    &["diff", "-M", "--name-status", "-z", parent, hash],
-                )?,
-                git(&self.root, &["diff", "-M", "--numstat", "-z", parent, hash]).unwrap_or_default(),
-            )
-        } else {
-            (
-                git(
-                    &self.root,
-                    &["diff-tree", "--no-commit-id", "--root", "-r", "-M", "--name-status", "-z", hash],
-                )?,
-                git(
-                    &self.root,
-                    &["diff-tree", "--no-commit-id", "--root", "-r", "-M", "--numstat", "-z", hash],
-                )
-                .unwrap_or_default(),
-            )
-        };
-        let mut changes = parse_name_status(&name_status);
-        let counts = parse_numstat(&numstat);
-        for change in &mut changes {
-            if let Some(&(add, del)) = counts.get(&change.new_path) {
-                change.additions = add;
-                change.deletions = del;
-            }
-        }
-        Ok(changes)
+        let base = parents.first().map(String::as_str).unwrap_or(EMPTY_TREE);
+        self.diff_file_changes(base, hash)
+    }
+
+    /// 用一条 git diff 同时读取文件状态与增删行数
+    ///
+    /// # 参数
+    /// - `base`：基准提交或空树哈希
+    /// - `target`：目标提交哈希
+    ///
+    /// # 返回值
+    /// 变更文件列表
+    fn diff_file_changes(&self, base: &str, target: &str) -> Result<Vec<FileChange>, String> {
+        let out = git(
+            &self.root,
+            &["diff", "-M", "--raw", "--numstat", "-z", base, target],
+        )?;
+        Ok(parse_raw_numstat(&out))
     }
 
     /// 以 lossy UTF-8 读取工作区中的冲突文件，供冲突解决器使用
@@ -769,28 +771,18 @@ impl RepoSession {
     /// # 返回值
     /// 合成详情，哈希为 `cmp:<base>..<target>`，file_diff 识别该前缀并直接比较两端提交
     pub fn compare_details(&self, base: &str, target: &str) -> Result<CommitDetails, String> {
-        let name_status = git(
+        let changes = self.diff_file_changes(base, target)?;
+        // 一条命令顺序取两个提交标题，输出顺序即参数顺序
+        let subjects = git(
             &self.root,
-            &["diff", "-M", "--name-status", "-z", base, target],
-        )?;
-        let numstat = git(&self.root, &["diff", "-M", "--numstat", "-z", base, target]).unwrap_or_default();
-        let mut changes = parse_name_status(&name_status);
-        let counts = parse_numstat(&numstat);
-        for change in &mut changes {
-            if let Some(&(add, del)) = counts.get(&change.new_path) {
-                change.additions = add;
-                change.deletions = del;
-            }
-        }
-        let subject_of = |hash: &str| -> String {
-            git(&self.root, &["show", "-s", "--no-color", "--format=%s", hash])
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default()
-        };
+            &["show", "-s", "--no-color", "--format=%s", base, target],
+        )
+        .unwrap_or_default();
+        let mut subject_lines = subjects.lines();
+        let subject_base = subject_lines.next().unwrap_or("").trim().to_string();
+        let subject_target = subject_lines.next().unwrap_or("").trim().to_string();
         let short_base = crate::format::short_hash(base);
         let short_target = crate::format::short_hash(target);
-        let subject_base = subject_of(base);
-        let subject_target = subject_of(target);
         let body = format!(
             "比较 {short_base} → {short_target}\n\nA（基准）：{short_base}  {subject_base}\nB（目标）：{short_target}  {subject_target}"
         );
@@ -856,49 +848,64 @@ impl RepoSession {
     /// # 返回值
     /// 差异文本，比较键直接对两端提交做 diff，未提交键与 HEAD 或空树比较并回退到未跟踪文件差异
     pub fn file_diff(&self, details: &CommitDetails, change: &FileChange) -> String {
-        let path = display_path(change);
-        if let Some((base, target)) = compare_parts(&details.hash) {
-            let mut args: Vec<&str> =
-                vec!["diff", "--no-color", "--no-ext-diff", base, target, "--"];
-            if change.old_path != change.new_path && !change.old_path.is_empty() {
-                args.push(change.old_path.as_str());
-            }
-            args.push(path);
-            return git(&self.root, &args)
-                .unwrap_or_else(|error| format!("无法读取差异：{error}"));
-        }
-        if details.hash == UNCOMMITTED {
-            let mut text = if self.head_commit.is_some() {
-                git(
-                    &self.root,
-                    &["diff", "--no-color", "--no-ext-diff", "HEAD", "--", path],
-                )
-                .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            if text.trim().is_empty() {
-                text = untracked_diff(&self.root, path);
-            }
-            return text;
-        }
-        let paths = if change.old_path != change.new_path && !change.old_path.is_empty() {
-            vec![change.old_path.as_str(), change.new_path.as_str()]
-        } else {
-            vec![path]
-        };
-        let mut args: Vec<&str> = vec!["diff", "--no-color", "--no-ext-diff"];
-        if let Some(parent) = details.parents.first() {
-            args.push(parent.as_str());
-            args.push(details.hash.as_str());
-        } else {
-            // 根提交：通过 show 与空树比较
-            args = vec!["show", "--format=", "--no-color", "--no-ext-diff", details.hash.as_str()];
-        }
-        args.push("--");
-        args.extend(paths);
-        git(&self.root, &args).unwrap_or_else(|error| format!("无法读取差异：{error}"))
+        file_diff_at(&self.root, self.head_commit.as_deref(), details, change)
     }
+}
+
+/// 不依赖会话对象的单文件差异读取，供后台差异构建线程直接调用
+///
+/// # 参数
+/// - `root`：仓库工作区根目录
+/// - `head_commit`：当前 HEAD 提交哈希，空仓库为 None
+/// - `details`：提交详情或合成比较详情
+/// - `change`：变更文件
+///
+/// # 返回值
+/// 统一差异文本，失败时返回带原因的中文提示
+pub fn file_diff_at(
+    root: &Path,
+    head_commit: Option<&str>,
+    details: &CommitDetails,
+    change: &FileChange,
+) -> String {
+    let path = display_path(change);
+    if let Some((base, target)) = compare_parts(&details.hash) {
+        let mut args: Vec<&str> =
+            vec!["diff", "--no-color", "--no-ext-diff", base, target, "--"];
+        if change.old_path != change.new_path && !change.old_path.is_empty() {
+            args.push(change.old_path.as_str());
+        }
+        args.push(path);
+        return git(root, &args).unwrap_or_else(|error| format!("无法读取差异：{error}"));
+    }
+    if details.hash == UNCOMMITTED {
+        let mut text = if head_commit.is_some() {
+            git(root, &["diff", "--no-color", "--no-ext-diff", "HEAD", "--", path])
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if text.trim().is_empty() {
+            text = untracked_diff(root, path);
+        }
+        return text;
+    }
+    let paths = if change.old_path != change.new_path && !change.old_path.is_empty() {
+        vec![change.old_path.as_str(), change.new_path.as_str()]
+    } else {
+        vec![path]
+    };
+    let mut args: Vec<&str> = vec!["diff", "--no-color", "--no-ext-diff"];
+    if let Some(parent) = details.parents.first() {
+        args.push(parent.as_str());
+        args.push(details.hash.as_str());
+    } else {
+        // 根提交：通过 show 与空树比较
+        args = vec!["show", "--format=", "--no-color", "--no-ext-diff", details.hash.as_str()];
+    }
+    args.push("--");
+    args.extend(paths);
+    git(root, &args).unwrap_or_else(|error| format!("无法读取差异：{error}"))
 }
 
 #[derive(Default)]
@@ -929,87 +936,73 @@ fn status_word(letter: char) -> &'static str {
     }
 }
 
-/// 解析 git diff --name-status -z 输出
+/// 解析 git diff --raw --numstat -z 组合输出
 ///
 /// # 参数
 /// - `out`：以 NUL 分隔的输出文本
 ///
 /// # 返回值
-/// 变更文件列表，复制记录按新增处理
-fn parse_name_status(out: &str) -> Vec<FileChange> {
-    let mut changes = Vec::new();
-    let mut tokens = out.split('\0');
-    while let Some(status) = tokens.next() {
-        if status.is_empty() {
+/// 变更文件列表，复制记录按新增处理，二进制文件行数为 None
+///
+/// # 说明
+/// git 先连续输出全部 raw 记录（普通为头与路径，重命名为头与旧新路径），
+/// 再按相同顺序输出全部 numstat 记录（二进制为 `-\t-\t`，重命名路径单独跟在空路径后）
+fn parse_raw_numstat(out: &str) -> Vec<FileChange> {
+    let tokens: Vec<&str> = out.split('\0').collect();
+    let mut raws: Vec<(char, &str, &str)> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if token.is_empty() {
+            i += 1;
             continue;
         }
-        let kind = status.chars().next().unwrap_or('M');
-        if kind == 'R' || kind == 'C' {
-            let old = tokens.next().unwrap_or("").to_string();
-            let new = tokens.next().unwrap_or("").to_string();
-            if new.is_empty() {
-                continue;
-            }
-            changes.push(FileChange {
-                old_path: old,
-                new_path: new,
-                kind: if kind == 'C' { 'A' } else { 'R' },
-                additions: None,
-                deletions: None,
-            });
-        } else {
-            let path = tokens.next().unwrap_or("").to_string();
-            if path.is_empty() {
-                continue;
-            }
-            changes.push(FileChange {
-                old_path: path.clone(),
-                new_path: path,
-                kind,
-                additions: None,
-                deletions: None,
-            });
+        if !token.starts_with(':') {
+            break;
         }
+        let kind = token
+            .split_whitespace()
+            .next_back()
+            .and_then(|s| s.chars().next())
+            .unwrap_or('M');
+        if kind == 'R' || kind == 'C' {
+            if i + 2 >= tokens.len() {
+                break;
+            }
+            raws.push((kind, tokens[i + 1], tokens[i + 2]));
+            i += 3;
+        } else {
+            if i + 1 >= tokens.len() {
+                break;
+            }
+            raws.push((kind, tokens[i + 1], tokens[i + 1]));
+            i += 2;
+        }
+    }
+    let mut changes = Vec::with_capacity(raws.len());
+    for (kind, old_path, new_path) in raws {
+        let mut add = None;
+        let mut del = None;
+        if let Some(stat) = tokens.get(i) {
+            let mut parts = stat.splitn(3, '\t');
+            add = parts.next().unwrap_or("").parse::<u32>().ok();
+            del = parts.next().unwrap_or("").parse::<u32>().ok();
+            let inline_path = parts.next().unwrap_or("");
+            // 跳过本条的 numstat 词；路径单独成词时其后还有两个路径词
+            i += if inline_path.is_empty() { 3 } else { 1 };
+        }
+        if new_path.is_empty() {
+            continue;
+        }
+        changes.push(FileChange {
+            old_path: old_path.to_string(),
+            new_path: new_path.to_string(),
+            kind: if kind == 'C' { 'A' } else { kind },
+            additions: add,
+            deletions: del,
+        });
     }
     changes
-}
-
-type Numstat = HashMap<String, (Option<u32>, Option<u32>)>;
-
-/// 解析 git diff --numstat -z 输出
-///
-/// # 参数
-/// - `out`：以 NUL 分隔的输出文本
-///
-/// # 返回值
-/// 新路径到 (新增行数, 删除行数) 的映射，二进制文件的计数为 None
-fn parse_numstat(out: &str) -> Numstat {
-    let mut map = HashMap::new();
-    let mut tokens = out.split('\0');
-    while let Some(token) = tokens.next() {
-        if token.is_empty() {
-            continue;
-        }
-        let mut parts = token.splitn(3, '\t');
-        let add = parts.next().unwrap_or("");
-        let del = parts.next().unwrap_or("");
-        let path = parts.next().unwrap_or("");
-        let counts = (
-            add.parse::<u32>().ok(),
-            del.parse::<u32>().ok(),
-        );
-        if path.is_empty() {
-            // 重命名或复制：接下来两个 NUL 分隔词是旧路径与新路径
-            let _old = tokens.next();
-            let new = tokens.next().unwrap_or("");
-            if !new.is_empty() {
-                map.insert(new.to_string(), counts);
-            }
-        } else {
-            map.insert(path.to_string(), counts);
-        }
-    }
-    map
 }
 
 /* ---------- git 命令辅助函数 ---------- */
@@ -1021,6 +1014,34 @@ fn parse_numstat(out: &str) -> Numstat {
 ///
 /// # 返回值
 /// 仓库根目录，失败返回中文错误
+/// 用一条 rev-parse 同时解析仓库根目录与 git 目录，避免分两次启动 git
+///
+/// # 参数
+/// - `path`：仓库目录或其任意子目录
+///
+/// # 返回值
+/// 依次为工作区根目录与 git 目录，非仓库时返回中文错误
+pub(crate) fn resolve_repo_dirs(path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let out = git(path, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])
+        .map_err(|err| {
+            if err.contains("not a git repository") || err.is_empty() {
+                format!("{} 不是 Git 仓库", path.display())
+            } else {
+                err
+            }
+        })?;
+    let mut lines = out.lines().map(str::trim).filter(|line| !line.is_empty());
+    let root = lines
+        .next()
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("{} 不是 Git 仓库", path.display()))?;
+    let git_dir = lines
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(".git"));
+    Ok((root, git_dir))
+}
+
 pub(crate) fn discover_root(path: &Path) -> Result<PathBuf, String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(path).args(["rev-parse", "--show-toplevel"]);
@@ -1242,3 +1263,53 @@ pub fn local_name_of_remote(remote_branch: &str, remotes: &[String]) -> String {
         .unwrap_or_else(|| remote_branch.to_string())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证组合 diff 输出按先 raw 后 numstat 两段解析，覆盖修改、删除、重命名与二进制
+    #[test]
+    fn raw_numstat_parses_split_sections_in_order() {
+        let mut raw = String::new();
+        raw.push_str(":100644 100644 aaa bbb M\0src/a.rs\0");
+        raw.push_str(":000000 100644 000 bbb A\0src/new.rs\0");
+        raw.push_str(":100644 100644 bbb aaa R100\0old.rs\0renamed.rs\0");
+        raw.push_str(":100644 100644 bbb 000 D\0gone.rs\0");
+        raw.push_str(":100644 100644 bbb ccc M\0bin.png\0");
+        let mut numstat = String::new();
+        numstat.push_str("5\t2\tsrc/a.rs\0");
+        numstat.push_str("12\t0\tsrc/new.rs\0");
+        numstat.push_str("1\t1\t\0old.rs\0renamed.rs\0");
+        numstat.push_str("0\t7\tgone.rs\0");
+        numstat.push_str("-\t-\tbin.png\0");
+        let changes = parse_raw_numstat(&format!("{raw}{numstat}"));
+        assert_eq!(changes.len(), 5);
+        assert_eq!(changes[0].kind, 'M');
+        assert_eq!(changes[0].additions, Some(5));
+        assert_eq!(changes[0].deletions, Some(2));
+        assert_eq!(changes[1].kind, 'A');
+        assert_eq!(changes[1].new_path, "src/new.rs");
+        assert_eq!(changes[1].additions, Some(12));
+        assert_eq!(changes[2].kind, 'R');
+        assert_eq!(changes[2].old_path, "old.rs");
+        assert_eq!(changes[2].new_path, "renamed.rs");
+        assert_eq!(changes[2].additions, Some(1));
+        assert_eq!(changes[2].deletions, Some(1));
+        assert_eq!(changes[3].kind, 'D');
+        assert_eq!(changes[3].deletions, Some(7));
+        assert_eq!(changes[4].kind, 'M');
+        assert_eq!(changes[4].additions, None);
+        assert_eq!(changes[4].deletions, None);
+    }
+
+    /// 验证解析器对空输出、截断尾项不 panic
+    #[test]
+    fn raw_numstat_handles_empty_and_truncated_output() {
+        assert!(parse_raw_numstat("").is_empty());
+        let partial = ":100644 100644 aaa bbb M\0src/a.rs\0";
+        let changes = parse_raw_numstat(partial);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].additions, None);
+    }
+}
