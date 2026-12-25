@@ -1388,6 +1388,9 @@ pub struct GitGraphApp {
     dock_layout: Option<dock::DockLayout>,
     /// 首帧绘制后是否已发送最大化指令（创建窗口时直接最大化会先显示再隐藏而闪烁）
     maximize_sent: bool,
+    /// 测试专用：在仓库标签栏绘制后注入一次关闭，模拟同帧关闭标签后的完整帧流程
+    #[cfg(test)]
+    test_close_tab: Option<usize>,
 }
 
 /// 为更改某个非 HEAD 提交的提交信息生成 rebase 计划
@@ -6751,12 +6754,11 @@ impl Workspace {
             });
     }
 
-    /// 绘制当前仓库的菜单栏、工具栏、侧栏、提交图与右侧面板
+    /// 绘制当前仓库的工具栏、侧栏、提交图与右侧面板
     ///
     /// # 参数
     /// - `ui`：当前界面
-    /// - `_frame`：eframe 帧
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
 
         let f5 = ui.input(|i| i.key_pressed(egui::Key::F5));
@@ -6985,6 +6987,8 @@ impl GitGraphApp {
             about: false,
             dock_layout: config.as_ref().and_then(|c| c.dock_layout.clone()),
             maximize_sent: false,
+            #[cfg(test)]
+            test_close_tab: None,
         };
         let workspace = app.new_empty_workspace();
         app.workspaces.push(workspace);
@@ -7479,8 +7483,21 @@ impl eframe::App for GitGraphApp {
     ///
     /// # 参数
     /// - `ui`：当前界面
-    /// - `frame`：eframe 帧
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+    /// - `_frame`：eframe 帧
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.show_chrome(ui);
+    }
+}
+
+impl GitGraphApp {
+    /// 绘制窗口外框与当前激活工作区，不依赖 eframe 帧对象便于单元测试驱动完整一帧
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    ///
+    /// # 说明
+    /// 标签栏内关闭标签会改变 workspaces 长度与 active，工作区必须重新取最新 active 再索引
+    fn show_chrome(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.request_maximize_once(&ctx);
         for workspace in &mut self.workspaces {
@@ -7496,20 +7513,33 @@ impl eframe::App for GitGraphApp {
         if self.active >= self.workspaces.len() {
             self.active = self.workspaces.len() - 1;
         }
-        let active = self.active;
-        self.inject_shared(active);
-        let key = self.workspaces[active].ui_key;
+        let menu_key = self.workspaces[self.active].ui_key;
+        self.inject_shared(self.active);
         // 标题栏在仓库标签栏之上，先绘制以占据窗口最顶部
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let state = title_bar::show_panel(ui, &ctx, maximized, |ui| {
-            ui.push_id(("ggs_workspace_menu", key), |ui| {
-                self.workspaces[active].menu_bar(ui, &ctx);
+            ui.push_id(("ggs_workspace_menu", menu_key), |ui| {
+                self.workspaces[self.active].menu_bar(ui, &ctx);
             });
         });
         title_bar::apply_state(&ctx, maximized, state);
         self.repo_tab_bar(ui, &ctx);
+        #[cfg(test)]
+        if let Some(index) = self.test_close_tab.take() {
+            self.close_tab(index, &ctx);
+        }
+        // 关闭或切换标签后 active 可能已变化，必须重新读取并夹取后再索引
+        if self.workspaces.is_empty() {
+            return;
+        }
+        if self.active >= self.workspaces.len() {
+            self.active = self.workspaces.len() - 1;
+        }
+        let active = self.active;
+        let key = self.workspaces[active].ui_key;
+        self.inject_shared(active);
         ui.push_id(("ggs_workspace", key), |ui| {
-            self.workspaces[active].ui(ui, frame);
+            self.workspaces[active].ui(ui);
         });
         self.collect_shared(active);
         // 工作区内发起的打开新仓库请求交给顶层另开标签
@@ -10755,6 +10785,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&appdata);
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// 验证在同一帧内关闭激活标签或前序标签后继续绘制完整外框不会越界或关闭窗口
+    #[test]
+    fn closing_repo_tab_inside_ui_frame_does_not_panic_or_close_window() {
+        let dir_a = test_repo("close_frame_a");
+        let dir_b = test_repo("close_frame_b");
+        let dir_c = test_repo("close_frame_c");
+        for dir in [&dir_a, &dir_b, &dir_c] {
+            repo::git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        }
+        let root_a = repo::discover_root(&dir_a).unwrap();
+        let root_b = repo::discover_root(&dir_b).unwrap();
+
+        // 配置写入本测试独立的 APPDATA，避免污染真实用户配置
+        let appdata = std::env::temp_dir().join(format!(
+            "ggs_close_frame_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&appdata);
+        let previous_appdata = std::env::var_os("APPDATA");
+        std::env::set_var("APPDATA", &appdata);
+
+        let ctx = egui::Context::default();
+        let mut app = GitGraphApp::from_config(None);
+        app.open_repo_tab(&dir_a, &ctx, false);
+        app.open_repo_tab(&dir_b, &ctx, false);
+        app.open_repo_tab(&dir_c, &ctx, false);
+        assert_eq!(app.workspaces.len(), 3);
+        assert_eq!(app.active, 2);
+        let root_c = repo::discover_root(&dir_c).unwrap();
+
+        let run_frame = |app: &mut GitGraphApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.show_chrome(ui));
+            output.textures_delta.clear();
+        };
+        run_frame(&mut app);
+
+        // 关闭位于激活标签左侧的标签，工作区下标整体前移
+        app.test_close_tab = Some(0);
+        run_frame(&mut app);
+        assert_eq!(app.workspaces.len(), 2);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.workspaces[1].session.as_ref().unwrap().root, root_c);
+
+        // 关闭当前激活标签后，后续绘制必须改用新的 active
+        app.test_close_tab = Some(1);
+        run_frame(&mut app);
+        assert_eq!(app.workspaces.len(), 1);
+        assert_eq!(app.active, 0);
+        assert_eq!(app.workspaces[0].session.as_ref().unwrap().root, root_b);
+
+        // 关闭最后一个仓库标签回到欢迎页，且不向窗口发送关闭指令
+        app.test_close_tab = Some(0);
+        run_frame(&mut app);
+        assert_eq!(app.workspaces.len(), 1);
+        assert!(app.workspaces[0].session.is_none());
+        let commands = ctx.viewport_for(ctx.viewport_id(), |vp| vp.commands.clone());
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+
+        match previous_appdata {
+            Some(value) => std::env::set_var("APPDATA", value),
+            None => std::env::remove_var("APPDATA"),
+        }
+        let _ = std::fs::remove_dir_all(&appdata);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_c);
     }
 
     /// 验证编辑缓冲区的读写、换行保留与二进制拦截
