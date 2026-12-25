@@ -896,12 +896,20 @@ enum TreeAction {
     Detail(DetailAction),
 }
 
-/// 文件内容标签页中的命令
+/// 文件内容多标签页中的命令
 enum ViewerCmd {
-    /// 把编辑内容写回磁盘
+    /// 把当前激活文件的编辑内容写回磁盘
     Save,
-    /// 请求关闭文件内容标签页
-    Close,
+    /// 切换激活到指定文件标签
+    Select(String),
+    /// 请求关闭指定文件标签
+    Close(String),
+    /// 关闭其它干净标签，保留未保存修改的文件
+    CloseOthers(String),
+    /// 关闭所有干净标签，保留未保存修改的文件
+    CloseAll,
+    /// 用系统默认程序打开指定文件
+    OpenExternal(String),
 }
 
 /// 载入交互式冲突解决器的一个冲突文件
@@ -1318,10 +1326,14 @@ struct Workspace {
     file_tree: FileTree,
     /// 文件树中当前高亮选中的文件或目录路径
     file_selected: Option<String>,
-    /// 从文件树打开的独立文本查看编辑缓冲，与提交详情标签互不干扰
-    file_viewer: Option<FileEditor>,
+    /// 从文件树打开的文件内容编辑缓冲列表，可同时保留多个文件的未保存修改
+    file_viewers: Vec<FileEditor>,
+    /// 文件内容标签栏当前激活的文件路径
+    file_viewer_active: Option<String>,
     /// 下次绘制停靠布局时把文件内容标签切为当前标签
     file_viewer_reveal: bool,
+    /// 下次绘制文件内容标签栏时把激活标签滚动到可见位置
+    file_viewer_scroll: bool,
     /// fetch、pull、push 选用的 SSH 密钥，同时持久化到配置文件
     ssh_key: Option<String>,
     cred_ui: Option<CredUi>,
@@ -1539,8 +1551,10 @@ impl Workspace {
             show_files,
             file_tree: FileTree::default(),
             file_selected: None,
-            file_viewer: None,
+            file_viewers: Vec::new(),
+            file_viewer_active: None,
             file_viewer_reveal: false,
+            file_viewer_scroll: false,
             ssh_key,
             cred_ui: None,
             remote_prompt: None,
@@ -1707,8 +1721,10 @@ impl Workspace {
         self.conflict_editor = None;
         self.editors.clear();
         self.file_selected = None;
-        self.file_viewer = None;
+        self.file_viewers.clear();
+        self.file_viewer_active = None;
         self.file_viewer_reveal = false;
+        self.file_viewer_scroll = false;
         self.file_tree = FileTree::default();
         self.sync_after_reload();
         self.push_recent(&root.to_string_lossy());
@@ -6160,14 +6176,7 @@ impl Workspace {
                 });
                 if confirmed {
                     if from_viewer {
-                        if self
-                            .file_viewer
-                            .as_ref()
-                            .map(|editor| editor.path.as_str())
-                            == Some(path.as_str())
-                        {
-                            self.file_viewer = None;
-                        }
+                        self.remove_viewer(&path);
                     } else {
                         self.editors.retain(|editor| editor.path != path);
                     }
@@ -6975,7 +6984,7 @@ impl Workspace {
         }
         if self.file_viewer_reveal {
             self.file_viewer_reveal = false;
-            if self.file_viewer.is_some() && layout.activate_view(dock::PanelId::FileView) {
+            if !self.file_viewers.is_empty() && layout.activate_view(dock::PanelId::FileView) {
                 self.layout_dirty = true;
             }
         }
@@ -6983,21 +6992,14 @@ impl Workspace {
         let has_repo = self.session.is_some();
         let details_shown = has_repo && self.show_details;
         let files_shown = has_repo && self.show_files;
-        let file_view_shown = has_repo && self.file_viewer.is_some();
-        let viewer_label = self
-            .file_viewer
-            .as_ref()
-            .map(|editor| viewer_tab_title(&editor.path));
+        let file_view_shown = has_repo && !self.file_viewers.is_empty();
         let visible = move |view: dock::PanelId| match view {
             dock::PanelId::Sidebar | dock::PanelId::Graph => has_repo,
             dock::PanelId::Details => details_shown,
             dock::PanelId::Files => files_shown,
             dock::PanelId::FileView => file_view_shown,
         };
-        let title_of = move |view: dock::PanelId| match (view, &viewer_label) {
-            (dock::PanelId::FileView, Some(label)) => label.clone(),
-            _ => view.title().to_owned(),
-        };
+        let title_of = |view: dock::PanelId| view.title().to_owned();
         // 面板不再相互重叠，滚动由各面板内部的滚动区按悬停自行处理
         let mut content = |ui: &mut Ui, view: dock::PanelId| match view {
             dock::PanelId::Sidebar => self.sidebar(ui, ctx),
@@ -7201,34 +7203,29 @@ impl Workspace {
         self.save_config();
     }
 
-    /// 在更改标签旁的停靠标签中打开一个仓库文件
+    /// 在文件内容停靠标签中打开或切换到一个仓库文件
     ///
     /// # 参数
     /// - `path`：相对仓库根目录的文件路径
     ///
     /// # 说明
-    /// 已有未保存修改的查看缓冲不会被其它文件覆盖，先提示用户处理；再次打开同一文件只把它的标签切到前台
+    /// 可同时打开多个文件，各自保留独立编辑缓冲与未保存修改；已打开的文件只把它的标签切到前台
     fn open_file_viewer(&mut self, path: &str) {
-        if let Some(current) = &self.file_viewer {
-            if current.path == path {
-                self.file_viewer_reveal = true;
-                return;
-            }
-            if current.dirty() {
-                self.set_toast(
-                    "当前查看的文件有未保存修改，请先保存或放弃后再打开其它文件".to_string(),
-                    true,
-                );
-                return;
-            }
+        if self.file_viewers.iter().any(|editor| editor.path == path) {
+            self.file_viewer_active = Some(path.to_string());
+            self.file_viewer_reveal = true;
+            self.file_viewer_scroll = true;
+            return;
         }
         let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
             return;
         };
         match FileEditor::load(&root, path) {
             Ok(editor) => {
-                self.file_viewer = Some(editor);
+                self.file_viewers.push(editor);
+                self.file_viewer_active = Some(path.to_string());
                 self.file_viewer_reveal = true;
+                self.file_viewer_scroll = true;
             }
             Err(message) => self.set_toast(message, true),
         }
@@ -7254,112 +7251,273 @@ impl Workspace {
         }
     }
 
-    /// 绘制文件内容停靠标签页的工具行与编辑区
+    /// 当前激活的文件内容缓冲下标
+    ///
+    /// # 返回值
+    /// 激活路径对应的下标，未匹配时回退为首个缓冲，列表为空时为 None
+    fn active_viewer_index(&self) -> Option<usize> {
+        if self.file_viewers.is_empty() {
+            return None;
+        }
+        self.file_viewer_active
+            .as_deref()
+            .and_then(|path| self.file_viewers.iter().position(|editor| editor.path == path))
+            .or(Some(0))
+    }
+
+    /// 从文件内容标签列表移除指定缓冲并修正激活项
     ///
     /// # 参数
-    /// - `ui`：停靠标签页内容区界面
-    fn file_view_panel(&mut self, ui: &mut Ui) {
-        if self.file_viewer.is_none() {
+    /// - `path`：要移除的文件相对路径
+    fn remove_viewer(&mut self, path: &str) {
+        let Some(pos) = self.file_viewers.iter().position(|editor| editor.path == path) else {
             return;
-        }
-        if self.session.is_none() {
-            self.file_viewer = None;
-            return;
-        }
-        let idle = self.busy.is_none();
-        let mut cmd: Option<ViewerCmd> = None;
-        let mut open_external = false;
-        let mut current_path = String::new();
-        egui::Frame::NONE
-            .fill(theme::BG_PANEL)
-            .inner_margin(Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                if let Some(editor) = self.file_viewer.as_ref() {
-                    let path = editor.path.clone();
-                    current_path = path.clone();
-                    let dirty = editor.dirty();
-                    let error = editor.error.clone();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(&path)
-                                .size(12.5)
-                                .strong()
-                                .color(theme::FG_PRIMARY),
-                        );
-                        ui.add_space(6.0);
-                        if ui
-                            .add_enabled(idle && dirty, egui::Button::new("保存"))
-                            .on_hover_text("保存修改到工作区（Ctrl+S）")
-                            .clicked()
-                        {
-                            cmd = Some(ViewerCmd::Save);
-                        }
-                        if ui.button("用默认程序打开").clicked() {
-                            open_external = true;
-                        }
-                        if ui.button("关闭").clicked() {
-                            cmd = Some(ViewerCmd::Close);
-                        }
-                        if dirty {
-                            ui.label(RichText::new("● 未保存修改").size(11.5).color(theme::YELLOW));
-                        } else {
-                            ui.label(
-                                RichText::new("保留原换行风格").size(11.0).color(theme::FG_MUTED),
-                            );
-                        }
-                    });
-                    if let Some(error) = &error {
-                        ui.label(RichText::new(error).size(11.5).color(theme::RED));
-                    }
-                }
-            });
-        if open_external {
-            self.open_tree_fs(&current_path, false);
-        }
-        ui.separator();
-        if let Some(editor) = self.file_viewer.as_mut() {
-            if file_view_editor(ui, editor, self.ui_key, idle) {
-                cmd = Some(ViewerCmd::Save);
-            }
-        }
-        match cmd {
-            Some(ViewerCmd::Save) => self.save_file_viewer(),
-            Some(ViewerCmd::Close) => self.request_close_file_viewer(),
-            None => {}
+        };
+        self.file_viewers.remove(pos);
+        if self.file_viewer_active.as_deref() == Some(path) || self.active_viewer_index().is_none() {
+            self.file_viewer_active = self
+                .file_viewers
+                .get(pos.min(self.file_viewers.len().saturating_sub(1)))
+                .map(|editor| editor.path.clone());
         }
     }
 
-    /// 请求关闭文件内容标签页，存在未保存修改时先弹确认
-    fn request_close_file_viewer(&mut self) {
-        let Some(editor) = self.file_viewer.as_ref() else {
+    /// 请求关闭指定文件内容标签，存在未保存修改时先弹确认
+    ///
+    /// # 参数
+    /// - `path`：要关闭的文件相对路径
+    fn request_close_viewer(&mut self, path: &str) {
+        let Some(editor) = self.file_viewers.iter().find(|editor| editor.path == path) else {
             return;
         };
         if editor.dirty() {
             self.modal = Some(Modal::CloseEditor {
-                path: editor.path.clone(),
+                path: path.to_string(),
                 from_viewer: true,
             });
         } else {
-            self.file_viewer = None;
+            self.remove_viewer(path);
         }
     }
 
-    /// 保存文件内容标签中的编辑内容并刷新仓库状态
+    /// 关闭除指定文件外的其它干净文件内容标签，未保存修改的缓冲保留并提示
+    ///
+    /// # 参数
+    /// - `keep`：保留并激活的文件相对路径
+    fn close_other_viewers(&mut self, keep: &str) {
+        let mut skipped = 0;
+        self.file_viewers.retain(|editor| {
+            if editor.path != keep && editor.dirty() {
+                skipped += 1;
+                true
+            } else {
+                editor.path == keep
+            }
+        });
+        self.file_viewer_active = Some(keep.to_string());
+        self.file_viewer_scroll = true;
+        if skipped > 0 {
+            self.set_toast(
+                format!("已关闭其它干净标签，{skipped} 个未保存修改的文件保留在标签栏中"),
+                true,
+            );
+        }
+    }
+
+    /// 关闭全部干净的文件内容标签，有未保存修改的文件保留并切到第一个保留项
+    fn close_all_viewers(&mut self) {
+        self.file_viewers.retain(|editor| editor.dirty());
+        let skipped = self.file_viewers.len();
+        self.file_viewer_active = self.file_viewers.first().map(|editor| editor.path.clone());
+        self.file_viewer_scroll = true;
+        if skipped > 0 {
+            self.set_toast(
+                format!("已关闭干净标签，{skipped} 个未保存修改的文件保留在标签栏中"),
+                true,
+            );
+        }
+    }
+
+    /// 保存当前激活文件内容标签中的编辑内容并刷新仓库状态
     fn save_file_viewer(&mut self) {
         let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
             return;
         };
-        let saved = self
-            .file_viewer
-            .as_mut()
-            .map(|editor| (editor.path.clone(), editor.save(&root)));
-        if let Some((path, result)) = saved {
-            match result {
-                Ok(()) => {
-                    self.reload_repo();
-                    self.set_toast(format!("已保存 {path}"), false);
+        let Some(index) = self.active_viewer_index() else {
+            return;
+        };
+        let path = self.file_viewers[index].path.clone();
+        match self.file_viewers[index].save(&root) {
+            Ok(()) => {
+                self.reload_repo();
+                self.set_toast(format!("已保存 {path}"), false);
+            }
+            Err(message) => self.set_toast(message, true),
+        }
+    }
+
+    /// 绘制多文件内容停靠标签页的标签栏、工具行与当前文件编辑区
+    ///
+    /// # 参数
+    /// - `ui`：停靠标签页内容区界面
+    fn file_view_panel(&mut self, ui: &mut Ui) {
+        if self.session.is_none() {
+            self.file_viewers.clear();
+            self.file_viewer_active = None;
+            return;
+        }
+        if self.file_viewers.is_empty() {
+            return;
+        }
+        let idle = self.busy.is_none();
+        let mut cmds: Vec<ViewerCmd> = Vec::new();
+        self.file_view_tab_bar(ui, &mut cmds);
+        self.file_view_toolbar(ui, &mut cmds);
+        if let Some(index) = self.active_viewer_index() {
+            if file_view_editor(ui, &mut self.file_viewers[index], self.ui_key, idle) {
+                cmds.push(ViewerCmd::Save);
+            }
+        }
+        self.apply_viewer_cmds(cmds);
+    }
+
+    /// 绘制文件内容面板顶部的多文件标签栏
+    ///
+    /// # 参数
+    /// - `ui`：标签栏所在界面
+    /// - `cmds`：收集用户触发的文件内容标签命令
+    fn file_view_tab_bar(&mut self, ui: &mut Ui, cmds: &mut Vec<ViewerCmd>) {
+        let editors: Vec<(String, bool)> = self
+            .file_viewers
+            .iter()
+            .map(|editor| (editor.path.clone(), editor.dirty()))
+            .collect();
+        let count = editors.len();
+        let active = self.active_viewer_index();
+        let scroll = std::mem::take(&mut self.file_viewer_scroll);
+        egui::Frame::NONE
+            .fill(theme::BG_PANEL)
+            .inner_margin(Margin {
+                left: 8,
+                right: 8,
+                top: 3,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.scope(|ui| {
+                    ui.style_mut().always_scroll_the_only_direction = true;
+                    ScrollArea::horizontal()
+                        .id_salt(("file_view_tabs_scroll", self.ui_key))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                            ui.horizontal(|ui| {
+                                for (index, (path, dirty)) in editors.iter().enumerate() {
+                                    let label = viewer_tab_title(path);
+                                    let badge = dirty.then_some(("●", theme::YELLOW));
+                                    let id = Id::new(("ggs_file_view_tab", self.ui_key, path.as_str()));
+                                    let is_active = active == Some(index);
+                                    let (response, close_rect) =
+                                        paint_detail_tab(ui, id, is_active, badge, &label, true);
+                                    let response = response
+                                        .on_hover_text(format!("{path}\n中键或 × 关闭标签页"));
+                                    if scroll && is_active {
+                                        ui.scroll_to_rect(response.rect, Some(Align::Center));
+                                    }
+                                    if response.clicked() {
+                                        let on_close = response
+                                            .interact_pointer_pos()
+                                            .and_then(|pos| close_rect.map(|rect| rect.contains(pos)))
+                                            .unwrap_or(false);
+                                        if on_close {
+                                            cmds.push(ViewerCmd::Close(path.clone()));
+                                        } else {
+                                            cmds.push(ViewerCmd::Select(path.clone()));
+                                        }
+                                    }
+                                    if response.clicked_by(egui::PointerButton::Middle) {
+                                        cmds.push(ViewerCmd::Close(path.clone()));
+                                    }
+                                    file_view_tab_menu(response, path, count, cmds);
+                                }
+                            });
+                        });
+                });
+            });
+        ui.separator();
+    }
+
+    /// 绘制当前激活文件内容页的路径与操作按钮行
+    ///
+    /// # 参数
+    /// - `ui`：工具行所在界面
+    /// - `cmds`：收集用户触发的文件内容标签命令
+    fn file_view_toolbar(&mut self, ui: &mut Ui, cmds: &mut Vec<ViewerCmd>) {
+        let Some(index) = self.active_viewer_index() else { return };
+        let editor = &self.file_viewers[index];
+        let path = editor.path.clone();
+        let dirty = editor.dirty();
+        let error = editor.error.clone();
+        let idle = self.busy.is_none();
+        egui::Frame::NONE
+            .fill(theme::BG_PANEL)
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&path)
+                                .size(12.5)
+                                .strong()
+                                .color(theme::FG_PRIMARY),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(6.0);
+                    if ui
+                        .add_enabled(idle && dirty, egui::Button::new("保存"))
+                        .on_hover_text("保存修改到工作区（Ctrl+S）")
+                        .clicked()
+                    {
+                        cmds.push(ViewerCmd::Save);
+                    }
+                    if ui.button("用默认程序打开").clicked() {
+                        cmds.push(ViewerCmd::OpenExternal(path.clone()));
+                    }
+                    if ui.button("关闭").clicked() {
+                        cmds.push(ViewerCmd::Close(path.clone()));
+                    }
+                    if dirty {
+                        ui.label(RichText::new("● 未保存修改").size(11.5).color(theme::YELLOW));
+                    } else {
+                        ui.label(RichText::new("保留原换行风格").size(11.0).color(theme::FG_MUTED));
+                    }
+                });
+                if let Some(error) = &error {
+                    ui.label(RichText::new(error).size(11.5).color(theme::RED));
                 }
-                Err(message) => self.set_toast(message, true),
+            });
+        ui.separator();
+    }
+
+    /// 执行文件内容多标签页在一帧内收集到的命令
+    ///
+    /// # 参数
+    /// - `cmds`：本帧收集到的文件内容标签命令列表
+    fn apply_viewer_cmds(&mut self, cmds: Vec<ViewerCmd>) {
+        for cmd in cmds {
+            match cmd {
+                ViewerCmd::Save => self.save_file_viewer(),
+                ViewerCmd::Select(path) => {
+                    if self.file_viewers.iter().any(|editor| editor.path == path) {
+                        self.file_viewer_active = Some(path);
+                    }
+                }
+                ViewerCmd::Close(path) => self.request_close_viewer(&path),
+                ViewerCmd::CloseOthers(keep) => self.close_other_viewers(&keep),
+                ViewerCmd::CloseAll => self.close_all_viewers(),
+                ViewerCmd::OpenExternal(path) => self.open_tree_fs(&path, false),
             }
         }
     }
@@ -9867,6 +10025,49 @@ fn viewer_tab_title(path: &str) -> String {
         .to_string()
 }
 
+/// 绘制文件内容标签页的右键菜单
+///
+/// # 参数
+/// - `response`：标签页的响应对象
+/// - `path`：标签对应的文件路径
+/// - `count`：当前打开的文件标签总数
+/// - `cmds`：收集用户触发的文件内容标签命令
+fn file_view_tab_menu(
+    response: egui::Response,
+    path: &str,
+    count: usize,
+    cmds: &mut Vec<ViewerCmd>,
+) {
+    response.context_menu(|ui| {
+        ui.set_min_width(180.0);
+        if ui.button("关闭标签页").clicked() {
+            cmds.push(ViewerCmd::Close(path.to_string()));
+            ui.close();
+        }
+        if ui
+            .add_enabled(count > 1, egui::Button::new("关闭其他标签页"))
+            .clicked()
+        {
+            cmds.push(ViewerCmd::CloseOthers(path.to_string()));
+            ui.close();
+        }
+        if ui.button("关闭全部标签页").clicked() {
+            cmds.push(ViewerCmd::CloseAll);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("保存此文件").clicked() {
+            cmds.push(ViewerCmd::Select(path.to_string()));
+            cmds.push(ViewerCmd::Save);
+            ui.close();
+        }
+        if ui.button("用默认程序打开").clicked() {
+            cmds.push(ViewerCmd::OpenExternal(path.to_string()));
+            ui.close();
+        }
+    });
+}
+
 /// 启动外部程序后立即返回，不等待外部窗口退出也不占用管道
 ///
 /// # 参数
@@ -12265,14 +12466,20 @@ mod tests {
         );
         assert!(workspace.tabs.iter().any(|tab| tab.index == active));
 
-        // 文件内容标签保护未保存修改，保存后写回磁盘并保留 CRLF 风格
+        // 文件内容支持同时打开多个标签，切换文件不丢未保存修改，保存后写回磁盘并保留 CRLF 风格
         std::fs::write(dir.join("src/main.rs"), b"fn main() {\r\n}\r\n").unwrap();
         workspace.open_file_viewer("src/main.rs");
-        assert_eq!(workspace.file_viewer.as_ref().map(|e| e.path.as_str()), Some("src/main.rs"));
-        assert!(workspace.file_viewer.as_ref().unwrap().crlf);
-        workspace.file_viewer.as_mut().unwrap().text.push_str("fn two() {}\n");
+        assert_eq!(workspace.file_viewers.len(), 1);
+        assert_eq!(workspace.file_viewer_active.as_deref(), Some("src/main.rs"));
+        assert!(workspace.file_viewers[0].crlf);
+        workspace.file_viewers[0].text.push_str("fn two() {}\n");
         workspace.open_file_viewer("notes.txt");
-        assert_eq!(workspace.file_viewer.as_ref().map(|e| e.path.as_str()), Some("src/main.rs"));
+        assert_eq!(workspace.file_viewers.len(), 2, "打开新文件不应覆盖已打开文件");
+        assert_eq!(workspace.file_viewer_active.as_deref(), Some("notes.txt"));
+        workspace.open_file_viewer("src/main.rs");
+        assert_eq!(workspace.file_viewers.len(), 2, "重复打开只切换已有标签");
+        assert_eq!(workspace.file_viewer_active.as_deref(), Some("src/main.rs"));
+        assert!(workspace.file_viewers[0].dirty(), "切回后未保存修改应保留");
         workspace.save_file_viewer();
         assert_eq!(
             std::fs::read_to_string(dir.join("src/main.rs")).unwrap().replace("\r\n", "\n"),
@@ -12280,7 +12487,23 @@ mod tests {
         );
         let raw = std::fs::read(dir.join("src/main.rs")).unwrap();
         assert!(raw.windows(2).any(|w| w == b"\r\n"));
-        assert!(!workspace.file_viewer.as_ref().unwrap().dirty());
+        assert!(!workspace.file_viewers[0].dirty());
+
+        // 批量关闭时未保存修改的缓冲保留不丢失，干净标签可单独关闭
+        workspace.file_viewers[0].text.push_str("draft\n");
+        workspace.close_other_viewers("notes.txt");
+        assert_eq!(workspace.file_viewers.len(), 2, "保留目标标签与未保存缓冲");
+        assert_eq!(workspace.file_viewer_active.as_deref(), Some("notes.txt"));
+        workspace.request_close_viewer("notes.txt");
+        assert_eq!(workspace.file_viewers.len(), 1);
+        assert_eq!(workspace.file_viewers[0].path, "src/main.rs");
+        assert_eq!(workspace.file_viewer_active.as_deref(), Some("src/main.rs"));
+        workspace.close_all_viewers();
+        assert_eq!(workspace.file_viewers.len(), 1, "关闭全部时未保存缓冲仍保留");
+        workspace.file_viewers[0].text = workspace.file_viewers[0].saved.clone();
+        workspace.close_all_viewers();
+        assert!(workspace.file_viewers.is_empty());
+        assert!(workspace.file_viewer_active.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12340,12 +12563,15 @@ mod tests {
         run_frame(&mut app);
         assert!(app.workspaces[app.active].show_files);
 
-        // 打开文件内容标签后与更改标签同组并切为当前标签，标题取文件名
+        // 打开多个文件内容标签后与更改标签同组并切为当前标签
+        std::fs::write(dir.join("src/b.txt"), "b\n").unwrap();
         app.workspaces[app.active].open_file_viewer("src/a.txt");
-        assert!(app.workspaces[app.active].file_viewer.is_some());
+        app.workspaces[app.active].open_file_viewer("src/b.txt");
+        assert_eq!(app.workspaces[app.active].file_viewers.len(), 2);
         assert!(app.workspaces[app.active].file_viewer_reveal);
         run_frame(&mut app);
         assert!(!app.workspaces[app.active].file_viewer_reveal);
+        assert!(!app.workspaces[app.active].file_viewer_scroll);
         assert_eq!(viewer_tab_title("src/a.txt"), "a.txt");
         assert_eq!(viewer_tab_title("Cargo.toml"), "Cargo.toml");
         {
@@ -12363,15 +12589,10 @@ mod tests {
             );
         }
 
-        // 未保存修改时关闭先弹确认且不丢缓冲；干净时直接关闭，标签隐藏后整帧正常回落
-        app.workspaces[app.active]
-            .file_viewer
-            .as_mut()
-            .unwrap()
-            .text
-            .push_str("dirty\n");
-        app.workspaces[app.active].request_close_file_viewer();
-        assert!(app.workspaces[app.active].file_viewer.is_some());
+        // 未保存修改时关闭先弹确认且不丢缓冲；干净时直接关闭并切到相邻标签，全部关闭后整帧回落
+        app.workspaces[app.active].file_viewers[1].text.push_str("dirty\n");
+        app.workspaces[app.active].request_close_viewer("src/b.txt");
+        assert_eq!(app.workspaces[app.active].file_viewers.len(), 2);
         assert!(matches!(
             app.workspaces[app.active].modal,
             Some(Modal::CloseEditor {
@@ -12379,13 +12600,13 @@ mod tests {
                 ..
             })
         ));
+        app.workspaces[app.active].remove_viewer("src/b.txt");
+        assert_eq!(app.workspaces[app.active].file_viewers.len(), 1);
+        assert_eq!(app.workspaces[app.active].file_viewer_active.as_deref(), Some("src/a.txt"));
         app.workspaces[app.active].modal = None;
-        {
-            let editor = app.workspaces[app.active].file_viewer.as_mut().unwrap();
-            editor.text = editor.saved.clone();
-        }
-        app.workspaces[app.active].request_close_file_viewer();
-        assert!(app.workspaces[app.active].file_viewer.is_none());
+        app.workspaces[app.active].request_close_viewer("src/a.txt");
+        assert!(app.workspaces[app.active].file_viewers.is_empty());
+        assert!(app.workspaces[app.active].file_viewer_active.is_none());
         run_frame(&mut app);
 
         let _ = std::fs::remove_dir_all(&dir);
