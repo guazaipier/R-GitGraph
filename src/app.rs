@@ -3561,20 +3561,19 @@ impl Workspace {
                                 .color(theme::fg_muted()),
                         );
                         ui.add_space(3.0);
-                        let entries: Vec<(usize, String)> = state_holder
+                        let entries: Vec<(usize, String, Color32)> = state_holder
                             .files
                             .iter()
                             .enumerate()
                             .map(|(index, file)| {
                                 let count = file.conflicts();
-                                let text = if file.load_error.is_some() {
-                                    format!("!  {}", file.path)
+                                if file.load_error.is_some() {
+                                    (index, file.path.clone(), theme::red())
                                 } else if count == 0 {
-                                    format!("√  {}", file.path)
+                                    (index, file.path.clone(), theme::green())
                                 } else {
-                                    format!("{count} 处  {}", file.path)
-                                };
-                                (index, text)
+                                    (index, format!("{count} 处冲突  {}", file.path), theme::red())
+                                }
                             })
                             .collect();
                         ScrollArea::vertical()
@@ -3582,11 +3581,11 @@ impl Workspace {
                             .max_height(430.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                for (index, text) in &entries {
+                                for (index, text, color) in &entries {
                                     if ui
                                         .selectable_label(
                                             state_holder.selected == *index,
-                                            RichText::new(text.as_str()).size(12.0),
+                                            RichText::new(text.as_str()).size(12.0).color(*color),
                                         )
                                         .clicked()
                                     {
@@ -7020,22 +7019,7 @@ impl Workspace {
                     .inner_margin(Margin::symmetric(14, 9))
                     .show(ui, |ui| {
                         ui.set_max_width(660.0);
-                        ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
-                            if toast.error {
-                                ui.painter().text(
-                                    rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    "!",
-                                    FontId::new(13.0, FontFamily::Proportional),
-                                    stroke,
-                                );
-                            } else {
-                                paint_check_mark(ui.painter(), rect.center(), 11.5, stroke);
-                            }
-                            ui.label(RichText::new(&toast.text).color(fg).size(12.5));
-                        });
+                        ui.label(RichText::new(&toast.text).color(fg).size(12.5));
                     });
             });
     }
@@ -9335,23 +9319,38 @@ fn cred_ssh_page(
         });
         if let Some(output) = &state.test_output {
             ui.add_space(4.0);
-            egui::Frame::NONE
+            let status_color = if output.starts_with("连接成功") {
+                Some(theme::green())
+            } else if output.starts_with("连接失败") {
+                Some(theme::red())
+            } else {
+                None
+            };
+            let mut frame = egui::Frame::NONE
                 .fill(theme::bg_input())
                 .corner_radius(5)
-                .inner_margin(Margin::symmetric(9, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    for line in output.lines() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(line)
-                                    .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(theme::fg_secondary()),
-                            )
-                            .truncate(),
-                        );
-                    }
-                });
+                .inner_margin(Margin::symmetric(9, 6));
+            if let Some(c) = status_color {
+                frame = frame.stroke(Stroke::new(1.0, c));
+            }
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (idx, line) in output.lines().enumerate() {
+                    let color = if idx == 0 {
+                        status_color.unwrap_or(theme::fg_primary())
+                    } else {
+                        theme::fg_secondary()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(line)
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(color),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
         }
     });
 }
@@ -10032,37 +10031,32 @@ fn cmd_log_list(
     picked
 }
 
-/// 用折线段绘制对勾图标，避免字体缺少对勾字形时渲染成方框
+/// 用绿红描边色框与短文字绘制执行状态标签，不使用对勾或叉号字形
 ///
 /// # 参数
 /// - `painter`：绘制器
-/// - `center`：图标中心位置
-/// - `size`：图标外接框参考尺寸
-/// - `color`：线条颜色
-fn paint_check_mark(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
-    let pts = vec![
-        center + Vec2::new(-0.38 * size, 0.02 * size),
-        center + Vec2::new(-0.10 * size, 0.30 * size),
-        center + Vec2::new(0.40 * size, -0.26 * size),
-    ];
-    painter.add(egui::Shape::line(pts, Stroke::new((size * 0.16).max(1.4), color)));
+/// - `rect`：色框外接矩形
+/// - `text`：框内状态短文字
+/// - `ok`：是否成功，成功用绿色、失败用红色
+fn paint_status_tag(painter: &egui::Painter, rect: egui::Rect, text: &str, ok: bool) {
+    let color = if ok { theme::green() } else { theme::red() };
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        theme::bg_card(),
+        Stroke::new(1.0, color),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(10.5, FontFamily::Proportional),
+        color,
+    );
 }
 
-/// 用两条交叉线段绘制叉号图标
-///
-/// # 参数
-/// - `painter`：绘制器
-/// - `center`：图标中心位置
-/// - `size`：图标外接框参考尺寸
-/// - `color`：线条颜色
-fn paint_cross_mark(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
-    let stroke = Stroke::new((size * 0.16).max(1.3), color);
-    let r = size * 0.36;
-    painter.line_segment([center + Vec2::new(-r, -r), center + Vec2::new(r, r)], stroke);
-    painter.line_segment([center + Vec2::new(r, -r), center + Vec2::new(-r, r)], stroke);
-}
-
-/// 绘制命令历史列表中的单行：状态圆标、操作摘要、完整 git 命令与耗时
+/// 绘制命令历史列表中的单行：状态色框、操作摘要、完整 git 命令与耗时
 ///
 /// # 参数
 /// - `ui`：行所在界面
@@ -10080,23 +10074,15 @@ fn cmd_log_row(ui: &mut Ui, rec: &cmd_log::CmdRecord, selected: bool) -> bool {
     } else if resp.hovered() {
         painter.rect_filled(rect, CornerRadius::ZERO, theme::bg_hover());
     }
-    let badge_center = Pos2::new(rect.left() + 15.0, rect.top() + 18.0);
-    painter.circle_filled(
-        badge_center,
-        7.5,
-        if rec.ok { theme::green() } else { theme::red() },
+    paint_status_tag(
+        painter,
+        egui::Rect::from_min_size(
+            Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
+            Vec2::new(34.0, 16.0),
+        ),
+        if rec.ok { "成功" } else { "失败" },
+        rec.ok,
     );
-    if rec.ok {
-        paint_check_mark(painter, badge_center, 8.5, Color32::WHITE);
-    } else {
-        painter.text(
-            badge_center + Vec2::new(0.0, -0.5),
-            Align2::CENTER_CENTER,
-            "!",
-            FontId::new(10.0, FontFamily::Proportional),
-            Color32::WHITE,
-        );
-    }
     let dur_text = format!("{} ms", rec.duration_ms);
     let dur_font = FontId::new(10.0, FontFamily::Proportional);
     let dur_galley = painter.layout_no_wrap(dur_text, dur_font.clone(), theme::fg_muted());
@@ -10107,7 +10093,7 @@ fn cmd_log_row(ui: &mut Ui, rec: &cmd_log::CmdRecord, selected: bool) -> bool {
         dur_galley,
         theme::fg_muted(),
     );
-    let text_x = rect.left() + 28.0;
+    let text_x = rect.left() + 48.0;
     let max_w = (text_right - dur_w - 8.0 - text_x).max(20.0);
     let sum_galley = fit_text(
         painter,
@@ -10172,14 +10158,14 @@ fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64) {
                     let code = rec.code.map(|c| c.to_string()).unwrap_or_else(|| "无".into());
                     (format!("执行失败（退出码 {code}）"), theme::red())
                 };
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                if rec.ok {
-                    paint_check_mark(ui.painter(), icon_rect.center(), 11.0, color);
-                } else {
-                    paint_cross_mark(ui.painter(), icon_rect.center(), 9.5, color);
-                }
-                ui.label(RichText::new(status).size(12.0).strong().color(color));
+                egui::Frame::NONE
+                    .fill(theme::bg_card())
+                    .stroke(Stroke::new(1.0, color))
+                    .corner_radius(4)
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(status).size(11.5).strong().color(color));
+                    });
                 ui.label(
                     RichText::new(format!("耗时 {} ms", rec.duration_ms))
                         .size(11.0)
