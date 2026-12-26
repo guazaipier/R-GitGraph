@@ -15,6 +15,7 @@ use egui::{
 };
 
 use crate::cmd_log;
+use crate::command;
 use crate::conflict::{self, Choice, Segment};
 use crate::creds;
 use crate::diff::{self, parse_diff, DiffKind, DiffLine, SideRow, MAX_DIFF_LINES};
@@ -26,6 +27,9 @@ use crate::rebase::{self, RebaseAction, RebaseItem};
 use crate::repo::{self, CommitDetails, RepoSession, UNCOMMITTED};
 use crate::theme;
 use crate::title_bar;
+
+mod cmd_exec;
+mod cmd_palette;
 
 /* ============================================================================================
  * Git 操作
@@ -818,6 +822,7 @@ enum BarAction {
     ToggleDetails,
     ToggleFiles,
     ToggleLightTheme,
+    SetLightTheme(bool),
     ToggleCmdLog,
     ResetLayout,
     NewBranchAtHead,
@@ -1333,6 +1338,10 @@ struct Workspace {
     show_files: bool,
     /// 是否使用浅色主题
     light_theme: bool,
+    /// 搜索框命令候选浮层高亮的索引
+    cmd_palette_index: usize,
+    /// 用户是否已用方向键选中候选命令，决定 Enter 是否执行命令
+    cmd_palette_nav: bool,
     /// 是否显示 Git 命令历史停靠面板
     show_cmd_log: bool,
     /// 下次绘制停靠布局时把命令历史标签切到前台
@@ -1573,6 +1582,8 @@ impl Workspace {
             show_details,
             show_files,
             light_theme: false,
+            cmd_palette_index: 0,
+            cmd_palette_nav: false,
             show_cmd_log: false,
             cmd_log_reveal: false,
             cmd_log_filter: String::new(),
@@ -2402,6 +2413,18 @@ impl Workspace {
     /// # 参数
     /// - `action`：工具栏动作
     /// - `ctx`：egui 上下文
+    /// 显式设置深浅主题并持久化，菜单、命令与开关共用同一入口
+    ///
+    /// # 参数
+    /// - `light`：true 为浅色主题，false 为深色主题
+    /// - `ctx`：egui 上下文
+    fn set_light_theme(&mut self, light: bool, ctx: &egui::Context) {
+        self.light_theme = light;
+        theme::apply_theme(ctx, light);
+        self.save_config();
+        ctx.request_repaint();
+    }
+
     fn apply_bar_action(&mut self, action: BarAction, ctx: &egui::Context) {
         match action {
             BarAction::OpenDialog => self.open_repo_dialog(ctx),
@@ -2512,9 +2535,10 @@ impl Workspace {
                 self.save_config();
             }
             BarAction::ToggleLightTheme => {
-                self.light_theme = !self.light_theme;
-                theme::apply_theme(ctx, self.light_theme);
-                self.save_config();
+                self.set_light_theme(!self.light_theme, ctx);
+            }
+            BarAction::SetLightTheme(light) => {
+                self.set_light_theme(light, ctx);
             }
             BarAction::ToggleCmdLog => {
                 self.show_cmd_log = !self.show_cmd_log;
@@ -4488,14 +4512,32 @@ impl Workspace {
         push_menu_action(ui, "刷新（F5）", self.session.is_some() && idle, "重新读取分支、提交与工作区状态", BarAction::Refresh, &mut action);
         push_menu_action(ui, "重置面板布局", idle, "恢复默认布局：左侧仓库与文件并排标签，右侧提交图、更改与文件内容标签组", BarAction::ResetLayout, &mut action);
         push_menu_action(ui, if self.show_cmd_log { "隐藏 Git 命令历史" } else { "显示 Git 命令历史" }, true, "打开 Sublime Merge 风格的命令历史面板，查看执行过的 git 命令、退出码与完整输出", BarAction::ToggleCmdLog, &mut action);
-        push_menu_action(ui, if self.light_theme { "切换为深色主题" } else { "切换为浅色主题" }, true, "在默认深色与 GitHub 风格浅色背景之间切换", BarAction::ToggleLightTheme, &mut action);
+        ui.menu_button("主题", |ui| {
+            ui.set_min_width(120.0);
+            if ui
+                .selectable_label(!self.light_theme, "深色")
+                .on_hover_text("默认深色配色")
+                .clicked()
+            {
+                action = Some(BarAction::SetLightTheme(false));
+            }
+            if ui
+                .selectable_label(self.light_theme, "浅色")
+                .on_hover_text("GitHub 风格浅色背景配色")
+                .clicked()
+            {
+                action = Some(BarAction::SetLightTheme(true));
+            }
+        })
+        .response
+        .on_hover_text("选择深色或 GitHub 风格浅色主题");
         ui.separator();
         push_menu_action(ui, "身份、远程与凭据设置…", self.session.is_some(), "管理身份、远程地址、分支上游、SSH 密钥与凭据助手", BarAction::OpenCredentials, &mut action);
         push_menu_action(ui, "关于 Git Graph Studio", true, "", BarAction::ShowAbout, &mut action);
         ui.separator();
         push_menu_action(ui, "退出", true, "关闭整个程序，也可直接点右上角关闭按钮", BarAction::Quit, &mut action);
         if let Some(action) = action {
-            ui.close();
+            egui::containers::Popup::close_all(ui.ctx());
             self.apply_bar_action(action, ctx);
         }
     }
@@ -4507,44 +4549,14 @@ impl Workspace {
     /// - `ctx`：egui 上下文
     fn toolbar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut action: Option<BarAction> = None;
-        let mut filter_changed = false;
-        let mut clear_focus = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             self.toolbar_left_group(ui, &mut action);
             if self.session.is_some() {
-                // 右侧预留固定宽度给开关组，搜索框吃掉中间剩余空间
-                let right_reserve = 452.0;
-                let search_w = (ui.available_width() - right_reserve).clamp(100.0, 360.0);
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("搜索提交 / 作者 / 哈希 / 分支（Ctrl+F）")
-                        .desired_width(search_w),
-                );
-                if search.changed() {
-                    filter_changed = true;
-                }
-                if self.focus_search {
-                    search.request_focus();
-                    self.focus_search = false;
-                }
-                if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    clear_focus = true;
-                    search.surrender_focus();
-                }
+                self.toolbar_search(ui, ctx);
                 self.toolbar_right_group(ui, &mut action);
             }
         });
-        if clear_focus {
-            self.filter.clear();
-            filter_changed = true;
-        }
-        if filter_changed {
-            self.rebuild_rows();
-            if !self.rows.is_empty() {
-                self.scroll_to_row = Some(0);
-            }
-        }
         if let Some(action) = action {
             self.apply_bar_action(action, ctx);
         }
@@ -4679,13 +4691,6 @@ impl Workspace {
             .clicked()
         {
             *action = Some(BarAction::ToggleCmdLog);
-        }
-        if ui
-            .selectable_label(self.light_theme, "浅色")
-            .on_hover_text("切换浅色或深色主题；浅色采用 GitHub 风格浅底配色，选择会自动保存")
-            .clicked()
-        {
-            *action = Some(BarAction::ToggleLightTheme);
         }
     }
 
@@ -7781,6 +7786,7 @@ impl GitGraphApp {
     /// # 返回值
     /// 应用实例
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        command::bind_context(&cc.egui_ctx);
         theme::install_fonts(&cc.egui_ctx);
         let config = config_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -8092,7 +8098,7 @@ impl GitGraphApp {
             self.workspaces[self.active].app_menu(ui, ctx);
         })
         .response
-        .on_hover_text("菜单：刷新、重置面板布局、命令历史与主题切换、身份与凭据设置、关于、退出");
+        .on_hover_text("菜单：刷新、重置面板布局、命令历史、主题（深色 / 浅色）、身份与凭据设置、关于、退出");
         ui.separator();
         let active = self.active;
         // 预留末尾 ＋ 按钮宽度，标签过多时在栏内横向滚动
@@ -8413,6 +8419,14 @@ impl GitGraphApp {
             workspace.poll_cred_test(&ctx);
             workspace.poll_all_diff();
         }
+        let pending_cmds = command::take_inbox();
+        if !pending_cmds.is_empty() {
+            for (request_id, call) in pending_cmds {
+                let result = self.execute_command(&call, &ctx);
+                command::complete(request_id, result);
+            }
+            ctx.request_repaint();
+        }
         if self.workspaces.iter().any(|ws| ws.busy.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -8453,7 +8467,6 @@ impl GitGraphApp {
         }
         let active = self.active;
         let key = self.workspaces[active].ui_key;
-        self.inject_shared(active);
         ui.push_id(("ggs_workspace", key), |ui| {
             self.workspaces[active].ui(ui);
         });
@@ -11780,10 +11793,10 @@ mod tests {
     /// # 返回值
     /// 仓库路径
     /// 测试专用配置目录守卫，生命周期内绑定当前线程的配置路径，结束时自动清理
-    struct TestConfigDirGuard(PathBuf);
+    pub(crate) struct TestConfigDirGuard(PathBuf);
 
     impl TestConfigDirGuard {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -11803,7 +11816,7 @@ mod tests {
         }
     }
 
-    fn test_repo(name: &str) -> std::path::PathBuf {
+    pub(crate) fn test_repo(name: &str) -> std::path::PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -13480,5 +13493,27 @@ mod tests {
         assert_ne!(expected_row, 0);
         assert_eq!(workspace.scroll_to_row, Some(expected_row));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证 ≡ 菜单显式设置浅色后不会被顶层共享状态二次注入覆盖回深色
+    #[test]
+    fn menu_set_light_theme_survives_chrome_inject_sync() {
+        let _guard = TestConfigDirGuard::new("menu_theme_sync");
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, false);
+        let mut app = GitGraphApp::from_config(None);
+        app.workspaces[0].apply_bar_action(BarAction::SetLightTheme(true), &ctx);
+        assert!(app.workspaces[0].light_theme);
+        app.collect_shared(app.active);
+        assert!(app.light_theme);
+        assert!(theme::is_light_mode());
+
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.show_chrome(ui));
+            output.textures_delta.clear();
+        }
+        assert!(app.light_theme);
+        assert!(theme::is_light_mode());
+        theme::apply_theme(&ctx, false);
     }
 }
