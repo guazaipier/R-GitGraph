@@ -6132,65 +6132,93 @@ impl Workspace {
         }
     }
 
+    /// 绘制关于弹窗，快捷键与操作说明按两列网格对齐
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_about_modal(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let resp = egui::Modal::new(Id::new("ggs_about")).show(ctx, |ui| {
+            ui.set_min_width(480.0);
+            ui.label(
+                RichText::new("Git Graph Studio")
+                    .size(18.0)
+                    .strong()
+                    .color(theme::fg_primary()),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("轻量级 Git 桌面客户端")
+                    .size(12.5)
+                    .color(theme::fg_muted()),
+            );
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("常用操作")
+                    .size(12.5)
+                    .strong()
+                    .color(theme::fg_primary()),
+            );
+            ui.add_space(4.0);
+            egui::Frame::NONE
+                .fill(theme::bg_card())
+                .stroke(Stroke::new(1.0, theme::border_soft()))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(452.0);
+                    egui::Grid::new("about_shortcuts_grid")
+                        .num_columns(2)
+                        .spacing([20.0, 8.0])
+                        .show(ui, |ui| {
+                            for (key, desc) in [
+                                ("F5", "刷新仓库"),
+                                ("Ctrl+O", "打开仓库（新标签页）"),
+                                ("Ctrl+W", "关闭当前仓库标签"),
+                                ("Ctrl+F", "聚焦搜索框，Esc 清空"),
+                                ("Ctrl+S", "保存正在编辑的文件"),
+                                ("双击分支", "检出分支"),
+                                ("右键分支", "合并、变基、重命名、删除"),
+                                ("右键提交", "新建分支、标签、拣选、回退、重置"),
+                                ("右键文件", "暂存、取消暂存、放弃更改"),
+                                ("拖动分隔条", "调整两侧面板宽度"),
+                                ("拖动标签", "合并到其它分组或拆分为独立面板"),
+                            ] {
+                                ui.add_sized(
+                                    [76.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new(key).size(12.5).color(theme::fg_primary()),
+                                    ),
+                                );
+                                ui.label(RichText::new(desc).size(12.5).color(theme::fg_secondary()));
+                                ui.end_row();
+                            }
+                        });
+                });
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("关闭").min_size(Vec2::new(64.0, 28.0)))
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+        if close || resp.should_close() {
+            self.about = false;
+        }
+    }
+
     /// 绘制当前模态弹窗
     ///
     /// # 参数
     /// - `ctx`：egui 上下文
     fn show_modal(&mut self, ctx: &egui::Context) {
         if self.about {
-            let mut close = false;
-            let resp = egui::Modal::new(Id::new("ggs_about")).show(ctx, |ui| {
-                ui.set_min_width(420.0);
-                ui.label(
-                    RichText::new("Git Graph Studio")
-                        .size(17.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "一个轻量级的 Git 桌面客户端：提交图与分支泳道布局移植自 VS Code Git Graph 扩展，\
-                         交互参考 Sublime Merge。所有读写操作都通过本机的 git 命令完成，常驻内存低、空闲时不占 CPU。",
-                    )
-                    .size(12.5)
-                    .color(theme::fg_secondary()),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("常用操作")
-                        .size(12.0)
-                        .strong()
-                        .color(theme::fg_primary()),
-                );
-                for line in [
-                    "F5            刷新仓库",
-                    "Ctrl+O     打开仓库（新标签页）",
-                    "Ctrl+W     关闭当前仓库标签",
-                    "Ctrl+F    聚焦搜索框（Esc 清空）",
-                    "Ctrl+S    保存正在编辑的未提交文件",
-                    "双击分支    检出分支",
-                    "右键分支    合并 / --no-ff / --squash / 重命名 / 删除",
-                    "右键提交    新建分支 / 标签 / 拣选 / 回退 / 重置 / 变基",
-                    "右键文件    暂存 / 取消暂存 / 放弃更改",
-                    "拖动分隔条  调整两侧面板宽度，两侧同时变化",
-                    "拖动标签    拖到标签栏并入该组，拖到面板边缘拆分为独立组",
-                ] {
-                    ui.label(
-                        RichText::new(line)
-                            .size(12.0)
-                            .font(FontId::new(12.0, FontFamily::Monospace))
-                            .color(theme::fg_secondary()),
-                    );
-                }
-                ui.add_space(10.0);
-                if ui.button("关闭").clicked() {
-                    close = true;
-                }
-            });
-            if close || resp.should_close() {
-                self.about = false;
-            }
+            self.show_about_modal(ctx);
         }
 
         let Some(modal) = self.modal.take() else { return };
