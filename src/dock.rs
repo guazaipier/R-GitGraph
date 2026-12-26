@@ -35,6 +35,8 @@ pub enum PanelId {
     Details,
     /// 文件内容查看与编辑面板，与更改默认同组并排
     FileView,
+    /// Git 历史命令查看面板，默认停靠在提交图下方
+    CmdLog,
 }
 
 impl PanelId {
@@ -49,6 +51,7 @@ impl PanelId {
             PanelId::Graph => "提交图",
             PanelId::Details => "更改",
             PanelId::FileView => "查看",
+            PanelId::CmdLog => "命令",
         }
     }
 
@@ -59,7 +62,9 @@ impl PanelId {
     pub fn fill(self) -> Color32 {
         match self {
             PanelId::Sidebar | PanelId::Files => theme::bg_panel_alt(),
-            PanelId::Graph | PanelId::Details | PanelId::FileView => theme::bg_panel(),
+            PanelId::Graph | PanelId::Details | PanelId::FileView | PanelId::CmdLog => {
+                theme::bg_panel()
+            }
         }
     }
 
@@ -73,6 +78,7 @@ impl PanelId {
             PanelId::Files => Vec2::new(180.0, 160.0),
             PanelId::Graph => Vec2::new(260.0, 160.0),
             PanelId::Details | PanelId::FileView => Vec2::new(300.0, 160.0),
+            PanelId::CmdLog => Vec2::new(360.0, 140.0),
         }
     }
 
@@ -224,6 +230,42 @@ impl DockLayout {
             return false;
         }
         self.insert_view_after(view, anchor, false)
+    }
+
+    /// 确保指定面板存在于停靠树中，缺失时在参考面板下方纵向拆分出新标签组
+    ///
+    /// # 参数
+    /// - `view`：要补入的面板
+    /// - `anchor`：参考面板，找不到时回退到第一个标签组
+    ///
+    /// # 返回值
+    /// 本次发生了补入返回 true，原本已存在返回 false
+    pub fn ensure_docked_below(&mut self, view: PanelId, anchor: PanelId) -> bool {
+        if view == anchor || group_path(&self.root, view).is_some() {
+            return false;
+        }
+        let target = if group_path(&self.root, anchor).is_some() {
+            anchor
+        } else if let Some(first) = first_tab(&self.root) {
+            first
+        } else {
+            self.root = DockNode::Group(DockGroup::single(view));
+            return true;
+        };
+        let Some(path) = group_path(&self.root, target) else {
+            return false;
+        };
+        let Some(existing) = node_at(&self.root, &path).cloned() else {
+            return false;
+        };
+        let DockNode::Group(group) = existing else {
+            return false;
+        };
+        let mut split = split_node(group, view, DockSide::Bottom);
+        if let DockNode::Split { ratio, .. } = &mut split {
+            *ratio = 0.68;
+        }
+        replace_node_at(&mut self.root, &path, split)
     }
 
     /// 激活指定面板所在的标签组并把它切为当前标签
@@ -1894,5 +1936,23 @@ mod tests {
                 assert_eq!(active, PanelId::Details);
             }
         }
+    }
+
+    /// 命令历史面板按需插入到提交图下方且不改动默认三栏结构
+    #[test]
+    fn ensure_docked_below_inserts_under_graph_once() {
+        let mut layout = DockLayout::default_for(Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(1600.0, 900.0),
+        ));
+        assert!(!layout.contains(PanelId::CmdLog));
+        assert!(layout.ensure_docked_below(PanelId::CmdLog, PanelId::Graph));
+        assert!(layout.contains(PanelId::CmdLog));
+        assert!(!layout.ensure_docked_below(PanelId::CmdLog, PanelId::Graph));
+
+        let graph_path = group_path(&layout.root, PanelId::Graph).unwrap();
+        let cmd_path = group_path(&layout.root, PanelId::CmdLog).unwrap();
+        assert_eq!(graph_path, vec![1, 0, 0]);
+        assert_eq!(cmd_path, vec![1, 0, 1]);
     }
 }

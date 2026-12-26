@@ -1,0 +1,407 @@
+//! Git 命令执行历史缓冲，供命令历史面板查询与展示
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// 最多保留的命令记录条数，超出后丢弃最早的记录
+const MAX_RECORDS: usize = 400;
+/// 单条标准输出或错误输出的最大保留字节数
+const MAX_TEXT_BYTES: usize = 160 * 1024;
+
+/// 一次 git 命令的执行记录
+#[derive(Debug)]
+pub struct CmdRecord {
+    /// 递增记录编号，用于跨帧稳定选中
+    pub id: u64,
+    /// 命令作用的仓库或工作目录
+    pub cwd: Option<PathBuf>,
+    /// 供展示的完整命令行文本（以 git 开头）
+    pub command_text: String,
+    /// 面向用户的简短操作摘要
+    pub summary: String,
+    /// 退出是否成功
+    pub ok: bool,
+    /// 进程退出码，未能启动进程时为 None
+    pub code: Option<i32>,
+    /// 执行耗时（毫秒）
+    pub duration_ms: u64,
+    /// 标准输出文本
+    pub stdout: String,
+    /// 标准错误输出文本
+    pub stderr: String,
+}
+
+struct CmdLogState {
+    next_id: u64,
+    items: VecDeque<Arc<CmdRecord>>,
+}
+
+impl CmdLogState {
+    /// 新建空状态
+    ///
+    /// # 返回值
+    /// 初始状态实例
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            items: VecDeque::new(),
+        }
+    }
+}
+
+static STATE: OnceLock<Mutex<CmdLogState>> = OnceLock::new();
+
+/// 取全局缓冲锁
+///
+/// # 返回值
+/// 互斥锁守卫，锁中毒时恢复内部数据继续使用
+fn lock_state() -> std::sync::MutexGuard<'static, CmdLogState> {
+    STATE
+        .get_or_init(|| Mutex::new(CmdLogState::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 记录一条 git 命令执行结果
+///
+/// # 参数
+/// - `process_cwd`：子进程工作目录，命令未带 `-C` 时作为目录回退
+/// - `raw_args`：传给 git 的原始参数（含内部 `-C` 与 `-c` 参数）
+/// - `ok`：命令是否执行成功
+/// - `code`：退出码
+/// - `duration_ms`：执行耗时毫秒数
+/// - `stdout`：标准输出
+/// - `stderr`：标准错误输出
+#[allow(clippy::too_many_arguments)]
+pub fn record(
+    process_cwd: Option<&Path>,
+    raw_args: &[String],
+    ok: bool,
+    code: Option<i32>,
+    duration_ms: u64,
+    stdout: &str,
+    stderr: &str,
+) {
+    let (args, cwd) = clean_args(raw_args, process_cwd);
+    let mut state = lock_state();
+    let id = state.next_id;
+    state.next_id += 1;
+    let item = Arc::new(CmdRecord {
+        id,
+        summary: summary_for(&args),
+        command_text: format_command(&args),
+        cwd,
+        ok,
+        code,
+        duration_ms,
+        stdout: truncate_text(stdout),
+        stderr: truncate_text(stderr),
+    });
+    state.items.push_front(item);
+    while state.items.len() > MAX_RECORDS {
+        state.items.pop_back();
+    }
+}
+
+/// 清空全部历史命令记录
+pub fn clear() {
+    lock_state().items.clear();
+}
+
+/// 按时间从新到旧取出快照
+///
+/// # 返回值
+/// 记录列表快照，最新执行的排在最前
+pub fn snapshot() -> Vec<Arc<CmdRecord>> {
+    lock_state().items.iter().cloned().collect()
+}
+
+/// 剥离内部 `-C` 与固定 `-c` 包装参数
+///
+/// # 参数
+/// - `raw_args`：原始 git 参数
+/// - `process_cwd`：子进程当前目录
+///
+/// # 返回值
+/// 干净的 git 参数与命令作用的目录
+fn clean_args(raw_args: &[String], process_cwd: Option<&Path>) -> (Vec<String>, Option<PathBuf>) {
+    let mut cleaned = Vec::with_capacity(raw_args.len());
+    let mut cwd: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < raw_args.len() {
+        match raw_args[i].as_str() {
+            "-C" if i + 1 < raw_args.len() => {
+                if cwd.is_none() {
+                    cwd = Some(PathBuf::from(&raw_args[i + 1]));
+                }
+                i += 2;
+            }
+            "-c" if i + 1 < raw_args.len()
+                && matches!(
+                    raw_args[i + 1].as_str(),
+                    "core.quotepath=false" | "color.ui=false"
+                ) =>
+            {
+                i += 2;
+            }
+            _ => {
+                cleaned.push(raw_args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    (cleaned, cwd.or_else(|| process_cwd.map(Path::to_path_buf)))
+}
+
+/// 把参数列表格式化为可读的 `git ...` 命令文本
+///
+/// # 参数
+/// - `args`：干净的 git 参数
+///
+/// # 返回值
+/// 带引号保护的命令展示串
+fn format_command(args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push("git".to_owned());
+    for arg in args {
+        if arg.is_empty() || arg.contains(char::is_whitespace) || arg.contains('"') {
+            let escaped = arg.replace('"', "\\\"");
+            parts.push(format!("\"{escaped}\""));
+        } else {
+            parts.push(arg.clone());
+        }
+    }
+    parts.join(" ")
+}
+
+/// 截断超长输出文本，避免单条记录占用过多内存
+///
+/// # 参数
+/// - `text`：原始输出
+///
+/// # 返回值
+/// 保留头部内容的文本，超限时附截断提示
+fn truncate_text(text: &str) -> String {
+    if text.len() <= MAX_TEXT_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].to_owned();
+    out.push_str("\n…（输出过长，后续内容已省略）\n");
+    out
+}
+
+/// 根据 git 子命令与参数归纳中文操作摘要
+///
+/// # 参数
+/// - `args`：干净的 git 参数
+///
+/// # 返回值
+/// 列表首行展示的简短摘要
+pub fn summary_for(args: &[String]) -> String {
+    let sub = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .unwrap_or("");
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    match sub {
+        "status" => "查看工作区状态".into(),
+        "log" | "rev-list" => "读取提交记录".into(),
+        "diff" | "diff-index" | "diff-files" => "查看文件差异".into(),
+        "show" => "读取提交或对象详情".into(),
+        "commit" => if has("--amend") { "修正上次提交" } else { "提交更改" }.into(),
+        "checkout" => checkout_summary(&has),
+        "switch" => "切换分支".into(),
+        "branch" => branch_summary(&has),
+        "add" => "暂存文件".into(),
+        "rm" => "从仓库移除文件".into(),
+        "mv" => "移动或重命名文件".into(),
+        "fetch" => "获取远程更新".into(),
+        "pull" => "拉取远程更新".into(),
+        "push" => if has("--delete") { "删除远程分支" } else { "推送提交到远程" }.into(),
+        "merge" => "合并分支".into(),
+        "rebase" => rebase_summary(&has),
+        "cherry-pick" => "拣选提交".into(),
+        "revert" => "还原指定提交".into(),
+        "reset" => "重置提交或暂存区".into(),
+        "stash" => "储藏或恢复工作区更改".into(),
+        "tag" => "创建或删除标签".into(),
+        "remote" => "查看或修改远程仓库".into(),
+        "config" => "读取或设置 git 配置".into(),
+        "clone" => "克隆远程仓库".into(),
+        "init" => "初始化本地仓库".into(),
+        "ls-files" => "列出仓库跟踪文件".into(),
+        "ls-tree" => "读取目录文件树".into(),
+        "cat-file" => "读取 git 对象内容".into(),
+        "rev-parse" => "解析仓库路径或引用".into(),
+        "check-ignore" => "检查文件忽略规则".into(),
+        "blame" => "查看文件逐行作者".into(),
+        "worktree" => "管理工作树".into(),
+        other => format!("执行 git {other}").trim_end().to_owned(),
+    }
+}
+
+/// 归纳 checkout 子命令摘要
+///
+/// # 参数
+/// - `has`：参数中是否包含指定旗标的判断函数
+///
+/// # 返回值
+/// 操作摘要文本
+fn checkout_summary(has: &dyn Fn(&str) -> bool) -> String {
+    if has("-b") || has("-B") {
+        "新建并切换分支".into()
+    } else {
+        "检出分支或提交".into()
+    }
+}
+
+/// 归纳 branch 子命令摘要
+///
+/// # 参数
+/// - `has`：参数中是否包含指定旗标的判断函数
+///
+/// # 返回值
+/// 操作摘要文本
+fn branch_summary(has: &dyn Fn(&str) -> bool) -> String {
+    if has("-d") || has("-D") {
+        "删除分支".into()
+    } else if has("-m") || has("-M") {
+        "重命名分支".into()
+    } else if has("-c") || has("-C") {
+        "新建分支".into()
+    } else {
+        "查询分支列表".into()
+    }
+}
+
+/// 归纳 rebase 子命令摘要
+///
+/// # 参数
+/// - `has`：参数中是否包含指定旗标的判断函数
+///
+/// # 返回值
+/// 操作摘要文本
+fn rebase_summary(has: &dyn Fn(&str) -> bool) -> String {
+    if has("--continue") {
+        "继续变基".into()
+    } else if has("--abort") {
+        "中止变基".into()
+    } else {
+        "变基到目标分支".into()
+    }
+}
+
+impl CmdRecord {
+    /// 判断记录是否匹配当前筛选条件
+    ///
+    /// # 参数
+    /// - `needle`：已转为小写的筛选关键字，空串匹配全部
+    /// - `only_failed`：是否只看失败命令
+    ///
+    /// # 返回值
+    /// 符合筛选条件返回 true
+    pub fn matches(&self, needle: &str, only_failed: bool) -> bool {
+        if only_failed && self.ok {
+            return false;
+        }
+        if needle.is_empty() {
+            return true;
+        }
+        self.command_text.to_lowercase().contains(needle)
+            || self.summary.to_lowercase().contains(needle)
+            || self
+                .cwd
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_lowercase().contains(needle))
+                .unwrap_or(false)
+    }
+
+    /// 供复制与展示的标准输出与错误输出拼接文本
+    ///
+    /// # 返回值
+    /// 合并后的输出文本
+    pub fn combined_output(&self) -> String {
+        if self.stderr.is_empty() {
+            return self.stdout.clone();
+        }
+        if self.stdout.is_empty() {
+            return self.stderr.clone();
+        }
+        format!("{}\n{}", self.stdout, self.stderr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 内部包装参数被剥离并提取仓库目录
+    #[test]
+    fn clean_args_strips_internal_flags_and_extracts_repo() {
+        let raw: Vec<String> = [
+            "-C",
+            "/repo/work",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "color.ui=false",
+            "commit",
+            "-m",
+            "fix bug",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (cleaned, cwd) = clean_args(&raw, None);
+        assert_eq!(cleaned, vec!["commit", "-m", "fix bug"]);
+        assert_eq!(cwd.as_deref(), Some(Path::new("/repo/work")));
+        assert_eq!(
+            format_command(&cleaned),
+            "git commit -m \"fix bug\""
+        );
+    }
+
+    /// 摘要归纳与截断逻辑正确
+    #[test]
+    fn summary_and_truncate_behave_as_expected() {
+        assert_eq!(
+            summary_for(&["checkout".into(), "-b".into(), "topic".into()]),
+            "新建并切换分支"
+        );
+        assert_eq!(
+            summary_for(&["status".into(), "--short".into()]),
+            "查看工作区状态"
+        );
+        let long = "汉".repeat(MAX_TEXT_BYTES);
+        let cut = truncate_text(&long);
+        assert!(cut.ends_with("已省略）\n"));
+        assert!(cut.len() <= MAX_TEXT_BYTES + 64);
+    }
+
+    /// 新记录排在最前，失败筛选与清空生效
+    #[test]
+    fn record_orders_newest_first_and_filters_failures() {
+        clear();
+        let args_ok: Vec<String> = vec!["status".into()];
+        let args_bad: Vec<String> = vec!["merge".into(), "nope".into()];
+        record(None, &args_ok, true, Some(0), 12, "clean\n", "");
+        record(None, &args_bad, false, Some(1), 30, "", "conflict\n");
+        let all = snapshot();
+        assert_eq!(all.len(), 2);
+        assert!(!all[0].ok);
+        assert_eq!(all[0].code, Some(1));
+        assert!(all[0].matches("", true));
+        assert!(!all[1].matches("", true));
+        assert!(all[1].matches("status", false));
+        assert!(!all[1].matches("不存在的关键字xyz", false));
+        assert_eq!(all[0].combined_output(), "conflict\n");
+        clear();
+        assert!(snapshot().is_empty());
+    }
+}

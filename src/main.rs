@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod cmd_log;
 mod conflict;
 mod creds;
 mod diff;

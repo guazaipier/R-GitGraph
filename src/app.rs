@@ -14,6 +14,7 @@ use egui::{
     RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 
+use crate::cmd_log;
 use crate::conflict::{self, Choice, Segment};
 use crate::creds;
 use crate::diff::{self, parse_diff, DiffKind, DiffLine, SideRow, MAX_DIFF_LINES};
@@ -817,6 +818,7 @@ enum BarAction {
     ToggleDetails,
     ToggleFiles,
     ToggleLightTheme,
+    ToggleCmdLog,
     ResetLayout,
     NewBranchAtHead,
     NewTagAtHead,
@@ -1252,6 +1254,9 @@ struct Config {
     /// 是否使用 GitHub 风格浅色主题
     #[serde(default)]
     light_theme: bool,
+    /// 是否显示 Git 命令历史面板
+    #[serde(default)]
+    show_cmd_log: bool,
 }
 
 /// serde 默认值辅助函数
@@ -1328,6 +1333,16 @@ struct Workspace {
     show_files: bool,
     /// 是否使用浅色主题
     light_theme: bool,
+    /// 是否显示 Git 命令历史停靠面板
+    show_cmd_log: bool,
+    /// 下次绘制停靠布局时把命令历史标签切到前台
+    cmd_log_reveal: bool,
+    /// 命令历史列表的筛选关键字
+    cmd_log_filter: String,
+    /// 命令历史是否只显示失败命令
+    cmd_log_only_failed: bool,
+    /// 命令历史当前选中的记录编号
+    cmd_log_selected: Option<u64>,
     /// 工作区文件树模型与展开筛选状态
     file_tree: FileTree,
     /// 文件树中当前高亮选中的文件或目录路径
@@ -1469,6 +1484,7 @@ pub struct GitGraphApp {
     show_details: bool,
     show_files: bool,
     light_theme: bool,
+    show_cmd_log: bool,
     side_by_side: bool,
     ssh_key: Option<String>,
     about: bool,
@@ -1557,6 +1573,11 @@ impl Workspace {
             show_details,
             show_files,
             light_theme: false,
+            show_cmd_log: false,
+            cmd_log_reveal: false,
+            cmd_log_filter: String::new(),
+            cmd_log_only_failed: false,
+            cmd_log_selected: None,
             file_tree: FileTree::default(),
             file_selected: None,
             file_viewers: Vec::new(),
@@ -1614,6 +1635,7 @@ impl Workspace {
             ssh_key: self.ssh_key.clone(),
             dock_layout: self.dock_layout.clone(),
             light_theme: self.light_theme,
+            show_cmd_log: self.show_cmd_log,
         };
         if let Ok(text) = serde_json::to_string_pretty(&config) {
             let _ = std::fs::write(path, text);
@@ -2482,6 +2504,13 @@ impl Workspace {
             BarAction::ToggleLightTheme => {
                 self.light_theme = !self.light_theme;
                 theme::apply_theme(ctx, self.light_theme);
+                self.save_config();
+            }
+            BarAction::ToggleCmdLog => {
+                self.show_cmd_log = !self.show_cmd_log;
+                if self.show_cmd_log {
+                    self.cmd_log_reveal = true;
+                }
                 self.save_config();
             }
             BarAction::ResetLayout => {
@@ -4448,6 +4477,7 @@ impl Workspace {
         let idle = self.busy.is_none();
         push_menu_action(ui, "刷新（F5）", self.session.is_some() && idle, "重新读取分支、提交与工作区状态", BarAction::Refresh, &mut action);
         push_menu_action(ui, "重置面板布局", idle, "恢复默认布局：左侧仓库与文件并排标签，右侧提交图、更改与文件内容标签组", BarAction::ResetLayout, &mut action);
+        push_menu_action(ui, if self.show_cmd_log { "隐藏 Git 命令历史" } else { "显示 Git 命令历史" }, true, "打开 Sublime Merge 风格的命令历史面板，查看执行过的 git 命令、退出码与完整输出", BarAction::ToggleCmdLog, &mut action);
         push_menu_action(ui, if self.light_theme { "切换为深色主题" } else { "切换为浅色主题" }, true, "在默认深色与 GitHub 风格浅色背景之间切换", BarAction::ToggleLightTheme, &mut action);
         ui.separator();
         push_menu_action(ui, "身份、远程与凭据设置…", self.session.is_some(), "管理身份、远程地址、分支上游、SSH 密钥与凭据助手", BarAction::OpenCredentials, &mut action);
@@ -4474,7 +4504,7 @@ impl Workspace {
             self.toolbar_left_group(ui, &mut action);
             if self.session.is_some() {
                 // 右侧预留固定宽度给开关组，搜索框吃掉中间剩余空间
-                let right_reserve = 396.0;
+                let right_reserve = 452.0;
                 let search_w = (ui.available_width() - right_reserve).clamp(100.0, 360.0);
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
@@ -4632,6 +4662,13 @@ impl Workspace {
             .clicked()
         {
             *action = Some(BarAction::ToggleDetails);
+        }
+        if ui
+            .selectable_label(self.show_cmd_log, "命令")
+            .on_hover_text("显示或隐藏 Git 命令历史面板（默认在提交图下方，左侧列命令、右侧看输出）")
+            .clicked()
+        {
+            *action = Some(BarAction::ToggleCmdLog);
         }
         if ui
             .selectable_label(self.light_theme, "浅色")
@@ -7004,6 +7041,17 @@ impl Workspace {
         if layout.ensure_view(dock::PanelId::FileView, dock::PanelId::Details) {
             self.layout_dirty = true;
         }
+        if self.show_cmd_log {
+            if layout.ensure_docked_below(dock::PanelId::CmdLog, dock::PanelId::Graph) {
+                self.layout_dirty = true;
+            }
+            if self.cmd_log_reveal {
+                self.cmd_log_reveal = false;
+                if layout.activate_view(dock::PanelId::CmdLog) {
+                    self.layout_dirty = true;
+                }
+            }
+        }
         if self.file_viewer_reveal {
             self.file_viewer_reveal = false;
             if !self.file_viewers.is_empty() && layout.activate_view(dock::PanelId::FileView) {
@@ -7015,11 +7063,13 @@ impl Workspace {
         let details_shown = has_repo && self.show_details;
         let files_shown = has_repo && self.show_files;
         let file_view_shown = has_repo && !self.file_viewers.is_empty();
+        let cmd_log_shown = has_repo && self.show_cmd_log;
         let visible = move |view: dock::PanelId| match view {
             dock::PanelId::Sidebar | dock::PanelId::Graph => has_repo,
             dock::PanelId::Details => details_shown,
             dock::PanelId::Files => files_shown,
             dock::PanelId::FileView => file_view_shown,
+            dock::PanelId::CmdLog => cmd_log_shown,
         };
         let title_of = |view: dock::PanelId| view.title().to_owned();
         // 面板不再相互重叠，滚动由各面板内部的滚动区按悬停自行处理
@@ -7029,6 +7079,7 @@ impl Workspace {
             dock::PanelId::Graph => self.graph_panel(ui, ctx),
             dock::PanelId::Details => self.details_panel(ui, ctx),
             dock::PanelId::FileView => self.file_view_panel(ui),
+            dock::PanelId::CmdLog => self.cmd_log_panel(ui),
         };
         let changed = dock::show_dock(
             ui,
@@ -7403,6 +7454,122 @@ impl Workspace {
         self.apply_viewer_cmds(cmds);
     }
 
+    /// 绘制 Git 命令历史面板：顶部筛选栏与左侧命令列表、右侧输出详情
+    ///
+    /// # 参数
+    /// - `ui`：面板内容区界面
+    fn cmd_log_panel(&mut self, ui: &mut Ui) {
+        let all = cmd_log::snapshot();
+        let needle = self.cmd_log_filter.trim().to_lowercase();
+        let filtered: Vec<std::sync::Arc<cmd_log::CmdRecord>> = all
+            .iter()
+            .filter(|rec| rec.matches(&needle, self.cmd_log_only_failed))
+            .cloned()
+            .collect();
+        self.cmd_log_toolbar(ui, all.len(), filtered.len());
+        if !filtered.iter().any(|rec| Some(rec.id) == self.cmd_log_selected) {
+            self.cmd_log_selected = filtered.first().map(|rec| rec.id);
+        }
+        if all.is_empty() {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("暂无命令记录：执行拉取、提交或点击仓库后，这里会自动列出所有 git 调用")
+                    .size(12.0)
+                    .color(theme::fg_muted()),
+            );
+            return;
+        }
+        let total_w = ui.available_width();
+        let body_h = ui.available_height().max(40.0);
+        let left_w = (total_w * 0.38).clamp(120.0, (total_w - 220.0).max(120.0));
+        let selected = self.cmd_log_selected;
+        let mut picked = None;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, body_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    picked = cmd_log_list(ui, &filtered, selected, self.ui_key);
+                },
+            );
+            let rule_w = ui.spacing().item_spacing.x + 1.0;
+            let (rule_rect, _) =
+                ui.allocate_exact_size(Vec2::new(rule_w, body_h), Sense::hover());
+            ui.painter().vline(
+                rule_rect.left() + rule_w * 0.5,
+                rule_rect.y_range(),
+                Stroke::new(1.0, theme::border_soft()),
+            );
+            let right_w = ui.available_width().max(60.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, body_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    let current = filtered
+                        .iter()
+                        .find(|rec| Some(rec.id) == selected)
+                        .or_else(|| filtered.first())
+                        .map(|rec| rec.as_ref());
+                    cmd_log_detail(ui, current, self.ui_key);
+                },
+            );
+        });
+        if let Some(id) = picked {
+            self.cmd_log_selected = Some(id);
+        }
+    }
+
+    /// 绘制命令历史面板顶部工具条：标题、数量、筛选框、仅失败与清空关闭按钮
+    ///
+    /// # 参数
+    /// - `ui`：工具条所在界面
+    /// - `total`：历史记录总数
+    /// - `shown`：筛选后命中的条数
+    fn cmd_log_toolbar(&mut self, ui: &mut Ui, total: usize, shown: usize) {
+        egui::Frame::NONE
+            .fill(theme::bg_panel_alt())
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("命令历史")
+                            .size(12.0)
+                            .strong()
+                            .color(theme::fg_primary()),
+                    );
+                    let count = if shown == total {
+                        format!("{total} 条")
+                    } else {
+                        format!("{shown} / {total} 条")
+                    };
+                    ui.label(RichText::new(count).size(11.0).color(theme::fg_muted()));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cmd_log_filter)
+                            .hint_text("筛选命令、目录或摘要")
+                            .desired_width(170.0),
+                    );
+                    ui.checkbox(&mut self.cmd_log_only_failed, "仅看失败");
+                    if ui
+                        .small_button("清空")
+                        .on_hover_text("清空已记录的命令列表（不修改仓库内容）")
+                        .clicked()
+                    {
+                        cmd_log::clear();
+                        self.cmd_log_selected = None;
+                    }
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("收起命令历史面板，可点工具栏「命令」重新打开")
+                        .clicked()
+                    {
+                        self.show_cmd_log = false;
+                        self.save_config();
+                    }
+                });
+            });
+    }
+
     /// 绘制文件内容面板顶部的多文件标签栏
     ///
     /// # 参数
@@ -7632,6 +7799,7 @@ impl GitGraphApp {
             show_details: config.as_ref().map(|c| c.show_details).unwrap_or(true),
             show_files: config.as_ref().map(|c| c.show_files).unwrap_or(true),
             light_theme: config.as_ref().map(|c| c.light_theme).unwrap_or(false),
+            show_cmd_log: config.as_ref().map(|c| c.show_cmd_log).unwrap_or(false),
             side_by_side: config.as_ref().map(|c| c.side_by_side).unwrap_or(false),
             ssh_key: config.as_ref().and_then(|c| c.ssh_key.clone()),
             about: false,
@@ -7678,6 +7846,7 @@ impl GitGraphApp {
             self.dock_layout.clone(),
         );
         workspace.light_theme = self.light_theme;
+        workspace.show_cmd_log = self.show_cmd_log;
         workspace
     }
 
@@ -7691,6 +7860,7 @@ impl GitGraphApp {
         let show_details = self.show_details;
         let show_files = self.show_files;
         let light_theme = self.light_theme;
+        let show_cmd_log = self.show_cmd_log;
         let side_by_side = self.side_by_side;
         let about = self.about;
         let dock_layout = self.dock_layout.clone();
@@ -7700,6 +7870,7 @@ impl GitGraphApp {
             workspace.show_details = show_details;
             workspace.show_files = show_files;
             workspace.light_theme = light_theme;
+            workspace.show_cmd_log = show_cmd_log;
             workspace.side_by_side = side_by_side;
             workspace.about = about;
             workspace.dock_layout = dock_layout;
@@ -7718,18 +7889,20 @@ impl GitGraphApp {
                 workspace.show_details,
                 workspace.show_files,
                 workspace.light_theme,
+                workspace.show_cmd_log,
                 workspace.side_by_side,
                 workspace.about,
                 workspace.dock_layout.clone(),
             )
         });
-        if let Some((recent, ssh_key, show_details, show_files, light_theme, side_by_side, about, dock_layout)) = snapshot
+        if let Some((recent, ssh_key, show_details, show_files, light_theme, show_cmd_log, side_by_side, about, dock_layout)) = snapshot
         {
             self.recent = recent;
             self.ssh_key = ssh_key;
             self.show_details = show_details;
             self.show_files = show_files;
             self.light_theme = light_theme;
+            self.show_cmd_log = show_cmd_log;
             self.side_by_side = side_by_side;
             self.about = about;
             self.dock_layout = dock_layout;
@@ -7903,7 +8076,7 @@ impl GitGraphApp {
             self.workspaces[self.active].app_menu(ui, ctx);
         })
         .response
-        .on_hover_text("菜单：刷新、重置面板布局、身份与凭据设置、关于、退出");
+        .on_hover_text("菜单：刷新、重置面板布局、命令历史与主题切换、身份与凭据设置、关于、退出");
         ui.separator();
         let active = self.active;
         // 预留末尾 ＋ 按钮宽度，标签过多时在栏内横向滚动
@@ -9986,6 +10159,260 @@ fn paint_expand_arrow(painter: &egui::Painter, center: Pos2, expanded: bool) {
         theme::fg_secondary(),
         Stroke::NONE,
     ));
+}
+
+/// 绘制命令历史左侧命令列表
+///
+/// # 参数
+/// - `ui`：列表所在界面
+/// - `records`：筛选后的命令记录（新到旧）
+/// - `selected`：当前选中的记录编号
+/// - `ui_key`：工作区编号，用于隔离滚动区标识
+///
+/// # 返回值
+/// 本次被点击选中的记录编号
+fn cmd_log_list(
+    ui: &mut Ui,
+    records: &[std::sync::Arc<cmd_log::CmdRecord>],
+    selected: Option<u64>,
+    ui_key: u64,
+) -> Option<u64> {
+    if records.is_empty() {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("没有匹配的命令，试试清空筛选或关闭「仅看失败」")
+                .size(11.5)
+                .color(theme::fg_muted()),
+        );
+        return None;
+    }
+    let mut picked = None;
+    ScrollArea::vertical()
+        .id_salt(("cmd_log_list", ui_key))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for rec in records {
+                if cmd_log_row(ui, rec, Some(rec.id) == selected) {
+                    picked = Some(rec.id);
+                }
+            }
+        });
+    picked
+}
+
+/// 绘制命令历史列表中的单行：状态圆标、操作摘要、完整 git 命令与耗时
+///
+/// # 参数
+/// - `ui`：行所在界面
+/// - `rec`：命令记录
+/// - `selected`：是否为当前选中行
+///
+/// # 返回值
+/// 本行被鼠标左键点击时为 true
+fn cmd_log_row(ui: &mut Ui, rec: &cmd_log::CmdRecord, selected: bool) -> bool {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, CornerRadius::ZERO, theme::bg_selected());
+    } else if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::ZERO, theme::bg_hover());
+    }
+    let badge_center = Pos2::new(rect.left() + 15.0, rect.top() + 18.0);
+    painter.circle_filled(
+        badge_center,
+        7.5,
+        if rec.ok { theme::green() } else { theme::red() },
+    );
+    painter.text(
+        badge_center + Vec2::new(0.0, -0.5),
+        Align2::CENTER_CENTER,
+        if rec.ok { "✓" } else { "!" },
+        FontId::new(10.0, FontFamily::Proportional),
+        Color32::WHITE,
+    );
+    let dur_text = format!("{} ms", rec.duration_ms);
+    let dur_font = FontId::new(10.0, FontFamily::Proportional);
+    let dur_galley = painter.layout_no_wrap(dur_text, dur_font.clone(), theme::fg_muted());
+    let text_right = rect.right() - 8.0;
+    let dur_w = dur_galley.size().x;
+    painter.galley(
+        Pos2::new(text_right - dur_w, rect.top() + 9.0),
+        dur_galley,
+        theme::fg_muted(),
+    );
+    let text_x = rect.left() + 28.0;
+    let max_w = (text_right - dur_w - 8.0 - text_x).max(20.0);
+    let sum_galley = fit_text(
+        painter,
+        &rec.summary,
+        FontId::new(12.0, FontFamily::Proportional),
+        if selected { theme::fg_bright() } else { theme::fg_primary() },
+        max_w,
+    );
+    painter.galley(Pos2::new(text_x, rect.top() + 8.0), sum_galley, theme::fg_primary());
+    let cmd_galley = fit_text(
+        painter,
+        &rec.command_text,
+        FontId::new(11.0, FontFamily::Monospace),
+        theme::fg_secondary(),
+        (text_right - text_x).max(20.0),
+    );
+    painter.galley(Pos2::new(text_x, rect.top() + 26.0), cmd_galley, theme::fg_secondary());
+    painter.hline(
+        rect.left()..=rect.right(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, theme::border_soft()),
+    );
+    resp.context_menu(|ui| {
+        ui.set_min_width(160.0);
+        if ui.button("复制 git 命令").clicked() {
+            ui.ctx().copy_text(rec.command_text.clone());
+            ui.close();
+        }
+        if ui.button("复制命令输出").clicked() {
+            ui.ctx().copy_text(rec.combined_output());
+            ui.close();
+        }
+    });
+    resp.clicked()
+}
+
+/// 绘制命令历史右侧详情：状态与耗时、可复制命令与目录、只读完整输出文本框
+///
+/// # 参数
+/// - `ui`：详情所在界面
+/// - `rec`：当前选中的命令记录，未选中时为 None
+/// - `ui_key`：工作区编号，用于隔离滚动与输入状态标识
+fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64) {
+    let Some(rec) = rec else {
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("没有选中命令；调整筛选条件或执行新的操作后再查看")
+                .size(12.0)
+                .color(theme::fg_muted()),
+        );
+        return;
+    };
+    egui::Frame::NONE
+        .fill(theme::bg_panel_alt())
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (status, color) = if rec.ok {
+                    ("✓ 执行成功".to_owned(), theme::green())
+                } else {
+                    let code = rec.code.map(|c| c.to_string()).unwrap_or_else(|| "无".into());
+                    (format!("× 执行失败（退出码 {code}）"), theme::red())
+                };
+                ui.label(RichText::new(status).size(12.0).strong().color(color));
+                ui.label(
+                    RichText::new(format!("耗时 {} ms", rec.duration_ms))
+                        .size(11.0)
+                        .color(theme::fg_muted()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("复制命令").clicked() {
+                        ui.ctx().copy_text(rec.command_text.clone());
+                    }
+                    if ui
+                        .add_enabled(
+                            !rec.stdout.is_empty() || !rec.stderr.is_empty(),
+                            egui::Button::new("复制输出"),
+                        )
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(rec.combined_output());
+                    }
+                });
+            });
+        });
+    cmd_log_meta_grid(ui, rec, ui_key);
+    cmd_log_output_box(ui, rec, ui_key);
+}
+
+/// 绘制命令详情中的命令行与工作目录元信息网格
+///
+/// # 参数
+/// - `ui`：网格所在界面
+/// - `rec`：当前选中的命令记录
+/// - `ui_key`：工作区编号
+fn cmd_log_meta_grid(ui: &mut Ui, rec: &cmd_log::CmdRecord, ui_key: u64) {
+    egui::Frame::NONE
+        .fill(theme::bg_panel())
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new(("cmd_log_meta_grid", ui_key))
+                .num_columns(2)
+                .spacing([8.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("命令").size(11.0).color(theme::fg_muted()));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&rec.command_text)
+                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                .color(theme::fg_primary()),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("目录").size(11.0).color(theme::fg_muted()));
+                    let dir = rec
+                        .cwd
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "当前进程目录".into());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(dir).size(11.0).color(theme::fg_secondary()),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                    ui.end_row();
+                });
+        });
+}
+
+/// 绘制命令输出的只读可全选文本区
+///
+/// # 参数
+/// - `ui`：输出区所在界面
+/// - `rec`：命令记录
+/// - `ui_key`：工作区编号
+fn cmd_log_output_box(ui: &mut Ui, rec: &cmd_log::CmdRecord, ui_key: u64) {
+    let box_h = (ui.available_height() - 6.0).max(40.0);
+    let text_w = (ui.available_width() - 28.0).max(40.0);
+    let mut text = rec.combined_output();
+    if text.is_empty() {
+        ui.label(
+            RichText::new("（该命令没有文本输出）")
+                .size(11.5)
+                .color(theme::fg_muted()),
+        );
+        return;
+    }
+    ScrollArea::vertical()
+        .id_salt(("cmd_log_output_scroll", ui_key, rec.id))
+        .auto_shrink([false, false])
+        .max_height(box_h)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut text)
+                    .font(FontId::new(11.5, FontFamily::Monospace))
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(theme::bg_input())
+                            .inner_margin(Margin::symmetric(8, 6)),
+                    )
+                    .desired_width(text_w)
+                    .interactive(true),
+            );
+        });
 }
 
 /// 绘制小型文件夹图标
@@ -12969,5 +13396,35 @@ mod tests {
 
         theme::apply_theme(&ctx, false);
         assert!(!theme::is_light_mode());
+    }
+
+    /// 命令历史面板开关持久化并在停靠树中激活对应标签
+    #[test]
+    fn cmd_log_toggle_persists_and_activates_dock_panel() {
+        let _guard = TestConfigDirGuard::new("cmd_log_toggle");
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::from_shared(7, Vec::new(), true, true, false, None, None);
+        assert!(!workspace.show_cmd_log);
+        workspace.apply_bar_action(BarAction::ToggleCmdLog, &ctx);
+        assert!(workspace.show_cmd_log);
+        assert!(workspace.cmd_log_reveal);
+        workspace.save_config();
+
+        let saved: Config = serde_json::from_str(
+            &std::fs::read_to_string(config_path().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(saved.show_cmd_log);
+
+        let mut layout = dock::DockLayout::default_for(Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(1600.0, 900.0),
+        ));
+        assert!(layout.ensure_docked_below(dock::PanelId::CmdLog, dock::PanelId::Graph));
+        layout.activate_view(dock::PanelId::CmdLog);
+        assert_eq!(layout.group_of(dock::PanelId::CmdLog).unwrap().active, dock::PanelId::CmdLog);
+
+        workspace.apply_bar_action(BarAction::ToggleCmdLog, &ctx);
+        assert!(!workspace.show_cmd_log);
     }
 }

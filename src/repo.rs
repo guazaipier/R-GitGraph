@@ -1043,30 +1043,12 @@ pub(crate) fn resolve_repo_dirs(path: &Path) -> Result<(PathBuf, PathBuf), Strin
 }
 
 pub(crate) fn discover_root(path: &Path) -> Result<PathBuf, String> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(path).args(["rev-parse", "--show-toplevel"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
+    let stdout = git(path, &["rev-parse", "--show-toplevel"])?;
+    let root = stdout.trim().to_string();
+    if root.is_empty() {
+        return Err(format!("{} 不是 Git 仓库", path.display()));
     }
-    let output = command
-        .output()
-        .map_err(|e| format!("无法执行 git（请确认 Git 已安装并在 PATH 中）：{e}"))?;
-    if output.status.success() {
-        let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if root.is_empty() {
-            return Err(format!("{} 不是 Git 仓库", path.display()));
-        }
-        Ok(PathBuf::from(root))
-    } else {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(if message.is_empty() {
-            format!("{} 不是 Git 仓库", path.display())
-        } else {
-            message
-        })
-    }
+    Ok(PathBuf::from(root))
 }
 
 /// 在指定目录执行 git 命令
@@ -1149,11 +1131,40 @@ fn run_git(command: &mut Command, label: &str) -> Result<String, String> {
         // CREATE_NO_WINDOW：避免每次调用 git 都闪出控制台窗口
         command.creation_flags(0x0800_0000);
     }
-    let output = command
-        .output()
-        .map_err(|e| format!("无法执行 git（请确认 Git 已安装并在 PATH 中）：{e}"))?;
+    let process_cwd = command.get_current_dir().map(Path::to_path_buf);
+    let raw_args: Vec<String> = command
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let started = std::time::Instant::now();
+    let result = command.output();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let output = match result {
+        Ok(out) => out,
+        Err(e) => {
+            crate::cmd_log::record(
+                process_cwd.as_deref(),
+                &raw_args,
+                false,
+                None,
+                duration_ms,
+                "",
+                &format!("无法执行 git：{e}"),
+            );
+            return Err(format!("无法执行 git（请确认 Git 已安装并在 PATH 中）：{e}"));
+        }
+    };
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
     let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    crate::cmd_log::record(
+        process_cwd.as_deref(),
+        &raw_args,
+        output.status.success(),
+        output.status.code(),
+        duration_ms,
+        &stdout,
+        &stderr,
+    );
     if output.status.success() {
         Ok(stdout)
     } else {
