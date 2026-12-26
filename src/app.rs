@@ -9978,7 +9978,248 @@ fn paint_folder_icon(painter: &egui::Painter, origin: Pos2) {
     );
 }
 
-/// 绘制文件内容标签页的文本编辑区并处理保存快捷键
+/// 文件内容编辑器底部状态栏高度
+const VIEWER_STATUS_H: f32 = 24.0;
+
+/// 计算文本每个逻辑行（含末尾空行）起始字符下标
+///
+/// # 参数
+/// - `text`：编辑区文本
+///
+/// # 返回值
+/// 每行第一个字符在 chars 序列中的 0 起始下标，空文本返回 `[0]`
+fn viewer_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (index, ch) in text.chars().enumerate() {
+        if ch == '\n' {
+            starts.push(index + 1);
+        }
+    }
+    starts
+}
+
+/// 由字符下标换算 1 起始的行列位置
+///
+/// # 参数
+/// - `text`：编辑区文本
+/// - `char_index`：字符下标，超出末尾时按文本末尾处理
+///
+/// # 返回值
+/// `(行号, 列号)`，均为 1 起始，列按 Unicode 字符数而非字节数计算
+fn viewer_line_col(text: &str, char_index: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for ch in text.chars().take(char_index) {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// 计算编辑器当前有效字符下标与选区字符数，鼠标悬停文本时优先取鼠标位置
+///
+/// # 参数
+/// - `ui`：编辑区所在界面
+/// - `out`：文本编辑控件输出
+/// - `origin`：galley 在屏幕上的绘制原点
+/// - `body_rect`：编辑区整体可见矩形
+/// - `text_min_x`：文本区左边界屏幕 x，小于该值的悬停视为落在行号栏
+///
+/// # 返回值
+/// `(有效字符下标, 选区字符数, 是否来自鼠标悬停)`
+fn viewer_active_pos(
+    ui: &Ui,
+    out: &egui::widgets::text_edit::TextEditOutput,
+    origin: Pos2,
+    body_rect: Rect,
+    text_min_x: f32,
+) -> (usize, usize, bool) {
+    let cursor = out
+        .cursor_range
+        .or_else(|| out.state.cursor.range(&out.galley));
+    let caret = cursor.map(|range| range.primary.index.0).unwrap_or(0);
+    let selected = cursor
+        .map(|range| range.primary.index.0.abs_diff(range.secondary.index.0))
+        .unwrap_or(0);
+    let pointer = ui.input(|input| input.pointer.hover_pos());
+    let mouse_down = ui.input(|input| input.pointer.any_down());
+    if let Some(pos) = pointer {
+        if !mouse_down
+            && pos.x >= text_min_x
+            && pos.x < body_rect.right()
+            && pos.y >= body_rect.top()
+            && pos.y < body_rect.bottom()
+        {
+            let local = pos - origin;
+            let index = out.galley.cursor_from_pos(local).index.0;
+            return (index, 0, true);
+        }
+    }
+    (caret, selected, false)
+}
+
+/// 在行号栏中绘制行号背景、分隔线与各行行号，行位置取自 galley 实际行坐标
+///
+/// # 参数
+/// - `ui`：面板界面
+/// - `body_rect`：编辑正文区域矩形（不含底部状态栏）
+/// - `gutter_w`：行号栏宽度
+/// - `font`：与编辑文本一致的等宽字体
+/// - `out`：文本编辑控件输出
+/// - `line_starts`：各逻辑行起始字符下标
+/// - `active_line`：当前高亮的行号（1 起始）
+fn paint_viewer_gutter(
+    ui: &Ui,
+    body_rect: Rect,
+    gutter_w: f32,
+    font: &FontId,
+    out: &egui::widgets::text_edit::TextEditOutput,
+    line_starts: &[usize],
+    active_line: usize,
+) {
+    let painter = ui.painter_at(body_rect);
+    let right = body_rect.left() + gutter_w;
+    painter.rect_filled(
+        Rect::from_min_max(body_rect.left_top(), Pos2::new(right, body_rect.bottom())),
+        0.0,
+        theme::BG_PANEL,
+    );
+    painter.line_segment(
+        [Pos2::new(right, body_rect.top()), Pos2::new(right, body_rect.bottom())],
+        Stroke::new(1.0, theme::BORDER_SOFT),
+    );
+    let origin_y = out.galley_pos.y;
+    for (index, &start) in line_starts.iter().enumerate() {
+        let number = index + 1;
+        let row_rect = out
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(start));
+        let y = origin_y + row_rect.center().y;
+        if y < body_rect.top() - 16.0 || y > body_rect.bottom() + 16.0 {
+            continue;
+        }
+        let color = if number == active_line {
+            theme::FG_PRIMARY
+        } else {
+            theme::FG_MUTED
+        };
+        painter.text(
+            Pos2::new(right - 10.0, y),
+            Align2::RIGHT_CENTER,
+            number.to_string(),
+            font.clone(),
+            color,
+        );
+    }
+}
+
+/// 绘制编辑器左下角行列状态栏及右侧总行数与换行符信息
+///
+/// # 参数
+/// - `ui`：面板界面
+/// - `rect`：底部状态栏矩形
+/// - `line`：当前行号（1 起始）
+/// - `col`：当前列号（1 起始）
+/// - `selected`：当前选中字符数
+/// - `from_mouse`：位置是否来自鼠标悬停
+/// - `total_lines`：文件总行数
+/// - `crlf`：文件是否使用 CRLF 换行
+#[allow(clippy::too_many_arguments)]
+fn paint_viewer_status_bar(
+    ui: &Ui,
+    rect: Rect,
+    line: usize,
+    col: usize,
+    selected: usize,
+    from_mouse: bool,
+    total_lines: usize,
+    crlf: bool,
+) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, theme::BG_PANEL);
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), rect.top()),
+            Pos2::new(rect.right(), rect.top()),
+        ],
+        Stroke::new(1.0, theme::BORDER_SOFT),
+    );
+    let kind = if from_mouse { "鼠标" } else { "光标" };
+    let mut left = format!("{kind} 行 {line}，列 {col}");
+    if selected > 0 {
+        left.push_str(&format!("  ·  选中 {selected} 字"));
+    }
+    let small_font = FontId::new(11.5, FontFamily::Proportional);
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        left,
+        small_font.clone(),
+        theme::FG_SECONDARY,
+    );
+    let newline = if crlf { "CRLF" } else { "LF" };
+    painter.text(
+        Pos2::new(rect.right() - 10.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        format!("共 {total_lines} 行   {newline}"),
+        small_font,
+        theme::FG_MUTED,
+    );
+}
+
+/// 在编辑正文区域内绘制行号占位与多行文本编辑控件
+///
+/// # 参数
+/// - `ui`：面板界面
+/// - `body_rect`：编辑正文区域矩形
+/// - `editor`：文本编辑缓冲
+/// - `ui_key`：所属工作区编号，用于隔离滚动区标识
+/// - `font_id`：编辑区使用的等宽字体
+/// - `gutter_w`：左侧行号栏占位宽度
+/// - `text_w`：文本换行宽度
+///
+/// # 返回值
+/// 文本编辑控件输出，供行号与光标位置计算复用
+fn show_viewer_text_edit(
+    ui: &mut Ui,
+    body_rect: Rect,
+    editor: &mut FileEditor,
+    ui_key: u64,
+    font_id: &FontId,
+    gutter_w: f32,
+    text_w: f32,
+) -> Option<egui::widgets::text_edit::TextEditOutput> {
+    let path = editor.path.clone();
+    let inner = ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+        ScrollArea::both()
+            .id_salt(("file_viewer_scroll", ui_key, &path))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut out = None;
+                ui.horizontal_top(|ui| {
+                    ui.allocate_exact_size(Vec2::new(gutter_w, 0.0), Sense::hover());
+                    out = Some(
+                        egui::TextEdit::multiline(&mut editor.text)
+                            .code_editor()
+                            .font(font_id.clone())
+                            .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(8, 4)))
+                            .desired_width(text_w)
+                            .desired_rows(24)
+                            .show(ui),
+                    );
+                });
+                out
+            })
+            .inner
+    });
+    inner.inner
+}
+
+/// 绘制带行号与行列状态栏的文件内容文本编辑区并处理保存快捷键
 ///
 /// # 参数
 /// - `ui`：标签页内容区界面
@@ -9991,22 +10232,57 @@ fn paint_folder_icon(painter: &egui::Painter, origin: Pos2) {
 fn file_view_editor(ui: &mut Ui, editor: &mut FileEditor, ui_key: u64, idle: bool) -> bool {
     let shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
     let save_pressed = shortcut && editor.dirty() && idle;
-    let path = editor.path.clone();
+    let (full_rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let body_h = (full_rect.height() - VIEWER_STATUS_H).max(24.0);
+    let body_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), body_h));
+    let status_rect = Rect::from_min_max(
+        Pos2::new(full_rect.left(), body_rect.bottom()),
+        Pos2::new(full_rect.right(), body_rect.bottom() + VIEWER_STATUS_H),
+    );
+    ui.painter().rect_filled(body_rect, 0.0, theme::BG_ROOT);
+
+    let font_id = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Monospace)
+        .cloned()
+        .unwrap_or(FontId::new(13.0, FontFamily::Monospace));
+    let char_w = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, '0')).max(6.0);
+    let line_starts = viewer_line_starts(&editor.text);
+    let digits = line_starts.len().to_string().len() as f32;
+    let gutter_w = (digits * char_w + 24.0).max(46.0).ceil();
+    let text_w = (body_rect.width() - gutter_w - 32.0).max(120.0);
+
     let focus = std::mem::take(&mut editor.focus_pending);
-    ScrollArea::vertical()
-        .id_salt(("file_viewer_scroll", ui_key, &path))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let response = ui.add(
-                egui::TextEdit::multiline(&mut editor.text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(24),
-            );
-            if focus {
-                response.request_focus();
-            }
-        });
+    let out = show_viewer_text_edit(ui, body_rect, editor, ui_key, &font_id, gutter_w, text_w);
+    if let Some(out) = out {
+        if focus {
+            out.response.response.request_focus();
+        }
+        let origin = out.galley_pos - Vec2::new(out.galley.rect.left(), 0.0);
+        let (char_index, selected, from_mouse) =
+            viewer_active_pos(ui, &out, origin, body_rect, body_rect.left() + gutter_w);
+        let (line, col) = viewer_line_col(&editor.text, char_index);
+        paint_viewer_gutter(
+            ui,
+            body_rect,
+            gutter_w,
+            &font_id,
+            &out,
+            &line_starts,
+            line,
+        );
+        paint_viewer_status_bar(
+            ui,
+            status_rect,
+            line,
+            col,
+            selected,
+            from_mouse,
+            line_starts.len(),
+            editor.crlf,
+        );
+    }
     save_pressed
 }
 
@@ -10974,6 +11250,28 @@ fn render_all_diffs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 验证行首下标与字符下标到行列号的换算覆盖空文本、中文与末尾换行
+    #[test]
+    fn viewer_line_starts_and_cols_handle_unicode_and_trailing_newline() {
+        assert_eq!(viewer_line_starts(""), vec![0]);
+        assert_eq!(viewer_line_col("", 0), (1, 1));
+
+        let text = "ab\ncd\n";
+        assert_eq!(viewer_line_starts(text), vec![0, 3, 6]);
+        assert_eq!(viewer_line_col(text, 0), (1, 1));
+        assert_eq!(viewer_line_col(text, 2), (1, 3));
+        assert_eq!(viewer_line_col(text, 3), (2, 1));
+        assert_eq!(viewer_line_col(text, 5), (2, 3));
+        assert_eq!(viewer_line_col(text, 6), (3, 1));
+        assert_eq!(viewer_line_col(text, 999), (3, 1));
+
+        let unicode = "中文\nx";
+        assert_eq!(viewer_line_starts(unicode), vec![0, 3]);
+        assert_eq!(viewer_line_col(unicode, 1), (1, 2));
+        assert_eq!(viewer_line_col(unicode, 2), (1, 3));
+        assert_eq!(viewer_line_col(unicode, 3), (2, 1));
+    }
 
     /// 验证差异解析为新增与删除行分配正确行号
     #[test]
