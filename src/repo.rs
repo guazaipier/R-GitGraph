@@ -165,6 +165,7 @@ impl RepoSession {
     ///
     /// # 返回值
     /// 已加载的仓库会话，失败返回中文错误
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<RepoSession, String> {
         let (root, git_dir) = resolve_repo_dirs(path)?;
         Self::open_root(root, git_dir)
@@ -241,10 +242,39 @@ impl RepoSession {
     /// # 返回值
     /// 成功返回 Ok，读取提交失败返回错误
     pub fn reload(&mut self) -> Result<(), String> {
-        self.status = self.read_status().unwrap_or_default();
+        // 各查询互不依赖且只读，并行发起可把多次进程启动开销重叠起来
+        let (status, refs, configured_out, stashes, head_out, upstream_out) =
+            std::thread::scope(|s| {
+                let status = s.spawn(|| self.read_status());
+                let refs = s.spawn(|| self.read_refs());
+                let remotes = s.spawn(|| git(&self.root, &["remote"]));
+                let stashes = s.spawn(|| self.read_stashes());
+                let head = s.spawn(|| {
+                    git(&self.root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+                });
+                let upstream = s.spawn(|| {
+                    git(
+                        &self.root,
+                        &[
+                            "rev-parse",
+                            "--abbrev-ref",
+                            "--symbolic-full-name",
+                            "@{upstream}",
+                        ],
+                    )
+                });
+                (
+                    status.join().ok().and_then(|r| r.ok()).unwrap_or_default(),
+                    refs.join().ok().and_then(|r| r.ok()).unwrap_or_default(),
+                    remotes.join().ok().and_then(|r| r.ok()).unwrap_or_default(),
+                    stashes.join().ok().and_then(|r| r.ok()).unwrap_or_default(),
+                    head.join().ok().and_then(|r| r.ok()),
+                    upstream.join().ok().and_then(|r| r.ok()),
+                )
+            });
+        self.status = status;
         self.operation = self.detect_operation();
 
-        let refs = self.read_refs().unwrap_or_default();
         self.branch_refs = refs.branches.clone();
         self.branches = refs.branches.iter().map(|(name, _)| name.clone()).collect();
         self.branch_head = refs.head.clone();
@@ -252,34 +282,25 @@ impl RepoSession {
         self.tags = refs.tags.iter().map(|(name, _)| name.clone()).collect();
         self.remote_branches = refs.remotes.clone();
         // 以 git remote 的已配置列表为准，而不只看已有远程跟踪分支的远程
-        // 新添加但尚未 fetch 的远程也必须视为已配置，否则推送时会误提示添加已存在的远程
-        let configured: Vec<String> = git(&self.root, &["remote"])
-            .unwrap_or_default()
+        let mut remotes: Vec<String> = configured_out
             .lines()
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .collect();
-        let mut remotes = configured;
         for name in &refs.remote_names {
             if !remotes.contains(name) {
                 remotes.push(name.clone());
             }
         }
         self.remotes = remotes;
-        self.stashes = self.read_stashes().unwrap_or_default();
-        self.head_commit = git(&self.root, &["rev-parse", "--verify", "--quiet", "HEAD"])
-            .ok()
+        self.stashes = stashes;
+        self.head_commit = head_out
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-
-        self.upstream = git(
-            &self.root,
-            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-        )
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        self.upstream = upstream_out
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         self.commits = self.read_commits(&refs)?;
         self.rebuild_layout();

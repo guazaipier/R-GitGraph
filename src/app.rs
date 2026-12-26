@@ -740,6 +740,66 @@ struct Job {
     open_path: Option<PathBuf>,
 }
 
+/// 后台打开仓库任务的接收端与目标信息
+struct OpeningRepo {
+    label: String,
+    target_key: PathBuf,
+    announce: bool,
+    rx: Receiver<Result<OpenedRepo, String>>,
+}
+
+/// 后台打开仓库完成后交付的数据，初始详情与文件树已预取避免回到 UI 线程再跑 git
+struct OpenedRepo {
+    session: RepoSession,
+    initial_details: Option<CommitDetails>,
+    initial_files: Vec<String>,
+    announce: bool,
+}
+
+/// 规范化路径用于比较同一仓库，失败时退回原路径
+///
+/// # 参数
+/// - `path`：待规范化的路径
+///
+/// # 返回值
+/// 规范化后的路径
+fn normalized_path_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 在后台线程完成目录探测、会话加载以及初始详情与文件树读取
+///
+/// # 参数
+/// - `path`：用户选择的仓库路径
+/// - `known_dirs`：已解析的根目录与 git 目录，None 时在后台探测
+/// - `announce`：加载完成后是否弹出提示
+///
+/// # 返回值
+/// 加载完成的会话与预取的详情、文件树
+fn load_repo_for_open(
+    path: PathBuf,
+    known_dirs: Option<(PathBuf, PathBuf)>,
+    announce: bool,
+) -> Result<OpenedRepo, String> {
+    let (root, git_dir) = match known_dirs {
+        Some(dirs) => dirs,
+        None => repo::resolve_repo_dirs(&path)?,
+    };
+    let session = RepoSession::open_root(root, git_dir)?;
+    let (initial_details, initial_files) = std::thread::scope(|s| {
+        let files = s.spawn(|| repo::list_worktree_files(&session.root).unwrap_or_default());
+        let first_hash = session.commits.first().map(|commit| commit.hash.as_str());
+        let details = first_hash.and_then(|hash| session.commit_details(hash).ok());
+        (details, files.join().unwrap_or_default())
+    });
+    Ok(OpenedRepo {
+        session,
+        initial_details,
+        initial_files,
+        announce,
+    })
+}
+
 struct Toast {
     text: String,
     error: bool,
@@ -1384,6 +1444,8 @@ struct Workspace {
     ui_key: u64,
     /// 已有仓库时打开另一个仓库的请求，由顶层新建标签处理
     open_request: Option<PendingOpen>,
+    /// 正在后台打开的仓库，存在时会话尚未就绪
+    opening: Option<OpeningRepo>,
     /// 各面板的共享停靠布局，未初始化时按内容区生成默认值
     dock_layout: Option<dock::DockLayout>,
     /// 正在拖动的面板标签页，松开鼠标时并入目标标签组或拆分为独立组
@@ -1611,6 +1673,7 @@ impl Workspace {
             editors: Vec::new(),
             ui_key,
             open_request: None,
+            opening: None,
             dock_layout,
             dock_drag: None,
             layout_dirty: false,
@@ -1678,7 +1741,7 @@ impl Workspace {
         ctx.request_repaint();
     }
 
-    /// 打开指定仓库并加载会话与详情
+    /// 打开指定仓库并在后台加载会话，界面立即进入加载状态
     ///
     /// # 参数
     /// - `path`：仓库路径
@@ -1695,53 +1758,100 @@ impl Workspace {
             });
             return;
         }
-        match RepoSession::open(path) {
-            Ok(session) => self.apply_opened_session(session, ctx, announce),
-            Err(err) => {
-                if announce {
-                    self.set_toast(format!("无法打开仓库：{err}"), true);
-                }
-            }
+        if self.opening.is_some() {
+            self.set_toast("正在打开仓库，请稍候".to_string(), false);
+            return;
         }
+        self.start_open_repo(path.to_path_buf(), None, ctx, announce);
     }
 
-    /// 用已解析的根目录与 git 目录在当前空工作区打开仓库，只执行一次会话加载
+    /// 启动后台打开仓库线程并设置加载状态
     ///
     /// # 参数
-    /// - `root`：已解析的仓库根目录
-    /// - `git_dir`：已解析的 git 目录
+    /// - `path`：仓库路径，用于显示名称与后台目录探测
+    /// - `known_dirs`：已解析的根目录与 git 目录
     /// - `ctx`：egui 上下文
     /// - `announce`：是否弹出打开结果提示
-    ///
-    /// # 说明
-    /// RepoSession::open_root 内部已做首次 reload，这里不再重复调用 reload_repo 的 git 部分
-    fn open_repo_at(
+    fn start_open_repo(
         &mut self,
-        root: PathBuf,
-        git_dir: PathBuf,
+        path: PathBuf,
+        known_dirs: Option<(PathBuf, PathBuf)>,
         ctx: &egui::Context,
         announce: bool,
     ) {
-        match RepoSession::open_root(root, git_dir) {
-            Ok(session) => self.apply_opened_session(session, ctx, announce),
-            Err(err) => {
+        let target_key = known_dirs
+            .as_ref()
+            .map(|(root, _)| normalized_path_key(root))
+            .unwrap_or_else(|| normalized_path_key(&path));
+        let label = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let (tx, rx) = channel::<Result<OpenedRepo, String>>();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = load_repo_for_open(path, known_dirs, announce);
+            let _ = tx.send(result);
+            repaint_ctx.request_repaint();
+        });
+        self.opening = Some(OpeningRepo {
+            label,
+            target_key,
+            announce,
+            rx,
+        });
+        ctx.request_repaint();
+    }
+
+    /// 轮询后台打开仓库任务，完成后应用会话并预取初始详情与文件树
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    ///
+    /// # 返回值
+    /// 本次轮询完成了会话安装时为 true
+    fn poll_opening(&mut self, ctx: &egui::Context) -> bool {
+        let Some(result) = self.opening.as_ref().map(|opening| opening.rx.try_recv()) else {
+            return false;
+        };
+        match result {
+            Ok(Ok(opened)) => {
+                self.opening = None;
+                self.apply_opened_session(opened, ctx);
+                ctx.request_repaint();
+                true
+            }
+            Ok(Err(err)) => {
+                let announce = self.opening.as_ref().map(|o| o.announce).unwrap_or(false);
+                self.opening = None;
                 if announce {
                     self.set_toast(format!("无法打开仓库：{err}"), true);
                 }
+                ctx.request_repaint();
+                false
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                let announce = self.opening.as_ref().map(|o| o.announce).unwrap_or(false);
+                self.opening = None;
+                if announce {
+                    self.set_toast("仓库加载意外中断".to_string(), true);
+                }
+                ctx.request_repaint();
+                true
             }
         }
     }
 
-    /// 会话首次加载完成后重置工作区界面状态并选中首个提交
+    /// 后台仓库加载完成后重置工作区界面状态并安装预取的详情与文件树
     ///
     /// # 参数
-    /// - `session`：已完成首次加载的仓库会话
+    /// - `opened`：后台加载完成的会话与预取数据
     /// - `ctx`：egui 上下文
-    /// - `announce`：是否弹出打开结果提示
-    fn apply_opened_session(&mut self, session: RepoSession, ctx: &egui::Context, announce: bool) {
-        let name = session.name();
-        let root = session.root.clone();
-        self.session = Some(session);
+    fn apply_opened_session(&mut self, opened: OpenedRepo, ctx: &egui::Context) {
+        let name = opened.session.name();
+        let root = opened.session.root.clone();
+        self.session = Some(opened.session);
         self.selected = None;
         self.compare_base = None;
         self.compare = None;
@@ -1768,13 +1878,41 @@ impl Workspace {
         self.file_viewer_reveal = false;
         self.file_viewer_scroll = false;
         self.file_tree = FileTree::default();
-        self.sync_after_reload();
+        self.reload_counter += 1;
+        self.rebuild_rows();
+        self.selected = self
+            .rows
+            .first()
+            .and_then(|&index| self.session.as_ref()?.commits.get(index))
+            .map(|commit| commit.hash.clone());
+        if let Some(details) = opened.initial_details {
+            let key = format!("{}#{}", details.hash, self.reload_counter);
+            self.install_details(Some(details), key, None);
+        } else {
+            self.refresh_details();
+        }
+        self.file_tree.set_paths(opened.initial_files);
         self.push_recent(&root.to_string_lossy());
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
             "{name} — Git Graph Studio"
         )));
-        if announce {
+        if opened.announce {
             self.set_toast(format!("已打开仓库 {name}"), false);
+        }
+    }
+
+    /// 测试辅助：等待当前工作区的后台打开任务结束
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    #[cfg(test)]
+    fn wait_for_open(&mut self, ctx: &egui::Context) {
+        for _ in 0..1500 {
+            self.poll_opening(ctx);
+            if self.opening.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -5950,9 +6088,14 @@ impl Workspace {
         let mut picked: Option<String> = None;
         let recent = self.recent.clone();
         let busy = self
-            .busy
+            .opening
             .as_ref()
-            .map(|job| format!("{}…", job.label));
+            .map(|opening| format!("正在加载仓库 {}…", opening.label))
+            .or_else(|| {
+                self.busy
+                    .as_ref()
+                    .map(|job| format!("{}…", job.label))
+            });
         egui::Frame::NONE
             .fill(theme::bg_root())
             .inner_margin(Margin::same(48))
@@ -6992,7 +7135,7 @@ impl Workspace {
                 ctx.request_repaint_after(Duration::from_millis(300));
             }
         }
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.opening.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
@@ -7737,10 +7880,13 @@ impl Workspace {
     /// # 返回值
     /// 仓库目录名，未打开仓库时为“欢迎”
     fn tab_title(&self) -> String {
-        self.session
-            .as_ref()
-            .map(|session| session.name())
-            .unwrap_or_else(|| "欢迎".to_string())
+        if let Some(session) = &self.session {
+            session.name()
+        } else if let Some(opening) = &self.opening {
+            format!("{}…", opening.label)
+        } else {
+            "欢迎".to_string()
+        }
     }
 
     /// 标签栏悬停提示
@@ -7748,6 +7894,11 @@ impl Workspace {
     /// # 返回值
     /// 仓库路径与当前后台任务说明
     fn tab_tooltip(&self) -> String {
+        if let Some(opening) = &self.opening {
+            if self.session.is_none() {
+                return format!("{}\n正在加载仓库…", opening.label);
+            }
+        }
         match (&self.session, &self.busy) {
             (Some(session), Some(job)) => {
                 format!("{}\n正在执行：{}", session.root.display(), job.label)
@@ -7870,6 +8021,34 @@ impl GitGraphApp {
         workspace.light_theme = self.light_theme;
         workspace.show_cmd_log = self.show_cmd_log;
         workspace
+    }
+
+    /// 测试辅助：等待所有工作区的后台打开任务结束
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    #[cfg(test)]
+    fn wait_for_openings(&mut self, ctx: &egui::Context) {
+        for _ in 0..1500 {
+            let mut pending = false;
+            for workspace in &mut self.workspaces {
+                workspace.poll_opening(ctx);
+                pending |= workspace.opening.is_some();
+            }
+            if !pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(recent) = self
+            .workspaces
+            .get(self.active)
+            .filter(|ws| ws.session.is_some())
+            .map(|ws| ws.recent.clone())
+        {
+            self.recent = recent;
+        }
+        self.update_window_title(ctx);
     }
 
     /// 把顶层共享偏好写入指定工作区
@@ -8012,78 +8191,66 @@ impl GitGraphApp {
     /// - `ctx`：egui 上下文
     /// - `announce`：是否弹出打开结果提示
     fn open_repo_tab(&mut self, path: &Path, ctx: &egui::Context, announce: bool) {
-        let dirs = repo::resolve_repo_dirs(path).ok();
-        if let Some((root, _)) = &dirs {
-            let existing = self.workspaces.iter().position(|workspace| {
-                workspace
-                    .session
+        let target_key = normalized_path_key(path);
+        let existing = self.workspaces.iter().position(|workspace| {
+            workspace
+                .session
+                .as_ref()
+                .map(|session| normalized_path_key(&session.root) == target_key)
+                .unwrap_or(false)
+                || workspace
+                    .opening
                     .as_ref()
-                    .map(|session| &session.root == root)
+                    .map(|opening| opening.target_key == target_key)
                     .unwrap_or(false)
-            });
-            if let Some(index) = existing {
-                let switched = index != self.active;
-                if switched {
-                    self.active = index;
-                    self.update_window_title(ctx);
-                }
-                let root_text = root.to_string_lossy().to_string();
-                self.inject_shared(index);
-                self.workspaces[index].push_recent(&root_text);
-                self.collect_shared(index);
-                if announce {
-                    let message = if switched {
-                        "这个仓库已在另一个标签页中打开，已切换过去"
-                    } else {
-                        "这个仓库已在当前标签页中打开"
-                    };
-                    self.workspaces[index].set_toast(message.to_string(), false);
-                }
-                ctx.request_repaint();
-                return;
+        });
+        if let Some(index) = existing {
+            let switched = index != self.active;
+            if switched {
+                self.active = index;
+                self.update_window_title(ctx);
             }
+            let is_loading = self.workspaces[index].session.is_none();
+            let root_text = self.workspaces[index]
+                .session
+                .as_ref()
+                .map(|session| session.root.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string());
+            self.inject_shared(index);
+            self.workspaces[index].push_recent(&root_text);
+            self.collect_shared(index);
+            if announce {
+                let message = if is_loading {
+                    "这个仓库正在打开，已切换到对应标签页"
+                } else if switched {
+                    "这个仓库已在另一个标签页中打开，已切换过去"
+                } else {
+                    "这个仓库已在当前标签页中打开"
+                };
+                self.workspaces[index].set_toast(message.to_string(), false);
+            }
+            ctx.request_repaint();
+            return;
         }
         // 当前激活标签还是欢迎页时直接在其中打开，避免多出空白标签
         let active_is_empty = self
             .workspaces
             .get(self.active)
-            .map(|workspace| workspace.session.is_none())
+            .map(|workspace| workspace.session.is_none() && workspace.opening.is_none())
             .unwrap_or(false);
         if active_is_empty {
-            match &dirs {
-                Some((root, git_dir)) => self.workspaces[self.active].open_repo_at(
-                    root.clone(),
-                    git_dir.clone(),
-                    ctx,
-                    announce,
-                ),
-                None => self.workspaces[self.active].open_repo(path, ctx, announce),
-            }
-            if self.workspaces[self.active].session.is_some() {
-                self.collect_shared(self.active);
-                self.update_window_title(ctx);
-                ctx.request_repaint();
-            }
+            self.workspaces[self.active].open_repo(path, ctx, announce);
+            self.update_window_title(ctx);
+            ctx.request_repaint();
             return;
         }
         let mut workspace = self.new_empty_workspace();
-        match &dirs {
-            Some((root, git_dir)) => {
-                workspace.open_repo_at(root.clone(), git_dir.clone(), ctx, announce);
-            }
-            None => workspace.open_repo(path, ctx, announce),
-        }
-        if workspace.session.is_some() {
-            self.recent = workspace.recent.clone();
+        workspace.open_repo(path, ctx, announce);
+        if workspace.opening.is_some() {
             self.workspaces.push(workspace);
             self.active = self.workspaces.len() - 1;
             self.update_window_title(ctx);
             ctx.request_repaint();
-        } else if let Some(toast) = workspace.toast.take() {
-            if let Some(current) = self.workspaces.get_mut(self.active) {
-                current.toast = Some(toast);
-                ctx.request_repaint();
-            }
         }
     }
 
@@ -8113,9 +8280,10 @@ impl GitGraphApp {
                     for (index, workspace) in self.workspaces.iter().enumerate() {
                         let name = workspace.tab_title();
                         let tooltip = workspace.tab_tooltip();
-                        let busy = workspace.busy.is_some();
-                        let show_close =
-                            workspace.session.is_some() || self.workspaces.len() > 1;
+                        let busy = workspace.busy.is_some() || workspace.opening.is_some();
+                        let show_close = workspace.session.is_some()
+                            || workspace.opening.is_some()
+                            || self.workspaces.len() > 1;
                         let (switch, close) = paint_repo_tab(
                             ui,
                             &name,
@@ -8414,10 +8582,25 @@ impl GitGraphApp {
     fn show_chrome(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.request_maximize_once(&ctx);
+        let mut any_opened = false;
         for workspace in &mut self.workspaces {
             workspace.poll_job(&ctx);
             workspace.poll_cred_test(&ctx);
             workspace.poll_all_diff();
+            if workspace.poll_opening(&ctx) {
+                any_opened = true;
+            }
+        }
+        if any_opened {
+            if let Some(recent) = self
+                .workspaces
+                .iter()
+                .find(|ws| ws.session.is_some())
+                .map(|ws| ws.recent.clone())
+            {
+                self.recent = recent;
+            }
+            self.update_window_title(&ctx);
         }
         let pending_cmds = command::take_inbox();
         if !pending_cmds.is_empty() {
@@ -8427,7 +8610,11 @@ impl GitGraphApp {
             }
             ctx.request_repaint();
         }
-        if self.workspaces.iter().any(|ws| ws.busy.is_some()) {
+        if self
+            .workspaces
+            .iter()
+            .any(|ws| ws.busy.is_some() || ws.opening.is_some())
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if self.workspaces.is_empty() {
@@ -12168,6 +12355,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 验证打开仓库立即返回不阻塞 UI，加载状态显示期间重复打开同一路径只复用标签
+    #[test]
+    fn open_repo_tab_is_nonblocking_and_dedupes_pending_open() {
+        let dir = test_repo("async_open_nonblock");
+        repo::git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        let _cfg = TestConfigDirGuard::new("async_open");
+        let ctx = egui::Context::default();
+        let mut app = GitGraphApp::from_config(None);
+        let start = Instant::now();
+        app.open_repo_tab(&dir, &ctx, false);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "打开仓库调用不应阻塞 UI 线程：{elapsed:?}"
+        );
+        assert_eq!(app.workspaces.len(), 1);
+        assert!(app.workspaces[0].session.is_none());
+        assert!(app.workspaces[0].opening.is_some());
+        assert!(app.workspaces[0].tab_title().ends_with('…'));
+
+        app.open_repo_tab(&dir, &ctx, false);
+        assert_eq!(app.workspaces.len(), 1);
+        app.wait_for_openings(&ctx);
+        let workspace = &app.workspaces[0];
+        assert!(workspace.opening.is_none());
+        assert!(workspace.session.is_some());
+        assert!(workspace.details.is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// 验证合并差异不在 UI 线程同步构建，而是后台完成后回填缓存
     #[test]
     fn all_diff_is_built_in_background_and_cached() {
@@ -12179,6 +12397,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
         workspace.open_repo(&dir, &ctx, false);
+        workspace.wait_for_open(&ctx);
         assert!(workspace.session.is_some());
         assert!(workspace.details.is_some());
         assert!(workspace.all_diff_cache.is_none());
@@ -12694,10 +12913,13 @@ mod tests {
         assert!(app.workspaces[0].session.is_none());
         assert_eq!(app.workspaces[0].tab_title(), "欢迎");
 
-        // 欢迎工作区打开仓库后就地成为第一个标签
+        // 欢迎工作区打开仓库后就地成为第一个标签，调用立即返回，会话在后台加载
         app.open_repo_tab(&dir_a, &ctx, false);
         assert_eq!(app.workspaces.len(), 1);
         assert_eq!(app.active, 0);
+        assert!(app.workspaces[0].session.is_none());
+        assert!(app.workspaces[0].opening.is_some());
+        app.wait_for_openings(&ctx);
         assert_eq!(app.workspaces[0].session.as_ref().unwrap().root, root_a);
         assert_eq!(
             app.workspaces[0].tab_title(),
@@ -12708,6 +12930,7 @@ mod tests {
         app.open_repo_tab(&dir_b, &ctx, false);
         assert_eq!(app.workspaces.len(), 2);
         assert_eq!(app.active, 1);
+        app.wait_for_openings(&ctx);
         assert_eq!(app.workspaces[1].session.as_ref().unwrap().root, root_b);
         assert_ne!(app.workspaces[0].ui_key, app.workspaces[1].ui_key);
         assert_eq!(app.recent.len(), 2);
@@ -12775,6 +12998,7 @@ mod tests {
         app.open_repo_tab(&dir_c, &ctx, false);
         assert_eq!(app.workspaces.len(), 3);
         assert_eq!(app.active, 2);
+        app.wait_for_openings(&ctx);
         let root_c = repo::discover_root(&dir_c).unwrap();
 
         let run_frame = |app: &mut GitGraphApp| {
@@ -12875,6 +13099,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut workspace = Workspace::from_shared(0, Vec::new(), true, true, false, None, None);
         workspace.open_repo(&dir, &ctx, false);
+        workspace.wait_for_open(&ctx);
         assert!(workspace.session.is_some());
 
         workspace.selected = Some(UNCOMMITTED.to_string());
@@ -13222,6 +13447,7 @@ mod tests {
         let mut workspace =
             Workspace::from_shared(0, Vec::new(), true, true, false, None, None);
         workspace.open_repo(&dir, &ctx, false);
+        workspace.wait_for_open(&ctx);
         assert!(workspace.session.is_some());
 
         workspace.file_tree.expand_all();
@@ -13316,6 +13542,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = GitGraphApp::from_config(Some(config));
         app.open_repo_tab(&dir, &ctx, false);
+        app.wait_for_openings(&ctx);
 
         let run_frame = |app: &mut GitGraphApp| {
             let input = egui::RawInput {
