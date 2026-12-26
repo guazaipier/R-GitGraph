@@ -2165,6 +2165,17 @@ impl Workspace {
         });
     }
 
+    /// 把选中提交切到当前 HEAD 并滚动到该行
+    ///
+    /// 提交图按所有分支的提交时间排序且顶部可能有未提交行，第 0 行不一定是 HEAD，
+    /// 检出或改写 HEAD 后必须按哈希选中真正的 HEAD 提交
+    fn select_head_commit(&mut self) {
+        let head = self.session.as_ref().and_then(|s| s.head_commit.clone());
+        if let Some(head) = head {
+            self.select_commit(&head, true);
+        }
+    }
+
     /// 轮询后台任务并在完成后刷新界面状态
     ///
     /// # 参数
@@ -2185,16 +2196,15 @@ impl Workspace {
                             self.amend = false;
                         }
                         self.set_toast(message, false);
-                        if select_head {
-                            self.selected = None;
-                            self.details_key = None;
-                        }
                         if let Some(path) = open_path {
                             // 克隆完成：打开新仓库，已有仓库时由顶层另开标签
                             self.open_repo(&path, ctx, true);
                         } else {
                             self.reload_repo();
                             self.sync_conflict_editor_after_reload();
+                            if select_head {
+                                self.select_head_commit();
+                            }
                         }
                     }
                     Err(err) => {
@@ -4847,6 +4857,11 @@ impl Workspace {
                     if resp.clicked() {
                         action = Some(SideAction::Select(hash.clone()));
                     }
+                    let resp = resp.on_hover_text(if is_head {
+                        format!("当前分支：{name}（HEAD 所在分支）\n单击查看 HEAD 提交详情")
+                    } else {
+                        format!("单击只选中并预览分支顶端提交，不切换分支\n双击或右键「检出分支」执行 git checkout 切换到 {name}")
+                    });
                     if resp.double_clicked() && !is_head {
                         action = Some(SideAction::CheckoutBranch(name.clone()));
                     }
@@ -4856,6 +4871,7 @@ impl Workspace {
                         ui.set_min_width(220.0);
                         if ui
                             .add_enabled(!is_head, egui::Button::new("检出分支"))
+                            .on_hover_text("git checkout：把当前分支（HEAD）与工作区文件切换到该分支")
                             .clicked()
                         {
                             action = Some(SideAction::CheckoutBranch(name_owned.clone()));
@@ -13426,5 +13442,43 @@ mod tests {
 
         workspace.apply_bar_action(BarAction::ToggleCmdLog, &ctx);
         assert!(!workspace.show_cmd_log);
+    }
+
+    /// 其它分支提交比 main 更新时，检出完成后选中 HEAD 而非列表第 0 行
+    #[test]
+    fn poll_job_checkout_selects_head_not_first_row() {
+        let _guard = TestConfigDirGuard::new("checkout_select_head");
+        let dir = test_repo("checkout_head");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "-b", "cad"]).unwrap();
+        std::fs::write(dir.join("cad.txt"), "cad\n").unwrap();
+        repo::git(&dir, &["add", "cad.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "cad work newer"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "main"]).unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        let head = session.head_commit.clone().unwrap();
+        assert_ne!(session.commits[0].hash, head, "首行应为更新的 cad 提交");
+
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok("已切换到分支 main".to_owned())).unwrap();
+        workspace.busy = Some(Job {
+            label: "检出分支".to_owned(),
+            rx,
+            select_head: true,
+            clear_message: false,
+            open_path: None,
+        });
+        workspace.poll_job(&egui::Context::default());
+
+        assert_eq!(workspace.selected.as_deref(), Some(head.as_str()));
+        let expected_row = workspace.row_of(&head).unwrap();
+        assert_ne!(expected_row, 0);
+        assert_eq!(workspace.scroll_to_row, Some(expected_row));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
