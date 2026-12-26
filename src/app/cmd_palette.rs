@@ -309,7 +309,7 @@ fn palette_row(ui: &mut Ui, spec: &CommandSpec, selected: bool) -> bool {
         cat_galley,
         theme::fg_muted(),
     );
-    resp.on_hover_text(format!("{}\n命令 id：{}\n点击执行", spec.description, spec.id)).clicked()
+    resp.on_hover_text(spec.description).clicked()
 }
 
 /// 计算命令浮层宽度提示值

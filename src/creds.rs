@@ -627,20 +627,6 @@ pub fn set_local_credential_helper(root: &Path, value: &str) -> Result<(), Strin
     set_local_config(root, "credential.helper", value)
 }
 
-/// 读取系统级 git 配置（`--system --get`）中的一个键，只读
-///
-/// # 参数
-/// - `root`：仓库目录
-/// - `key`：配置键名
-///
-/// # 返回值
-/// 配置值，未设置时返回空字符串
-pub fn get_system_config(root: &Path, key: &str) -> String {
-    crate::repo::git(root, &["config", "--system", "--get", key])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
-}
-
 /// 读取身份键（如 user.name）的生效值：本仓库配置优先，回退全局
 ///
 /// # 参数

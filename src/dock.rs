@@ -1318,7 +1318,7 @@ fn show_group(
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
         paint_tab(&painter, tab_rect, title, is_active, hovered);
-        let _ = resp.on_hover_text("拖动标签：拖到标签栏并入该组，拖到面板边缘拆分为独立组");
+        let _ = resp;
         tab_rects.push((tab, tab_rect));
         tab_start += width + 2.0;
     }

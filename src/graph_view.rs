@@ -518,7 +518,7 @@ pub fn show(
                     Some(base) if base != hash.as_str() => {
                         if ui
                             .button(format!(
-                                "与基准 {} 比较（A → 此提交）",
+                                "与基准 {} 比较",
                                 crate::format::short_hash(base)
                             ))
                             .clicked()
@@ -528,14 +528,14 @@ pub fn show(
                         }
                     }
                     Some(_) => {
-                        ui.add_enabled(false, egui::Button::new("此提交已是比较基准 A"));
+                        ui.add_enabled(false, egui::Button::new("已是当前比较基准"));
                     }
                     None => {
-                        ui.add_enabled(false, egui::Button::new("与比较基准比较（先右键设为基准 A）"));
+                        ui.add_enabled(false, egui::Button::new("与比较基准比较"));
                     }
                 }
                 ui.separator();
-                if ui.button("检出此提交（分离 HEAD）").clicked() {
+                if ui.button("检出此提交").clicked() {
                     actions.push(GraphAction::CheckoutCommit(hash.clone()));
                     ui.close();
                 }
@@ -552,50 +552,38 @@ pub fn show(
                     actions.push(GraphAction::MergeCommitIntoCurrent(hash.clone()));
                     ui.close();
                 }
-                if ui.button("拣选此提交（cherry-pick）").clicked() {
+                if ui.button("拣选此提交").clicked() {
                     actions.push(GraphAction::CherryPick(hash.clone()));
                     ui.close();
                 }
-                if ui.button("回退此提交（revert）").clicked() {
+                if ui.button("回退此提交").clicked() {
                     actions.push(GraphAction::Revert(hash.clone()));
                     ui.close();
                 }
                 ui.menu_button("重置当前分支到此提交", |ui| {
-                    if ui.button("Soft — 保留暂存区与工作区").clicked() {
+                    if ui.button("软重置（保留暂存区与工作区）").clicked() {
                         actions.push(GraphAction::ResetTo(hash.clone(), ResetKind::Soft));
                         ui.close();
                     }
-                    if ui.button("Mixed — 保留工作区").clicked() {
+                    if ui.button("混合重置（保留工作区更改）").clicked() {
                         actions.push(GraphAction::ResetTo(hash.clone(), ResetKind::Mixed));
                         ui.close();
                     }
-                    if ui.button("Hard — 丢弃所有更改").clicked() {
+                    if ui.button("硬重置（丢弃所有更改）").clicked() {
                         actions.push(GraphAction::ResetTo(hash.clone(), ResetKind::Hard));
                         ui.close();
                     }
                 });
                 ui.separator();
-                if ui
-                    .button("更改提交信息…")
-                    .on_hover_text("修改此提交的完整提交信息：HEAD 直接 amend，其余提交用 rebase 重写")
-                    .clicked()
-                {
+                if ui.button("修改提交信息…").clicked() {
                     actions.push(GraphAction::EditCommitMessage(hash.clone()));
                     ui.close();
                 }
-                if ui
-                    .button("交互式 rebase：重放此提交之后的提交…")
-                    .on_hover_text("编辑（排序 / 改信息 / 合并 / 丢弃）此提交之后直到 HEAD 的提交")
-                    .clicked()
-                {
+                if ui.button("交互式变基（编辑后续提交）…").clicked() {
                     actions.push(GraphAction::InteractiveRebaseFrom(hash.clone()));
                     ui.close();
                 }
-                if ui
-                    .button("将当前分支变基到此提交…")
-                    .on_hover_text("git rebase：把当前分支的提交重放到此提交之上")
-                    .clicked()
-                {
+                if ui.button("将当前分支变基到此提交…").clicked() {
                     actions.push(GraphAction::RebaseOnto(hash.clone()));
                     ui.close();
                 }
