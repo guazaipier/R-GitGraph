@@ -235,9 +235,10 @@ fn paint_graph(
             let y2 = row_y(origin.y, range_start, line.p2.y);
             let stroke_colour = if line.is_committed { colour } else { theme::graph_uncommitted() };
             let line_stroke = Stroke::new(2.2, stroke_colour);
-            let shadow_stroke = Stroke::new(5.0, Color32::from_black_alpha(70));
+            // 交叉线处用面板底色描边做隔断，避免深色黑边在浅色底上形成重影
+            let casing_stroke = Stroke::new(4.4, theme::bg_panel());
             if line.p1.x == line.p2.x {
-                painter.line_segment([Pos2::new(x1, y1), Pos2::new(x2, y2)], shadow_stroke);
+                painter.line_segment([Pos2::new(x1, y1), Pos2::new(x2, y2)], casing_stroke);
                 painter.line_segment([Pos2::new(x1, y1), Pos2::new(x2, y2)], line_stroke);
             } else {
                 // 与 Git Graph 圆角样式相同的控制点约定：两端垂直相切
@@ -253,7 +254,7 @@ fn paint_graph(
                     points,
                     false,
                     Color32::TRANSPARENT,
-                    shadow_stroke,
+                    casing_stroke,
                 ));
                 painter.add(CubicBezierShape::from_points_stroke(
                     points,
