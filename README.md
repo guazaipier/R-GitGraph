@@ -111,13 +111,14 @@
 
 <https://github.com/guazaipier/R-GitGraph/releases>
 
-Windows 版本包 `git-graph-studio-<版本>-windows-x86_64.zip` 内含单文件 `git-graph-studio.exe` 与 `README.md`，解压后双击即可运行。
+Windows 版本包 `git-graph-studio-<版本>-windows-x86_64.zip` 内含单文件 `git-graph-studio.exe`、`README.md`、`install.bat` 与 `install.ps1`，解压后双击即可运行，也可以运行 `install.bat` 安装到固定目录并创建快捷方式。
 
 ### 下载安装与使用（Windows 10/11 x64）
 
 1. 前置条件：安装 Git for Windows 并把 `git` 加入 PATH（命令行执行 `git --version` 有输出即可），软件所有读写都调用本机 `git`。
-2. 从 Releases 下载 `git-graph-studio-<版本>-windows-x86_64.zip`，解压到任意目录（无需管理员权限、无需安装，不写注册表，可直接放 U 盘或工具目录）。
+2. 从 Releases 下载 `git-graph-studio-<版本>-windows-x86_64.zip`，解压到任意目录（直接运行无需管理员权限、不写注册表，可直接放 U 盘或工具目录）。
 3. 双击 `git-graph-studio.exe` 启动；首次使用点击「打开仓库…」或按 `Ctrl+O` 选择本地仓库文件夹即可，也可以在命令行传入仓库路径启动：`git-graph-studio.exe <仓库路径>`。
+4. 想在桌面或开始菜单直接启动时，双击同目录的 `install.bat`（与 `install.ps1` 放在一起）：程序会被复制到 `%LOCALAPPDATA%\Programs\GitGraphStudio`，并创建桌面与开始菜单快捷方式，随后询问是否将安装目录加入用户 PATH；重复运行即覆盖升级，配置仍保存在用户 AppData 下的 `git-graph-studio` 目录，不受安装位置影响。
 
 ## 构建
 
