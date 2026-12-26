@@ -113,6 +113,12 @@
 
 Windows 版本包 `git-graph-studio-<版本>-windows-x86_64.zip` 内含单文件 `git-graph-studio.exe` 与 `README.md`，解压后双击即可运行。
 
+### 下载安装与使用（Windows 10/11 x64）
+
+1. 前置条件：安装 Git for Windows 并把 `git` 加入 PATH（命令行执行 `git --version` 有输出即可），软件所有读写都调用本机 `git`。
+2. 从 Releases 下载 `git-graph-studio-<版本>-windows-x86_64.zip`，解压到任意目录（无需管理员权限、无需安装，不写注册表，可直接放 U 盘或工具目录）。
+3. 双击 `git-graph-studio.exe` 启动；首次使用点击「打开仓库…」或按 `Ctrl+O` 选择本地仓库文件夹即可，也可以在命令行传入仓库路径启动：`git-graph-studio.exe <仓库路径>`。
+
 ## 构建
 
 需要 Rust 工具链，依赖已在本地缓存时可直接离线编译：

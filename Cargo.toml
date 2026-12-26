@@ -1,6 +1,6 @@
 [package]
 name = "git-graph-studio"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Lightweight desktop Git client with a Git Graph style commit graph"
 license = "MIT"
