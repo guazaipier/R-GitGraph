@@ -1086,8 +1086,12 @@ struct CredUi {
     test_rx: Option<Receiver<String>>,
     test_output: Option<String>,
     helper_current: String,
+    /// 全局 credential.helper，仅作只读参考展示
+    helper_global: String,
     helper_input: String,
     proxy_current: String,
+    /// 全局网络代理，仅作只读参考展示
+    proxy_global: String,
     proxy_input: String,
     remotes: Vec<CredRemoteUi>,
     new_remote_name: String,
@@ -1134,7 +1138,7 @@ struct RemotePrompt {
 
 /// 凭据弹窗的延迟动作，在弹窗关闭后统一应用
 enum CredAction {
-    SaveIdentity { name: String, email: String, global: bool },
+    SaveLocalIdentity { name: String, email: String },
     ClearLocalIdentity,
     SelectKey(Option<String>),
     GenerateKey { name: String, comment: String },
@@ -1310,9 +1314,12 @@ struct Config {
     show_files: bool,
     #[serde(default)]
     side_by_side: bool,
-    /// 通过 `GIT_SSH_COMMAND` 传给网络操作的 SSH 私钥路径
+    /// 默认 SSH 私钥路径（仅在仓库未单独指定时作为回退）
     #[serde(default)]
     ssh_key: Option<String>,
+    /// 各仓库独立选用的 SSH 私钥路径，键为规范化仓库根路径，空串表示该仓库不使用指定密钥
+    #[serde(default)]
+    repo_ssh_keys: std::collections::HashMap<String, String>,
     /// 工作区各面板的停靠布局：分割树与标签组
     #[serde(default)]
     dock_layout: Option<dock::DockLayout>,
@@ -1426,8 +1433,12 @@ struct Workspace {
     file_viewer_reveal: bool,
     /// 下次绘制文件内容标签栏时把激活标签滚动到可见位置
     file_viewer_scroll: bool,
-    /// fetch、pull、push 选用的 SSH 密钥，同时持久化到配置文件
+    /// fetch、pull、push 选用的 SSH 密钥，按当前标签页仓库独立保存
     ssh_key: Option<String>,
+    /// 仓库未单独设置时回退的默认 SSH 密钥
+    default_ssh_key: Option<String>,
+    /// 各仓库独立的 SSH 密钥选择表，键为规范化仓库根路径
+    repo_ssh_keys: std::collections::HashMap<String, String>,
     cred_ui: Option<CredUi>,
     remote_prompt: Option<RemotePrompt>,
     reload_counter: u64,
@@ -1560,6 +1571,7 @@ pub struct GitGraphApp {
     show_cmd_log: bool,
     side_by_side: bool,
     ssh_key: Option<String>,
+    repo_ssh_keys: std::collections::HashMap<String, String>,
     about: bool,
     /// 各仓库标签共享的面板停靠布局，拖动后同步到全部标签并写入配置文件
     dock_layout: Option<dock::DockLayout>,
@@ -1660,7 +1672,9 @@ impl Workspace {
             file_viewer_active: None,
             file_viewer_reveal: false,
             file_viewer_scroll: false,
+            default_ssh_key: ssh_key.clone(),
             ssh_key,
+            repo_ssh_keys: std::collections::HashMap::new(),
             cred_ui: None,
             remote_prompt: None,
             reload_counter: 0,
@@ -1709,7 +1723,8 @@ impl Workspace {
             show_details: self.show_details,
             show_files: self.show_files,
             side_by_side: self.side_by_side,
-            ssh_key: self.ssh_key.clone(),
+            ssh_key: self.default_ssh_key.clone(),
+            repo_ssh_keys: self.repo_ssh_keys.clone(),
             dock_layout: self.dock_layout.clone(),
             light_theme: self.light_theme,
             show_cmd_log: self.show_cmd_log,
@@ -1717,6 +1732,32 @@ impl Workspace {
         if let Ok(text) = serde_json::to_string_pretty(&config) {
             let _ = std::fs::write(path, text);
         }
+    }
+
+    /// 按当前仓库根路径载入该仓库单独保存的 SSH 私钥设置
+    ///
+    /// # 参数
+    /// - `root`：当前标签页的仓库根目录
+    fn load_repo_ssh_key(&mut self, root: &Path) {
+        let key = repo_config_key(root);
+        self.ssh_key = match self.repo_ssh_keys.get(&key) {
+            Some(saved) if !saved.trim().is_empty() => Some(saved.clone()),
+            Some(_) => None,
+            None => self.default_ssh_key.clone(),
+        };
+    }
+
+    /// 设置当前标签页仓库专用的 SSH 私钥并持久化，不改动其它仓库
+    ///
+    /// # 参数
+    /// - `key`：私钥路径，None 表示该仓库使用默认 ssh 或 ssh-agent
+    fn set_repo_ssh_key(&mut self, key: Option<String>) {
+        self.ssh_key = key.clone();
+        if let Some(session) = &self.session {
+            let root_key = repo_config_key(&session.root);
+            self.repo_ssh_keys.insert(root_key, key.unwrap_or_default());
+        }
+        self.save_config();
     }
 
     /// 把仓库路径记入最近列表并保存配置
@@ -1855,6 +1896,7 @@ impl Workspace {
         let name = opened.session.name();
         let root = opened.session.root.clone();
         self.session = Some(opened.session);
+        self.load_repo_ssh_key(&root);
         self.selected = None;
         self.compare_base = None;
         self.compare = None;
@@ -4082,8 +4124,10 @@ impl Workspace {
         let system_email = creds::get_system_config(&root, "user.email");
         let effective_name = creds::get_identity(&root, "user.name");
         let effective_email = creds::get_identity(&root, "user.email");
-        let helper_current = creds::global_credential_helper(&root);
-        let proxy_current = creds::global_proxy(&root);
+        let helper_current = creds::local_credential_helper(&root);
+        let helper_global = creds::global_credential_helper(&root);
+        let proxy_current = creds::local_proxy(&root);
+        let proxy_global = creds::global_proxy(&root);
         let remotes = creds::list_remotes(&root)
             .into_iter()
             .map(|(name, url)| CredRemoteUi {
@@ -4119,8 +4163,10 @@ impl Workspace {
             test_rx: None,
             test_output: None,
             helper_current: helper_current.clone(),
+            helper_global,
             helper_input: helper_current,
             proxy_current: proxy_current.clone(),
+            proxy_global,
             proxy_input: proxy_current,
             remotes,
             new_remote_name: String::new(),
@@ -4200,10 +4246,11 @@ impl Workspace {
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("身份 · 远程 · 分支跟踪 · SSH · 代理")
+                    RichText::new(format!("当前仓库：{}", root.display()))
                         .size(11.0)
-                        .color(theme::fg_muted()),
-                );
+                        .color(theme::accent()),
+                )
+                .on_hover_text("本窗口只配置当前标签页的仓库");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("关闭").clicked() {
                         close = true;
@@ -4211,7 +4258,7 @@ impl Workspace {
                 });
             });
             ui.label(
-                RichText::new("所有设置直接写入本机 git 配置与 ~/.ssh；各作用域互相独立，应用自身不保存密码或令牌。")
+                RichText::new("身份、HTTPS 凭据与代理只写入当前仓库 .git/config，SSH 密钥仅用于当前仓库，不改动全局或其它仓库设置。")
                     .size(11.5)
                     .color(theme::fg_muted()),
             );
@@ -4226,12 +4273,12 @@ impl Workspace {
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         let entries = [
-                            (CredSection::Identity, "身份", "本仓库 / 全局 / 系统"),
+                            (CredSection::Identity, "身份", "本仓库 --local"),
                             (CredSection::Remotes, "远程地址", "add / set-url / remove"),
                             (CredSection::Branches, "分支跟踪", "本地分支 → 远程分支"),
-                            (CredSection::Ssh, "SSH 密钥", "选钥、生成与测试"),
-                            (CredSection::Https, "HTTPS 凭据", "credential.helper"),
-                            (CredSection::Proxy, "网络代理", "http.proxy / https.proxy"),
+                            (CredSection::Ssh, "SSH 密钥", "仅当前仓库使用"),
+                            (CredSection::Https, "HTTPS 凭据", "本仓库 credential.helper"),
+                            (CredSection::Proxy, "网络代理", "本仓库 http.proxy"),
                         ];
                         for (section, title, hint) in entries {
                             let selected = state.section == section;
@@ -4335,30 +4382,24 @@ impl Workspace {
         let mut note: Option<String> = None;
         for action in actions {
             match action {
-                CredAction::SaveIdentity { name, email, global } => {
+                CredAction::SaveLocalIdentity { name, email } => {
                     if name.trim().is_empty() || email.trim().is_empty() {
                         message_error = Some("user.name 与 user.email 都不能为空".to_string());
                         continue;
                     }
-                    let result = creds::set_identity(&root, "user.name", &name, global)
-                        .and_then(|_| creds::set_identity(&root, "user.email", &email, global));
+                    let result = creds::set_identity(&root, "user.name", &name, false)
+                        .and_then(|_| creds::set_identity(&root, "user.email", &email, false));
                     match result {
                         Ok(()) => {
                             if let Some(state) = &mut self.cred_ui {
-                                if global {
-                                    state.global_name = name.trim().to_string();
-                                    state.global_email = email.trim().to_string();
-                                } else {
-                                    state.local_name = name.trim().to_string();
-                                    state.local_email = email.trim().to_string();
-                                    state.local_override = true;
-                                }
+                                state.local_name = name.trim().to_string();
+                                state.local_email = email.trim().to_string();
+                                state.local_override = true;
                                 state.effective_name = creds::get_identity(&root, "user.name");
                                 state.effective_email = creds::get_identity(&root, "user.email");
                             }
                             note = Some(format!(
-                                "已保存身份到{}配置：{} <{}>",
-                                if global { "全局" } else { "本仓库" },
+                                "已保存身份到本仓库配置：{} <{}>",
                                 name.trim(),
                                 email.trim()
                             ));
@@ -4385,17 +4426,15 @@ impl Workspace {
                 }
                 CredAction::SelectKey(key) => {
                     note = Some(match &key {
-                        Some(path) => format!("已选择 SSH 密钥：{path}"),
-                        None => "已取消指定 SSH 密钥，恢复默认 ssh / ssh-agent".to_string(),
+                        Some(path) => format!("已为本仓库选择 SSH 密钥：{path}"),
+                        None => "已取消本仓库指定 SSH 密钥，恢复默认 ssh / ssh-agent".to_string(),
                     });
-                    self.ssh_key = key;
-                    self.save_config();
+                    self.set_repo_ssh_key(key);
                 }
                 CredAction::GenerateKey { name, comment } => match creds::generate_key(&name, &comment) {
                     Ok(key) => {
                         let path = key.path.to_string_lossy().to_string();
-                        self.ssh_key = Some(path);
-                        self.save_config();
+                        self.set_repo_ssh_key(Some(path));
                         ctx.copy_text(key.public_key.clone());
                         note = Some(format!(
                             "已生成 {}（{}），自动选中并把公钥复制到剪贴板；请把公钥添加到代码托管平台",
@@ -4422,32 +4461,32 @@ impl Workspace {
                     }
                 }
                 CredAction::SaveHelper(value) => {
-                    match creds::set_global_credential_helper(&root, &value) {
+                    match creds::set_local_credential_helper(&root, &value) {
                         Ok(()) => {
                             let cleaned = value.trim().to_string();
                             if let Some(state) = &mut self.cred_ui {
                                 state.helper_current = cleaned.clone();
                             }
                             note = Some(if cleaned.is_empty() {
-                                "已清除全局 credential.helper".to_string()
+                                "已清除本仓库 credential.helper（回退全局设置）".to_string()
                             } else {
-                                format!("已设置全局 credential.helper = {cleaned}")
+                                format!("已设置本仓库 credential.helper = {cleaned}")
                             });
                         }
                         Err(error) => message_error = Some(error),
                     }
                 }
                 CredAction::SaveProxy(value) => {
-                    match creds::set_global_proxy(&root, &value) {
+                    match creds::set_local_proxy(&root, &value) {
                         Ok(saved) => {
                             if let Some(state) = &mut self.cred_ui {
                                 state.proxy_current = saved.clone();
                                 state.proxy_input = saved.clone();
                             }
                             note = Some(if saved.is_empty() {
-                                "已清除全局 Git 代理（http.proxy / https.proxy）".to_string()
+                                "已清除本仓库代理（http.proxy / https.proxy，回退全局设置）".to_string()
                             } else {
-                                format!("已设置全局 Git 代理为 {saved}")
+                                format!("已设置本仓库 Git 代理为 {saved}")
                             });
                         }
                         Err(error) => message_error = Some(error),
@@ -4673,7 +4712,6 @@ impl Workspace {
         .response
         .on_hover_text("选择深色或 GitHub 风格浅色主题");
         ui.separator();
-        push_menu_action(ui, "身份、远程与凭据设置…", self.session.is_some(), "管理身份、远程地址、分支上游、SSH 密钥与凭据助手", BarAction::OpenCredentials, &mut action);
         push_menu_action(ui, "关于 Git Graph Studio", true, "", BarAction::ShowAbout, &mut action);
         ui.separator();
         push_menu_action(ui, "退出", true, "关闭整个程序，也可直接点右上角关闭按钮", BarAction::Quit, &mut action);
@@ -4697,9 +4735,60 @@ impl Workspace {
                 self.toolbar_search(ui, ctx);
                 self.toolbar_right_group(ui, &mut action);
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.repo_config_menu(ui);
+            });
         });
         if let Some(action) = action {
             self.apply_bar_action(action, ctx);
+        }
+    }
+
+    /// 在工具栏最右端绘制「仓库设置」下拉菜单按钮，只配置当前标签页仓库
+    ///
+    /// # 参数
+    /// - `ui`：菜单按钮所在界面
+    fn repo_config_menu(&mut self, ui: &mut Ui) {
+        let enabled = self.session.is_some();
+        ui.menu_button("仓库设置", |ui| {
+            ui.set_min_width(220.0);
+            let entries = [
+                (CredSection::Identity, "身份与提交信息…", "user.name / user.email，仅写入当前仓库 .git/config"),
+                (CredSection::Remotes, "远程地址…", "查看、添加、修改或删除当前仓库的远程地址"),
+                (CredSection::Branches, "分支上游跟踪…", "设置当前仓库本地分支对应的远程分支"),
+                (CredSection::Ssh, "SSH 密钥…", "选择或生成密钥，只作用于当前仓库的网络操作"),
+                (CredSection::Https, "HTTPS 凭据助手…", "credential.helper，仅写入当前仓库 .git/config"),
+                (CredSection::Proxy, "网络代理…", "http.proxy / https.proxy，仅写入当前仓库 .git/config"),
+            ];
+            for (section, label, hint) in entries {
+                let button = ui
+                    .add_enabled(enabled, egui::Button::new(label))
+                    .on_hover_text(hint);
+                if button.clicked() {
+                    self.open_credentials_section(section);
+                    egui::containers::Popup::close_all(ui.ctx());
+                }
+            }
+            if !enabled {
+                ui.label(
+                    RichText::new("请先打开一个仓库再配置")
+                        .size(11.0)
+                        .color(theme::fg_muted()),
+                );
+            }
+        })
+        .response
+        .on_hover_text("配置当前标签页仓库的信息，不影响其它仓库或全局配置");
+    }
+
+    /// 打开仓库设置弹窗并直接定位到指定分类页
+    ///
+    /// # 参数
+    /// - `section`：要展示的分类页
+    fn open_credentials_section(&mut self, section: CredSection) {
+        self.open_credentials();
+        if let Some(state) = self.cred_ui.as_mut() {
+            state.section = section;
         }
     }
 
@@ -7636,21 +7725,28 @@ impl Workspace {
     /// # 参数
     /// - `ui`：面板内容区界面
     fn cmd_log_panel(&mut self, ui: &mut Ui) {
-        let all = cmd_log::snapshot();
+        let root = self.session.as_ref().map(|s| s.root.clone());
+        let all: Vec<std::sync::Arc<cmd_log::CmdRecord>> = match &root {
+            Some(root) => cmd_log::snapshot()
+                .into_iter()
+                .filter(|rec| rec.matches_repo(root))
+                .collect(),
+            None => Vec::new(),
+        };
         let needle = self.cmd_log_filter.trim().to_lowercase();
         let filtered: Vec<std::sync::Arc<cmd_log::CmdRecord>> = all
             .iter()
             .filter(|rec| rec.matches(&needle, self.cmd_log_only_failed, !self.cmd_log_show_queries))
             .cloned()
             .collect();
-        self.cmd_log_toolbar(ui, all.len(), filtered.len());
+        self.cmd_log_toolbar(ui, root.as_deref(), all.len(), filtered.len());
         if !filtered.iter().any(|rec| Some(rec.id) == self.cmd_log_selected) {
             self.cmd_log_selected = filtered.first().map(|rec| rec.id);
         }
         if all.is_empty() {
             ui.add_space(10.0);
             ui.label(
-                RichText::new("暂无命令记录：执行拉取、提交或点击仓库后，这里会自动列出所有 git 调用")
+                RichText::new("当前仓库暂无命令记录：执行检出、提交或拉取后，这里会列出该仓库的操作")
                     .size(12.0)
                     .color(theme::fg_muted()),
             );
@@ -7696,13 +7792,14 @@ impl Workspace {
         }
     }
 
-    /// 绘制命令历史面板顶部工具条：标题、数量、筛选框、仅失败与清空关闭按钮
+    /// 绘制命令历史面板顶部工具条：标题、数量、筛选框、显示查询、仅失败与清空关闭按钮
     ///
     /// # 参数
     /// - `ui`：工具条所在界面
+    /// - `root`：当前标签页的仓库根目录
     /// - `total`：历史记录总数
     /// - `shown`：筛选后命中的条数
-    fn cmd_log_toolbar(&mut self, ui: &mut Ui, total: usize, shown: usize) {
+    fn cmd_log_toolbar(&mut self, ui: &mut Ui, root: Option<&Path>, total: usize, shown: usize) {
         egui::Frame::NONE
             .fill(theme::bg_panel_alt())
             .inner_margin(Margin::symmetric(8, 4))
@@ -7714,7 +7811,8 @@ impl Workspace {
                             .size(12.0)
                             .strong()
                             .color(theme::fg_primary()),
-                    );
+                    )
+                    .on_hover_text("只列出当前标签页仓库的命令记录，不同仓库的命令历史互不混在一起");
                     let count = if shown == total {
                         format!("{total} 条")
                     } else {
@@ -7731,10 +7829,14 @@ impl Workspace {
                     ui.checkbox(&mut self.cmd_log_only_failed, "仅看失败");
                     if ui
                         .small_button("清空")
-                        .on_hover_text("清空已记录的命令列表（不修改仓库内容）")
+                        .on_hover_text("清空当前仓库已记录的命令历史（不影响其它仓库，也不修改仓库内容）")
                         .clicked()
                     {
-                        cmd_log::clear();
+                        if let Some(root) = root {
+                            cmd_log::clear_repo(root);
+                        } else {
+                            cmd_log::clear();
+                        }
                         self.cmd_log_selected = None;
                     }
                     if ui
@@ -7990,6 +8092,10 @@ impl GitGraphApp {
             show_cmd_log: config.as_ref().map(|c| c.show_cmd_log).unwrap_or(false),
             side_by_side: config.as_ref().map(|c| c.side_by_side).unwrap_or(false),
             ssh_key: config.as_ref().and_then(|c| c.ssh_key.clone()),
+            repo_ssh_keys: config
+                .as_ref()
+                .map(|c| c.repo_ssh_keys.clone())
+                .unwrap_or_default(),
             about: false,
             dock_layout: config.as_ref().and_then(|c| c.dock_layout.clone()),
             maximize_sent: false,
@@ -8035,6 +8141,7 @@ impl GitGraphApp {
         );
         workspace.light_theme = self.light_theme;
         workspace.show_cmd_log = self.show_cmd_log;
+        workspace.repo_ssh_keys = self.repo_ssh_keys.clone();
         workspace
     }
 
@@ -8072,7 +8179,7 @@ impl GitGraphApp {
     /// - `index`：工作区序号
     fn inject_shared(&mut self, index: usize) {
         let recent = self.recent.clone();
-        let ssh_key = self.ssh_key.clone();
+        let repo_ssh_keys = self.repo_ssh_keys.clone();
         let show_details = self.show_details;
         let show_files = self.show_files;
         let light_theme = self.light_theme;
@@ -8082,7 +8189,7 @@ impl GitGraphApp {
         let dock_layout = self.dock_layout.clone();
         if let Some(workspace) = self.workspaces.get_mut(index) {
             workspace.recent = recent;
-            workspace.ssh_key = ssh_key;
+            workspace.repo_ssh_keys = repo_ssh_keys;
             workspace.show_details = show_details;
             workspace.show_files = show_files;
             workspace.light_theme = light_theme;
@@ -8101,7 +8208,7 @@ impl GitGraphApp {
         let snapshot = self.workspaces.get(index).map(|workspace| {
             (
                 workspace.recent.clone(),
-                workspace.ssh_key.clone(),
+                workspace.repo_ssh_keys.clone(),
                 workspace.show_details,
                 workspace.show_files,
                 workspace.light_theme,
@@ -8111,10 +8218,10 @@ impl GitGraphApp {
                 workspace.dock_layout.clone(),
             )
         });
-        if let Some((recent, ssh_key, show_details, show_files, light_theme, show_cmd_log, side_by_side, about, dock_layout)) = snapshot
+        if let Some((recent, repo_ssh_keys, show_details, show_files, light_theme, show_cmd_log, side_by_side, about, dock_layout)) = snapshot
         {
             self.recent = recent;
-            self.ssh_key = ssh_key;
+            self.repo_ssh_keys = repo_ssh_keys;
             self.show_details = show_details;
             self.show_files = show_files;
             self.light_theme = light_theme;
@@ -8280,7 +8387,7 @@ impl GitGraphApp {
             self.workspaces[self.active].app_menu(ui, ctx);
         })
         .response
-        .on_hover_text("菜单：刷新、重置面板布局、命令历史、主题（深色 / 浅色）、身份与凭据设置、关于、退出");
+        .on_hover_text("菜单：刷新、重置面板布局、命令历史、主题（深色 / 浅色）、关于、退出");
         ui.separator();
         let active = self.active;
         // 预留末尾 ＋ 按钮宽度，标签过多时在栏内横向滚动
@@ -8335,6 +8442,26 @@ impl GitGraphApp {
             }
             None => {}
         }
+    }
+}
+
+/// 把仓库根路径转换为持久化映射用的规范化键
+///
+/// # 参数
+/// - `root`：仓库根目录
+///
+/// # 返回值
+/// 统一正斜杠且去掉末尾斜杠的路径字符串，Windows 下转为小写
+fn repo_config_key(root: &Path) -> String {
+    let text = root.to_string_lossy().replace('\\', "/");
+    let trimmed = text.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
     }
 }
 
@@ -8909,7 +9036,7 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
     cred_heading(
         ui,
         "Git 身份",
-        "配置提交作者 user.name / user.email。本仓库、全局、系统三层互相独立，只有点击保存的那一层会被写入。",
+        "配置提交作者 user.name / user.email。此处只修改当前仓库 .git/config 中的本仓库身份，不改动全局或系统配置。",
     );
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -9029,10 +9156,9 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                 .on_hover_text("写入当前仓库的 .git/config，只影响这个仓库的提交与推送身份")
                 .clicked()
             {
-                actions.push(CredAction::SaveIdentity {
+                actions.push(CredAction::SaveLocalIdentity {
                     name: state.local_name.clone(),
                     email: state.local_email.clone(),
-                    global: false,
                 });
             }
             if ui
@@ -9054,93 +9180,30 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
     });
     ui.add_space(7.0);
 
-    // ---- 全局身份 ----
+    // ---- 全局与系统参考值（只读） ----
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("全局默认")
+                RichText::new("全局与系统默认")
                     .strong()
                     .size(12.5)
                     .color(theme::fg_primary()),
             );
-            cred_badge(ui, "所有仓库 · --global", theme::purple());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new("~/.gitconfig")
-                        .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(theme::fg_muted()),
-                );
-            });
+            cred_badge(ui, "只读参考 · 此处不修改", theme::purple());
         });
         ui.add_space(4.0);
-        ui.columns(2, |cols| {
-            let name_width = (cols[0].available_width() - 6.0).max(80.0);
-            cols[0].label(RichText::new("user.name · 用户名").size(11.0).color(theme::fg_muted()));
-            cols[0].add(
-                egui::TextEdit::singleline(&mut state.global_name)
-                    .hint_text("例如 Zhang San")
-                    .desired_width(name_width),
-            );
-            let email_width = (cols[1].available_width() - 6.0).max(80.0);
-            cols[1].label(RichText::new("user.email · 邮箱").size(11.0).color(theme::fg_muted()));
-            cols[1].add(
-                egui::TextEdit::singleline(&mut state.global_email)
-                    .hint_text("name@example.com")
-                    .desired_width(email_width),
-            );
-        });
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            if ui
-                .button("保存到全局")
-                .on_hover_text("写入用户级 git 配置，影响所有未单独设置本仓库身份的仓库")
-                .clicked()
-            {
-                actions.push(CredAction::SaveIdentity {
-                    name: state.global_name.clone(),
-                    email: state.global_email.clone(),
-                    global: true,
-                });
-            }
-        });
-        if state.local_override {
-            ui.label(
-                RichText::new("此仓库已单独设置身份：修改全局默认不会覆盖它，只影响未单独设置的仓库。")
-                    .size(10.8)
-                    .color(theme::yellow()),
-            );
-        } else {
-            ui.label(
-                RichText::new("全局值保存在 ~/.gitconfig，独立于本仓库 .git/config。")
-                    .size(10.8)
-                    .color(theme::fg_muted()),
-            );
-        }
-    });
-    ui.add_space(7.0);
-
-    // ---- 系统级身份（只读） ----
-    cred_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("系统级")
-                    .strong()
-                    .size(12.5)
-                    .color(theme::fg_primary()),
-            );
-            cred_badge(ui, "机器级 · --system · 只读", theme::yellow());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new("Git 安装目录的 etc/gitconfig")
-                        .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(theme::fg_muted()),
-                );
-            });
-        });
-        ui.add_space(3.0);
         ui.label(
             RichText::new(format!(
-                "用户名：{}    邮箱：{}",
+                "全局（~/.gitconfig）：用户名 {}    邮箱 {}",
+                show_or_unset(&state.global_name),
+                show_or_unset(&state.global_email)
+            ))
+            .size(11.5)
+            .color(theme::fg_secondary()),
+        );
+        ui.label(
+            RichText::new(format!(
+                "系统（etc/gitconfig）：用户名 {}    邮箱 {}",
                 show_or_unset(&state.system_name),
                 show_or_unset(&state.system_email)
             ))
@@ -9148,7 +9211,7 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
             .color(theme::fg_secondary()),
         );
         ui.label(
-            RichText::new("本界面不会写入系统级配置；只有本仓库与全局都未设置时，它才作为最后回退。")
+            RichText::new("本仓库未设置身份时 git 会自动回退到上面的值；如需修改全局默认，请在终端执行 git config --global。")
                 .size(10.8)
                 .color(theme::fg_muted()),
         );
@@ -9556,7 +9619,7 @@ fn cred_ssh_page(
     cred_heading(
         ui,
         "SSH 密钥",
-        "选择 fetch / pull / push 时使用的私钥，或生成新的 ed25519 密钥并测试连通性。应用只记住私钥路径，不保存口令。",
+        "选择当前仓库 fetch / pull / push 时使用的私钥，或生成新的 ed25519 密钥并测试连通性。密钥选择只记在当前仓库名下，不影响其它已打开的仓库。",
     );
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -9756,18 +9819,18 @@ fn cred_ssh_page(
 fn cred_https_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction>) {
     cred_heading(
         ui,
-        "HTTPS 凭据助手",
-        "配置全局 credential.helper，让 git 记住 HTTPS 账号与令牌。此项写入全局 ~/.gitconfig，不会写入本仓库 .git/config，也不会被本仓库身份设置覆盖。",
+        "HTTPS 凭据助手（本仓库）",
+        "配置当前仓库的 credential.helper（--local，写入本仓库 .git/config），让 git 记住这个仓库的 HTTPS 账号与令牌，不影响其它仓库。",
     );
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("当前全局 credential.helper").size(11.5).color(theme::fg_secondary()),
+                RichText::new("本仓库 credential.helper").size(11.5).color(theme::fg_secondary()),
             );
             cred_badge(
                 ui,
                 &if state.helper_current.is_empty() {
-                    "未设置".to_string()
+                    "未设置（回退全局）".to_string()
                 } else {
                     state.helper_current.clone()
                 },
@@ -9778,6 +9841,14 @@ fn cred_https_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
                 },
             );
         });
+        ui.label(
+            RichText::new(format!(
+                "全局参考值：{}",
+                show_or_unset(&state.helper_global)
+            ))
+            .size(11.0)
+            .color(theme::fg_muted()),
+        );
         ui.add_space(5.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("常用").size(11.0).color(theme::fg_muted()));
@@ -9819,19 +9890,19 @@ fn cred_https_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
 fn cred_proxy_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction>) {
     cred_heading(
         ui,
-        "Git 网络代理",
-        "配置全局 http.proxy / https.proxy（写入 ~/.gitconfig，只影响 Git 与本应用的网络操作）。拉取或推送报 Connection was reset、超时时填写本机代理端口。",
+        "Git 网络代理（本仓库）",
+        "配置当前仓库的 http.proxy / https.proxy（--local，写入本仓库 .git/config）。拉取或推送报 Connection was reset、超时时可只给这个仓库填写代理。",
     );
     let system_proxy = creds::windows_system_proxy().unwrap_or_default();
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("当前全局代理").size(11.5).color(theme::fg_secondary()),
+                RichText::new("本仓库代理").size(11.5).color(theme::fg_secondary()),
             );
             cred_badge(
                 ui,
                 &if state.proxy_current.is_empty() {
-                    "未设置（直连）".to_string()
+                    "未设置（回退全局）".to_string()
                 } else {
                     state.proxy_current.clone()
                 },
@@ -9842,6 +9913,18 @@ fn cred_proxy_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
                 },
             );
         });
+        ui.label(
+            RichText::new(format!(
+                "全局代理参考值：{}",
+                if state.proxy_global.is_empty() {
+                    "未设置".to_string()
+                } else {
+                    state.proxy_global.clone()
+                }
+            ))
+            .size(11.0)
+            .color(theme::fg_muted()),
+        );
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!(
@@ -13798,5 +13881,47 @@ mod tests {
         assert!(app.light_theme);
         assert!(theme::is_light_mode());
         theme::apply_theme(&ctx, false);
+    }
+
+    /// 各仓库的 SSH 密钥独立保存，载入与共享偏好同步不会互相覆盖
+    #[test]
+    fn repo_ssh_key_is_scoped_per_repository_and_persisted() {
+        let _guard = TestConfigDirGuard::new("repo_ssh_key_scope");
+        let dir_a = test_repo("ssh_key_a");
+        let dir_b = test_repo("ssh_key_b");
+        let root_a = repo::discover_root(&dir_a).unwrap();
+        let root_b = repo::discover_root(&dir_b).unwrap();
+
+        let mut ws_a = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        let mut ws_b = Workspace::from_shared(2, Vec::new(), true, true, false, None, None);
+        ws_a.session = Some(RepoSession::open(&dir_a).unwrap());
+        ws_b.session = Some(RepoSession::open(&dir_b).unwrap());
+        ws_a.load_repo_ssh_key(&root_a);
+        ws_b.load_repo_ssh_key(&root_b);
+        assert!(ws_a.ssh_key.is_none());
+
+        let key_a = dir_a.join("key_a").to_string_lossy().to_string();
+        ws_a.set_repo_ssh_key(Some(key_a.clone()));
+        assert_eq!(ws_a.ssh_key.as_deref(), Some(key_a.as_str()));
+        assert!(ws_b.ssh_key.is_none());
+
+        ws_b.repo_ssh_keys = ws_a.repo_ssh_keys.clone();
+        ws_b.load_repo_ssh_key(&root_b);
+        assert!(ws_b.ssh_key.is_none());
+        ws_a.load_repo_ssh_key(&root_a);
+        assert_eq!(ws_a.ssh_key.as_deref(), Some(key_a.as_str()));
+
+        ws_a.set_repo_ssh_key(None);
+        assert!(ws_a.ssh_key.is_none());
+        let saved: Config = serde_json::from_str(
+            &std::fs::read_to_string(config_path().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved.repo_ssh_keys.get(&repo_config_key(&root_a)).map(String::as_str),
+            Some("")
+        );
+        assert!(!saved.repo_ssh_keys.contains_key(&repo_config_key(&root_b)));
+        assert!(saved.ssh_key.is_none());
     }
 }

@@ -4,10 +4,12 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// 最多保留的命令记录总条数，超出后丢弃最早的记录
-const MAX_RECORDS: usize = 800;
-/// 最多保留的只读查询记录条数，避免差异与状态查询挤掉检出等操作
-const MAX_QUERY_RECORDS: usize = 240;
+/// 全局最多保留的命令记录总条数兜底上限
+const MAX_RECORDS: usize = 1600;
+/// 每个仓库最多保留的操作记录条数
+const MAX_ACTIONS_PER_REPO: usize = 300;
+/// 每个仓库最多保留的只读查询记录条数，避免差异预取挤掉检出等操作
+const MAX_QUERIES_PER_REPO: usize = 120;
 /// 单条标准输出或错误输出的最大保留字节数
 const MAX_TEXT_BYTES: usize = 160 * 1024;
 
@@ -62,23 +64,42 @@ impl CmdLogState {
         }
     }
 
-    /// 按容量上限裁剪记录，查询超限时从最早的一条开始丢弃
+    /// 按各仓库独立的容量上限裁剪记录，不同仓库的记录互不挤占
     fn enforce_limits(&mut self) {
-        let mut queries = self
-            .items
-            .iter()
-            .filter(|r| r.kind == CmdKind::Query)
-            .count();
-        while queries > MAX_QUERY_RECORDS {
-            let Some(idx) = self.items.iter().rposition(|r| r.kind == CmdKind::Query) else {
-                break;
+        let mut counts: std::collections::HashMap<(String, bool), usize> =
+            std::collections::HashMap::new();
+        for item in &self.items {
+            let key = (item.repo_key(), item.kind == CmdKind::Query);
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        let mut i = self.items.len();
+        while i > 0 {
+            i -= 1;
+            let is_query = self.items[i].kind == CmdKind::Query;
+            let cap = if is_query {
+                MAX_QUERIES_PER_REPO
+            } else {
+                MAX_ACTIONS_PER_REPO
             };
-            self.items.remove(idx);
-            queries -= 1;
+            let key = (self.items[i].repo_key(), is_query);
+            if let Some(count) = counts.get_mut(&key) {
+                if *count > cap {
+                    self.items.remove(i);
+                    *count -= 1;
+                }
+            }
         }
         while self.items.len() > MAX_RECORDS {
             self.items.pop_back();
         }
+    }
+
+    /// 移除属于指定仓库的记录，保留其它仓库记录
+    ///
+    /// # 参数
+    /// - `root`：要清除记录的仓库根目录
+    fn retain_not_repo(&mut self, root: &Path) {
+        self.items.retain(|item| !item.matches_repo(root));
     }
 }
 
@@ -139,6 +160,34 @@ pub fn record(
 /// 清空全部历史命令记录
 pub fn clear() {
     lock_state().items.clear();
+}
+
+/// 只清空指定仓库目录下的历史命令记录，不影响其它仓库
+///
+/// # 参数
+/// - `root`：仓库根目录
+pub fn clear_repo(root: &Path) {
+    lock_state().retain_not_repo(root);
+}
+
+/// 规范化目录路径用于跨平台一致的仓库归属比较
+///
+/// # 参数
+/// - `path`：目录路径
+///
+/// # 返回值
+/// 统一正斜杠且去掉末尾斜杠的字符串，Windows 下转为小写
+fn normalize_dir(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let trimmed = text.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
+    }
 }
 
 /// 按时间从新到旧取出快照
@@ -429,6 +478,28 @@ fn rebase_summary(has: &dyn Fn(&str) -> bool) -> String {
 }
 
 impl CmdRecord {
+    /// 取记录所属目录的规范化键
+    ///
+    /// # 返回值
+    /// 规范化目录字符串，未记录目录时为空串
+    fn repo_key(&self) -> String {
+        self.cwd.as_deref().map(normalize_dir).unwrap_or_default()
+    }
+
+    /// 判断记录是否属于指定仓库
+    ///
+    /// # 参数
+    /// - `root`：仓库根目录
+    ///
+    /// # 返回值
+    /// 执行目录等于仓库根目录或位于其内部子目录时返回 true
+    pub fn matches_repo(&self, root: &Path) -> bool {
+        let Some(cwd) = &self.cwd else { return false };
+        let root_norm = normalize_dir(root);
+        let cwd_norm = normalize_dir(cwd);
+        cwd_norm == root_norm || cwd_norm.starts_with(&format!("{root_norm}/"))
+    }
+
     /// 判断记录是否匹配当前筛选条件
     ///
     /// # 参数
@@ -609,12 +680,55 @@ mod tests {
     fn query_quota_never_evicts_action_records() {
         let mut state = CmdLogState::new();
         state.items.push_front(make_record(1, CmdKind::Action));
-        for id in 2..=(MAX_QUERY_RECORDS as u64 + 60) {
+        for id in 2..=(MAX_QUERIES_PER_REPO as u64 + 60) {
             state.items.push_front(make_record(id, CmdKind::Query));
         }
         state.enforce_limits();
-        assert_eq!(state.items.len(), MAX_QUERY_RECORDS + 1);
+        assert_eq!(state.items.len(), MAX_QUERIES_PER_REPO + 1);
         assert_eq!(state.items.iter().filter(|r| r.kind == CmdKind::Action).count(), 1);
-        assert_eq!(state.items.iter().filter(|r| r.kind == CmdKind::Query).count(), MAX_QUERY_RECORDS);
+        assert_eq!(state.items.iter().filter(|r| r.kind == CmdKind::Query).count(), MAX_QUERIES_PER_REPO);
+    }
+
+    /// 不同仓库的记录互相隔离，按仓库清理与限流不影响其它仓库
+    #[test]
+    fn per_repo_records_are_isolated() {
+        let root_a = PathBuf::from("work").join("repo_a");
+        let root_b = PathBuf::from("work").join("repo_b");
+        let mut state = CmdLogState::new();
+        for (id, cwd) in [
+            (1, root_a.clone()),
+            (2, root_a.join("subdir")),
+            (3, root_b.clone()),
+        ] {
+            let mut rec = make_record(id, CmdKind::Action);
+            let inner = Arc::get_mut(&mut rec).unwrap();
+            inner.cwd = Some(cwd);
+            state.items.push_front(rec);
+        }
+        let total = state.items.len();
+        state.retain_not_repo(&root_a);
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].id, 3);
+        assert!(!state.items[0].matches_repo(&root_a));
+        assert!(state.items[0].matches_repo(&root_b));
+        assert_eq!(total, 3);
+
+        let mut crowded = CmdLogState::new();
+        for id in 0..(MAX_ACTIONS_PER_REPO as u64 + 10) {
+            let mut rec = make_record(id, CmdKind::Action);
+            Arc::get_mut(&mut rec).unwrap().cwd = Some(root_a.clone());
+            crowded.items.push_front(rec);
+        }
+        crowded.items.push_front({
+            let mut rec = make_record(9999, CmdKind::Action);
+            Arc::get_mut(&mut rec).unwrap().cwd = Some(root_b.clone());
+            rec
+        });
+        crowded.enforce_limits();
+        assert!(crowded.items.iter().any(|r| r.id == 9999));
+        assert_eq!(
+            crowded.items.iter().filter(|r| r.matches_repo(&root_a)).count(),
+            MAX_ACTIONS_PER_REPO
+        );
     }
 }

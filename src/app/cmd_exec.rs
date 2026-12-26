@@ -213,14 +213,19 @@ impl Workspace {
             "repo.push" => self.cmd_push(call.bool_arg("force").unwrap_or(false), ctx),
             "repo.status" => self.cmd_status_json(),
             "creds.open" => {
-                self.open_credentials();
-                Ok("已打开身份与凭据设置".to_string())
+                if self.session.is_none() {
+                    return Err("请先打开一个仓库再打开仓库设置".to_string());
+                }
+                self.apply_bar_action(BarAction::OpenCredentials, ctx);
+                Ok("已打开当前仓库的配置与凭据设置".to_string())
             }
             "creds.set_ssh_key" => {
+                if self.session.is_none() {
+                    return Err("请先打开一个仓库再设置当前仓库的 SSH 私钥".to_string());
+                }
                 let key = call.str_arg(&["path"]).unwrap_or_default().trim().to_string();
-                self.ssh_key = if key.is_empty() { None } else { Some(key) };
-                self.save_config();
-                Ok("已更新 SSH 私钥设置".to_string())
+                self.set_repo_ssh_key(if key.is_empty() { None } else { Some(key) });
+                Ok("已更新当前仓库的 SSH 私钥设置".to_string())
             }
             other => Err(format!("未支持的仓库命令：{other}")),
         }
@@ -583,9 +588,22 @@ impl Workspace {
             "operation.abort" => self.cmd_continue_or_abort(false, ctx),
             "cmd_log.list" => Ok(self.cmd_log_history_json(call)),
             "cmd_log.clear" => {
-                crate::cmd_log::clear();
+                let all_repos = call.bool_arg("all").unwrap_or(false);
+                let msg = if !all_repos {
+                    if let Some(session) = &self.session {
+                        let root = session.root.clone();
+                        crate::cmd_log::clear_repo(&root);
+                        "已清空当前仓库的命令历史记录"
+                    } else {
+                        crate::cmd_log::clear();
+                        "已清空全部仓库的命令历史记录"
+                    }
+                } else {
+                    crate::cmd_log::clear();
+                    "已清空全部仓库的命令历史记录"
+                };
                 self.cmd_log_selected = None;
-                Ok("已清空命令历史记录".to_string())
+                Ok(msg.to_string())
             }
             "command.run" => {
                 let text = call.require_str(&["text"])?;
@@ -625,8 +643,10 @@ impl Workspace {
         let q = call.str_arg(&["query"]).unwrap_or_default().trim().to_lowercase();
         let only_failed = call.bool_arg("only_failed").unwrap_or(false);
         let include_queries = call.bool_arg("include_queries").unwrap_or(false);
+        let all_repos = call.bool_arg("all_repos").unwrap_or(false);
+        let root = self.session.as_ref().map(|s| s.root.as_path());
         let items: Vec<Value> = crate::cmd_log::snapshot().into_iter()
-            .filter(|rec| rec.matches(&q, only_failed, !include_queries))
+            .filter(|rec| (all_repos || root.map(|r| rec.matches_repo(r)).unwrap_or(true)) && rec.matches(&q, only_failed, !include_queries))
             .take(limit)
             .map(|rec| {
                 let mut output = rec.combined_output();
@@ -644,6 +664,7 @@ impl Workspace {
                     "summary": rec.summary,
                     "command": rec.command_text,
                     "kind": kind,
+                    "cwd": rec.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
                     "ok": rec.ok,
                     "code": rec.code,
                     "duration_ms": rec.duration_ms,

@@ -301,7 +301,7 @@ pub fn get_global_config(root: &Path, key: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 写入或清除（value 为空时）全局 git 配置中的一个键
+/// 写入或清除（value 为空时）本仓库 `--local` git 配置中的一个键
 ///
 /// # 参数
 /// - `root`：仓库目录
@@ -310,13 +310,13 @@ pub fn get_global_config(root: &Path, key: &str) -> String {
 ///
 /// # 返回值
 /// 写入结果
-pub fn set_global_config(root: &Path, key: &str, value: &str) -> Result<(), String> {
+fn set_local_config(root: &Path, key: &str, value: &str) -> Result<(), String> {
     let value = value.trim();
     if value.is_empty() {
-        let _ = crate::repo::git(root, &["config", "--global", "--unset-all", key]);
+        let _ = crate::repo::git(root, &["config", "--local", "--unset-all", key]);
         return Ok(());
     }
-    crate::repo::git(root, &["config", "--global", key, value])?;
+    crate::repo::git(root, &["config", "--local", key, value])?;
     Ok(())
 }
 
@@ -552,7 +552,28 @@ pub fn windows_system_proxy() -> Option<String> {
     None
 }
 
-/// 保存或清除全局 git 配置中的网络代理
+/// 读取本仓库 `--local` 配置的 `http.proxy` 或 `https.proxy`
+///
+/// # 参数
+/// - `root`：仓库目录
+///
+/// # 返回值
+/// 本仓库配置的代理地址，未设置时返回空字符串
+pub fn local_proxy(root: &Path) -> String {
+    let read = |key: &str| {
+        crate::repo::git(root, &["config", "--local", "--get", key])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let http = read("http.proxy");
+    if !http.is_empty() {
+        http
+    } else {
+        read("https.proxy")
+    }
+}
+
+/// 保存或清除本仓库 `--local` git 配置中的网络代理
 ///
 /// # 参数
 /// - `root`：仓库目录
@@ -562,15 +583,15 @@ pub fn windows_system_proxy() -> Option<String> {
 /// 规范化后的代理地址
 ///
 /// # 说明
-/// http.proxy 会同时作用于 HTTP 与 HTTPS 远程，两个键同步写入
-pub fn set_global_proxy(root: &Path, input: &str) -> Result<String, String> {
+/// http.proxy 会同时作用于 HTTP 与 HTTPS 远程，两个键只写入当前仓库 .git/config
+pub fn set_local_proxy(root: &Path, input: &str) -> Result<String, String> {
     let value = normalize_proxy_url(input)?;
-    set_global_config(root, "http.proxy", &value)?;
-    set_global_config(root, "https.proxy", &value)?;
+    set_local_config(root, "http.proxy", &value)?;
+    set_local_config(root, "https.proxy", &value)?;
     Ok(value)
 }
 
-/// 读取全局 `credential.helper`
+/// 读取全局 `credential.helper`，仅作只读参考展示
 ///
 /// # 参数
 /// - `root`：仓库目录
@@ -581,7 +602,20 @@ pub fn global_credential_helper(root: &Path) -> String {
     get_global_config(root, "credential.helper")
 }
 
-/// 写入或清除（value 为空时）全局 `credential.helper`
+/// 读取本仓库 `--local` 配置的 `credential.helper`
+///
+/// # 参数
+/// - `root`：仓库目录
+///
+/// # 返回值
+/// 本仓库凭据助手值，未设置时返回空字符串
+pub fn local_credential_helper(root: &Path) -> String {
+    crate::repo::git(root, &["config", "--local", "--get", "credential.helper"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// 写入或清除（value 为空时）本仓库 `--local` 的 `credential.helper`
 ///
 /// # 参数
 /// - `root`：仓库目录
@@ -589,8 +623,8 @@ pub fn global_credential_helper(root: &Path) -> String {
 ///
 /// # 返回值
 /// 写入结果
-pub fn set_global_credential_helper(root: &Path, value: &str) -> Result<(), String> {
-    set_global_config(root, "credential.helper", value)
+pub fn set_local_credential_helper(root: &Path, value: &str) -> Result<(), String> {
+    set_local_config(root, "credential.helper", value)
 }
 
 /// 读取系统级 git 配置（`--system --get`）中的一个键，只读
@@ -1277,5 +1311,35 @@ mod tests {
                 "unexpected proxy value: {proxy}"
             );
         }
+    }
+
+    /// 验证凭据助手与代理只写入本仓库 --local 配置，不改动全局配置
+    #[test]
+    fn local_helper_and_proxy_stay_in_repo_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "ggs_local_cfg_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::repo::git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        let global_helper_before = global_credential_helper(&dir);
+        let global_proxy_before = global_proxy(&dir);
+
+        set_local_credential_helper(&dir, "cache --timeout=600").unwrap();
+        assert_eq!(local_credential_helper(&dir), "cache --timeout=600");
+        set_local_credential_helper(&dir, "").unwrap();
+        assert!(local_credential_helper(&dir).is_empty());
+        assert_eq!(global_credential_helper(&dir), global_helper_before);
+
+        set_local_proxy(&dir, "127.0.0.1:7890").unwrap();
+        assert_eq!(local_proxy(&dir), "http://127.0.0.1:7890");
+        set_local_proxy(&dir, "").unwrap();
+        assert!(local_proxy(&dir).is_empty());
+        assert_eq!(global_proxy(&dir), global_proxy_before);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

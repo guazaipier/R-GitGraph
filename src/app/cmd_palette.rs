@@ -20,8 +20,8 @@ impl Workspace {
     /// - `ui`：工具栏所在界面
     /// - `ctx`：egui 上下文
     pub(super) fn toolbar_search(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        // 右侧开关组预留固定宽度，搜索框占中间剩余空间
-        let right_reserve = 396.0;
+        // 右侧开关组与仓库设置菜单预留固定宽度，搜索框占中间剩余空间
+        let right_reserve = 476.0;
         let search_w = (ui.available_width() - right_reserve).clamp(110.0, 400.0);
         let search = ui.add(
             TextEdit::singleline(&mut self.filter)
