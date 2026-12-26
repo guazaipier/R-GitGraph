@@ -624,8 +624,9 @@ impl Workspace {
         let limit = call.int_arg("limit").unwrap_or(20).min(100);
         let q = call.str_arg(&["query"]).unwrap_or_default().trim().to_lowercase();
         let only_failed = call.bool_arg("only_failed").unwrap_or(false);
+        let include_queries = call.bool_arg("include_queries").unwrap_or(false);
         let items: Vec<Value> = crate::cmd_log::snapshot().into_iter()
-            .filter(|rec| (!only_failed || !rec.ok) && (q.is_empty() || rec.command_text.to_lowercase().contains(&q) || rec.summary.to_lowercase().contains(&q)))
+            .filter(|rec| rec.matches(&q, only_failed, !include_queries))
             .take(limit)
             .map(|rec| {
                 let mut output = rec.combined_output();
@@ -633,10 +634,16 @@ impl Workspace {
                     output = output.chars().take(4000).collect();
                     output.push_str("\n...（输出已截断）");
                 }
+                let kind = if rec.kind == crate::cmd_log::CmdKind::Query {
+                    "query"
+                } else {
+                    "action"
+                };
                 json!({
                     "id": rec.id,
                     "summary": rec.summary,
                     "command": rec.command_text,
+                    "kind": kind,
                     "ok": rec.ok,
                     "code": rec.code,
                     "duration_ms": rec.duration_ms,

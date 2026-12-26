@@ -575,8 +575,8 @@ pub static REGISTRY: &[CommandSpec] = &[
         id: "cmd_log.list",
         title: "查询 Git 命令历史",
         category: "命令历史",
-        description: "以 JSON 返回最近执行的 git 命令、参数、退出码、耗时与输出，方便 AI 排查",
-        params: &[opt_int!("limit", "返回条数，默认 20，最大 100"), opt_str!("query", "按命令或输出关键字过滤"), opt_bool!("only_failed", "只看失败的命令")],
+        description: "以 JSON 返回最近执行的 git 命令、类别（action/query）、参数、退出码、耗时与输出，默认只看操作，方便 AI 排查",
+        params: &[opt_int!("limit", "返回条数，默认 20，最大 100"), opt_str!("query", "按命令或摘要关键字过滤"), opt_bool!("only_failed", "只看失败的命令"), opt_bool!("include_queries", "是否包含 diff、status 等只读查询命令，默认 false")],
         aliases: &["命令记录", "git 调用记录", "command history"],
     },
     CommandSpec {

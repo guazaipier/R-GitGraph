@@ -225,7 +225,7 @@ pub fn test_connection(host: &str, key: Option<&Path>) -> String {
                     format!("连接 {target} 失败（退出码 {}，无输出）", output.status.code().unwrap_or(-1))
                 }
             } else {
-                format!("{}{}", if ok { "✓ 连接成功：\n" } else { "✗ 连接失败：\n" }, combined)
+                format!("{}{}", if ok { "√ 连接成功：\n" } else { "× 连接失败：\n" }, combined)
             }
         }
         Err(error) => format!("无法执行 ssh（随 Git for Windows 一起安装）：{error}"),

@@ -4,10 +4,21 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// 最多保留的命令记录条数，超出后丢弃最早的记录
-const MAX_RECORDS: usize = 400;
+/// 最多保留的命令记录总条数，超出后丢弃最早的记录
+const MAX_RECORDS: usize = 800;
+/// 最多保留的只读查询记录条数，避免差异与状态查询挤掉检出等操作
+const MAX_QUERY_RECORDS: usize = 240;
 /// 单条标准输出或错误输出的最大保留字节数
 const MAX_TEXT_BYTES: usize = 160 * 1024;
+
+/// git 命令类别，用于区分用户操作与后台只读查询
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdKind {
+    /// 检出、提交、合并、推送等改变仓库状态的操作
+    Action,
+    /// diff、status、log 等只读取仓库信息的查询
+    Query,
+}
 
 /// 一次 git 命令的执行记录
 #[derive(Debug)]
@@ -20,6 +31,8 @@ pub struct CmdRecord {
     pub command_text: String,
     /// 面向用户的简短操作摘要
     pub summary: String,
+    /// 命令类别（操作或只读查询）
+    pub kind: CmdKind,
     /// 退出是否成功
     pub ok: bool,
     /// 进程退出码，未能启动进程时为 None
@@ -46,6 +59,25 @@ impl CmdLogState {
         Self {
             next_id: 1,
             items: VecDeque::new(),
+        }
+    }
+
+    /// 按容量上限裁剪记录，查询超限时从最早的一条开始丢弃
+    fn enforce_limits(&mut self) {
+        let mut queries = self
+            .items
+            .iter()
+            .filter(|r| r.kind == CmdKind::Query)
+            .count();
+        while queries > MAX_QUERY_RECORDS {
+            let Some(idx) = self.items.iter().rposition(|r| r.kind == CmdKind::Query) else {
+                break;
+            };
+            self.items.remove(idx);
+            queries -= 1;
+        }
+        while self.items.len() > MAX_RECORDS {
+            self.items.pop_back();
         }
     }
 }
@@ -84,6 +116,7 @@ pub fn record(
     stderr: &str,
 ) {
     let (args, cwd) = clean_args(raw_args, process_cwd);
+    let kind = kind_of(&args);
     let mut state = lock_state();
     let id = state.next_id;
     state.next_id += 1;
@@ -91,6 +124,7 @@ pub fn record(
         id,
         summary: summary_for(&args),
         command_text: format_command(&args),
+        kind,
         cwd,
         ok,
         code,
@@ -99,9 +133,7 @@ pub fn record(
         stderr: truncate_text(stderr),
     });
     state.items.push_front(item);
-    while state.items.len() > MAX_RECORDS {
-        state.items.pop_back();
-    }
+    state.enforce_limits();
 }
 
 /// 清空全部历史命令记录
@@ -215,7 +247,7 @@ pub fn summary_for(args: &[String]) -> String {
         "diff" | "diff-index" | "diff-files" => "查看文件差异".into(),
         "show" => "读取提交或对象详情".into(),
         "commit" => if has("--amend") { "修正上次提交" } else { "提交更改" }.into(),
-        "checkout" => checkout_summary(&has),
+        "checkout" => checkout_summary(args),
         "switch" => "切换分支".into(),
         "branch" => branch_summary(&has),
         "add" => "暂存文件".into(),
@@ -246,19 +278,118 @@ pub fn summary_for(args: &[String]) -> String {
     }
 }
 
-/// 归纳 checkout 子命令摘要
+/// 归纳 checkout 子命令摘要，尽量带上目标分支或提交
 ///
 /// # 参数
-/// - `has`：参数中是否包含指定旗标的判断函数
+/// - `args`：干净的 git 参数
 ///
 /// # 返回值
 /// 操作摘要文本
-fn checkout_summary(has: &dyn Fn(&str) -> bool) -> String {
-    if has("-b") || has("-B") {
-        "新建并切换分支".into()
-    } else {
-        "检出分支或提交".into()
+fn checkout_summary(args: &[String]) -> String {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let target = checkout_target(args);
+    if has("--") {
+        return "恢复指定文件的更改".into();
     }
+    if has("-b") || has("-B") {
+        return match &target {
+            Some(name) => format!("新建并检出分支 {name}"),
+            None => "新建并切换分支".into(),
+        };
+    }
+    if has("--detach") {
+        return match &target {
+            Some(hash) => format!("检出提交 {}（分离 HEAD）", short_hash_text(hash)),
+            None => "检出提交（分离 HEAD）".into(),
+        };
+    }
+    match &target {
+        Some(name) if is_long_hex(name) => format!("检出提交 {}", short_hash_text(name)),
+        Some(name) => format!("检出分支 {name}"),
+        None => "检出分支或提交".into(),
+    }
+}
+
+/// 取出 checkout 的目标分支或提交，跳过旗标与创建分支旗标的参数
+///
+/// # 参数
+/// - `args`：干净的 git 参数
+///
+/// # 返回值
+/// 目标名称，恢复文件路径或未指定目标时返回 None
+fn checkout_target(args: &[String]) -> Option<String> {
+    let pos = args.iter().position(|a| a == "checkout")?;
+    let mut i = pos + 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-b" | "-B" | "--orphan") {
+            return args.get(i + 1).cloned();
+        }
+        if a == "--" {
+            return None;
+        }
+        if !a.starts_with('-') {
+            return Some(a.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 判断字符串是否像提交哈希而非短分支名
+///
+/// # 参数
+/// - `text`：待判断文本
+///
+/// # 返回值
+/// 长度不少于 12 且全为十六进制字符时返回 true
+fn is_long_hex(text: &str) -> bool {
+    text.len() >= 12 && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 取哈希前 7 位用于摘要展示
+///
+/// # 参数
+/// - `hash`：提交哈希
+///
+/// # 返回值
+/// 前 7 个字符组成的短哈希
+fn short_hash_text(hash: &str) -> String {
+    hash.chars().take(7).collect()
+}
+
+/// 判断一条 git 命令是否为只读查询
+///
+/// # 参数
+/// - `args`：干净的 git 参数
+///
+/// # 返回值
+/// 只读取仓库信息的查询返回 Query，改变分支、提交或暂存区的命令返回 Action
+pub fn kind_of(args: &[String]) -> CmdKind {
+    let words: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    let Some(&sub) = words.first() else {
+        return CmdKind::Query;
+    };
+    let rest = &words[1..];
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let query = match sub {
+        "status" | "log" | "rev-list" | "diff" | "diff-index" | "diff-files"
+        | "diff-tree" | "show" | "show-ref" | "rev-parse" | "ls-files" | "ls-tree"
+        | "ls-remote" | "cat-file" | "for-each-ref" | "check-ignore" | "check-attr"
+        | "blame" | "describe" | "merge-base" | "count-objects" => true,
+        "branch" => rest.is_empty() || has("--list"),
+        "tag" => rest.is_empty() || has("-l") || has("--list"),
+        "stash" => matches!(rest.first(), None | Some(&"list") | Some(&"show")),
+        "remote" => rest.is_empty() || rest.first().copied() == Some("get-url"),
+        "config" => has("--get") || has("--get-all") || has("--get-regexp") || has("-l") || has("--list") || rest.len() < 2,
+        "worktree" => rest.first().copied() == Some("list"),
+        _ => false,
+    };
+    if query { CmdKind::Query } else { CmdKind::Action }
 }
 
 /// 归纳 branch 子命令摘要
@@ -302,12 +433,17 @@ impl CmdRecord {
     ///
     /// # 参数
     /// - `needle`：已转为小写的筛选关键字，空串匹配全部
-    /// - `only_failed`：是否只看失败命令
+    /// - `only_failed`：是否只看失败命令，开启时不受隐藏查询限制
+    /// - `hide_queries`：是否隐藏 diff、status 等只读查询记录
     ///
     /// # 返回值
     /// 符合筛选条件返回 true
-    pub fn matches(&self, needle: &str, only_failed: bool) -> bool {
-        if only_failed && self.ok {
+    pub fn matches(&self, needle: &str, only_failed: bool, hide_queries: bool) -> bool {
+        if only_failed {
+            if self.ok {
+                return false;
+            }
+        } else if hide_queries && self.kind == CmdKind::Query {
             return false;
         }
         if needle.is_empty() {
@@ -372,7 +508,15 @@ mod tests {
     fn summary_and_truncate_behave_as_expected() {
         assert_eq!(
             summary_for(&["checkout".into(), "-b".into(), "topic".into()]),
-            "新建并切换分支"
+            "新建并检出分支 topic"
+        );
+        assert_eq!(
+            summary_for(&["checkout".into(), "main".into()]),
+            "检出分支 main"
+        );
+        assert_eq!(
+            summary_for(&["checkout".into(), "--".into(), "a.txt".into()]),
+            "恢复指定文件的更改"
         );
         assert_eq!(
             summary_for(&["status".into(), "--short".into()]),
@@ -396,12 +540,81 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert!(!all[0].ok);
         assert_eq!(all[0].code, Some(1));
-        assert!(all[0].matches("", true));
-        assert!(!all[1].matches("", true));
-        assert!(all[1].matches("status", false));
-        assert!(!all[1].matches("不存在的关键字xyz", false));
+        assert!(all[0].matches("", true, true));
+        assert!(!all[1].matches("", true, true));
+        assert!(all[1].matches("status", false, false));
+        assert!(!all[1].matches("", false, true));
+        assert!(!all[1].matches("不存在的关键字xyz", false, false));
         assert_eq!(all[0].combined_output(), "conflict\n");
         clear();
         assert!(snapshot().is_empty());
+    }
+
+    /// 构造指定类别的本地测试记录
+    ///
+    /// # 参数
+    /// - `id`：记录编号
+    /// - `kind`：命令类别
+    ///
+    /// # 返回值
+    /// 用于容量裁剪测试的记录实例
+    fn make_record(id: u64, kind: CmdKind) -> Arc<CmdRecord> {
+        Arc::new(CmdRecord {
+            id,
+            cwd: None,
+            command_text: "git test".into(),
+            summary: "测试".into(),
+            kind,
+            ok: true,
+            code: Some(0),
+            duration_ms: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+
+    /// 查询与操作分类覆盖常见子命令
+    #[test]
+    fn kind_classification_distinguishes_actions_and_queries() {
+        for args in [
+            vec!["checkout", "main"],
+            vec!["commit", "-m", "x"],
+            vec!["branch", "feat"],
+            vec!["tag", "release-tag"],
+            vec!["stash", "push"],
+            vec!["push", "origin", "main"],
+            vec!["config", "user.name", "Bob"],
+        ] {
+            let owned: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            assert_eq!(kind_of(&owned), CmdKind::Action, "{owned:?} 应为操作");
+        }
+        for args in [
+            vec!["diff", "--stat"],
+            vec!["status", "--short"],
+            vec!["log"],
+            vec!["branch"],
+            vec!["branch", "-v"],
+            vec!["tag", "-l"],
+            vec!["stash", "list"],
+            vec!["config", "user.name"],
+            vec!["rev-parse", "HEAD"],
+        ] {
+            let owned: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            assert_eq!(kind_of(&owned), CmdKind::Query, "{owned:?} 应为查询");
+        }
+    }
+
+    /// 大量查询超限时只丢弃查询，不挤掉检出等操作记录
+    #[test]
+    fn query_quota_never_evicts_action_records() {
+        let mut state = CmdLogState::new();
+        state.items.push_front(make_record(1, CmdKind::Action));
+        for id in 2..=(MAX_QUERY_RECORDS as u64 + 60) {
+            state.items.push_front(make_record(id, CmdKind::Query));
+        }
+        state.enforce_limits();
+        assert_eq!(state.items.len(), MAX_QUERY_RECORDS + 1);
+        assert_eq!(state.items.iter().filter(|r| r.kind == CmdKind::Action).count(), 1);
+        assert_eq!(state.items.iter().filter(|r| r.kind == CmdKind::Query).count(), MAX_QUERY_RECORDS);
     }
 }

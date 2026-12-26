@@ -1410,6 +1410,8 @@ struct Workspace {
     cmd_log_filter: String,
     /// 命令历史是否只显示失败命令
     cmd_log_only_failed: bool,
+    /// 命令历史是否显示 diff、status 等只读查询命令，默认只显示仓库操作
+    cmd_log_show_queries: bool,
     /// 命令历史当前选中的记录编号
     cmd_log_selected: Option<u64>,
     /// 工作区文件树模型与展开筛选状态
@@ -1650,6 +1652,7 @@ impl Workspace {
             cmd_log_reveal: false,
             cmd_log_filter: String::new(),
             cmd_log_only_failed: false,
+            cmd_log_show_queries: false,
             cmd_log_selected: None,
             file_tree: FileTree::default(),
             file_selected: None,
@@ -3538,7 +3541,7 @@ impl Workspace {
                                 let text = if file.load_error.is_some() {
                                     format!("!  {}", file.path)
                                 } else if count == 0 {
-                                    format!("✓  {}", file.path)
+                                    format!("√  {}", file.path)
                                 } else {
                                     format!("{count} 处  {}", file.path)
                                 };
@@ -7077,19 +7080,17 @@ impl Workspace {
     /// - `ctx`：egui 上下文
     fn show_toast(&mut self, ctx: &egui::Context) {
         let Some(toast) = &self.toast else { return };
-        let (fill, stroke, fg, icon) = if toast.error {
+        let (fill, stroke, fg) = if toast.error {
             (
                 theme::toast_err_bg(),
                 theme::red(),
                 theme::toast_err_fg(),
-                "!",
             )
         } else {
             (
                 theme::toast_ok_bg(),
                 theme::green(),
                 theme::toast_ok_fg(),
-                "✓",
             )
         };
         egui::Area::new(Id::new("toast_area"))
@@ -7104,7 +7105,19 @@ impl Workspace {
                     .show(ui, |ui| {
                         ui.set_max_width(660.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(icon).color(stroke).strong().size(13.0));
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+                            if toast.error {
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "!",
+                                    FontId::new(13.0, FontFamily::Proportional),
+                                    stroke,
+                                );
+                            } else {
+                                paint_check_mark(ui.painter(), rect.center(), 11.5, stroke);
+                            }
                             ui.label(RichText::new(&toast.text).color(fg).size(12.5));
                         });
                     });
@@ -7627,7 +7640,7 @@ impl Workspace {
         let needle = self.cmd_log_filter.trim().to_lowercase();
         let filtered: Vec<std::sync::Arc<cmd_log::CmdRecord>> = all
             .iter()
-            .filter(|rec| rec.matches(&needle, self.cmd_log_only_failed))
+            .filter(|rec| rec.matches(&needle, self.cmd_log_only_failed, !self.cmd_log_show_queries))
             .cloned()
             .collect();
         self.cmd_log_toolbar(ui, all.len(), filtered.len());
@@ -7711,8 +7724,10 @@ impl Workspace {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.cmd_log_filter)
                             .hint_text("筛选命令、目录或摘要")
-                            .desired_width(170.0),
+                            .desired_width(140.0),
                     );
+                    ui.checkbox(&mut self.cmd_log_show_queries, "显示查询")
+                        .on_hover_text("默认只显示检出、提交、合并、推送等改变仓库的操作；勾选后同时列出 git diff、status、log 等只读查询命令");
                     ui.checkbox(&mut self.cmd_log_only_failed, "仅看失败");
                     if ui
                         .small_button("清空")
@@ -10396,7 +10411,7 @@ fn cmd_log_list(
     if records.is_empty() {
         ui.add_space(8.0);
         ui.label(
-            RichText::new("没有匹配的命令，试试清空筛选或关闭「仅看失败」")
+            RichText::new("没有匹配的命令：可清空筛选、勾选「显示查询」或关闭「仅看失败」")
                 .size(11.5)
                 .color(theme::fg_muted()),
         );
@@ -10415,6 +10430,36 @@ fn cmd_log_list(
             }
         });
     picked
+}
+
+/// 用折线段绘制对勾图标，避免字体缺少对勾字形时渲染成方框
+///
+/// # 参数
+/// - `painter`：绘制器
+/// - `center`：图标中心位置
+/// - `size`：图标外接框参考尺寸
+/// - `color`：线条颜色
+fn paint_check_mark(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let pts = vec![
+        center + Vec2::new(-0.38 * size, 0.02 * size),
+        center + Vec2::new(-0.10 * size, 0.30 * size),
+        center + Vec2::new(0.40 * size, -0.26 * size),
+    ];
+    painter.add(egui::Shape::line(pts, Stroke::new((size * 0.16).max(1.4), color)));
+}
+
+/// 用两条交叉线段绘制叉号图标
+///
+/// # 参数
+/// - `painter`：绘制器
+/// - `center`：图标中心位置
+/// - `size`：图标外接框参考尺寸
+/// - `color`：线条颜色
+fn paint_cross_mark(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new((size * 0.16).max(1.3), color);
+    let r = size * 0.36;
+    painter.line_segment([center + Vec2::new(-r, -r), center + Vec2::new(r, r)], stroke);
+    painter.line_segment([center + Vec2::new(r, -r), center + Vec2::new(-r, r)], stroke);
 }
 
 /// 绘制命令历史列表中的单行：状态圆标、操作摘要、完整 git 命令与耗时
@@ -10441,13 +10486,17 @@ fn cmd_log_row(ui: &mut Ui, rec: &cmd_log::CmdRecord, selected: bool) -> bool {
         7.5,
         if rec.ok { theme::green() } else { theme::red() },
     );
-    painter.text(
-        badge_center + Vec2::new(0.0, -0.5),
-        Align2::CENTER_CENTER,
-        if rec.ok { "✓" } else { "!" },
-        FontId::new(10.0, FontFamily::Proportional),
-        Color32::WHITE,
-    );
+    if rec.ok {
+        paint_check_mark(painter, badge_center, 8.5, Color32::WHITE);
+    } else {
+        painter.text(
+            badge_center + Vec2::new(0.0, -0.5),
+            Align2::CENTER_CENTER,
+            "!",
+            FontId::new(10.0, FontFamily::Proportional),
+            Color32::WHITE,
+        );
+    }
     let dur_text = format!("{} ms", rec.duration_ms);
     let dur_font = FontId::new(10.0, FontFamily::Proportional);
     let dur_galley = painter.layout_no_wrap(dur_text, dur_font.clone(), theme::fg_muted());
@@ -10518,11 +10567,18 @@ fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (status, color) = if rec.ok {
-                    ("✓ 执行成功".to_owned(), theme::green())
+                    ("执行成功".to_owned(), theme::green())
                 } else {
                     let code = rec.code.map(|c| c.to_string()).unwrap_or_else(|| "无".into());
-                    (format!("× 执行失败（退出码 {code}）"), theme::red())
+                    (format!("执行失败（退出码 {code}）"), theme::red())
                 };
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                if rec.ok {
+                    paint_check_mark(ui.painter(), icon_rect.center(), 11.0, color);
+                } else {
+                    paint_cross_mark(ui.painter(), icon_rect.center(), 9.5, color);
+                }
                 ui.label(RichText::new(status).size(12.0).strong().color(color));
                 ui.label(
                     RichText::new(format!("耗时 {} ms", rec.duration_ms))
