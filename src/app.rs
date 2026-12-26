@@ -816,6 +816,7 @@ enum BarAction {
     ToggleTags,
     ToggleDetails,
     ToggleFiles,
+    ToggleLightTheme,
     ResetLayout,
     NewBranchAtHead,
     NewTagAtHead,
@@ -1248,6 +1249,9 @@ struct Config {
     /// 工作区各面板的停靠布局：分割树与标签组
     #[serde(default)]
     dock_layout: Option<dock::DockLayout>,
+    /// 是否使用 GitHub 风格浅色主题
+    #[serde(default)]
+    light_theme: bool,
 }
 
 /// serde 默认值辅助函数
@@ -1322,6 +1326,8 @@ struct Workspace {
     show_details: bool,
     /// 是否显示仓库文件树面板
     show_files: bool,
+    /// 是否使用浅色主题
+    light_theme: bool,
     /// 工作区文件树模型与展开筛选状态
     file_tree: FileTree,
     /// 文件树中当前高亮选中的文件或目录路径
@@ -1462,6 +1468,7 @@ pub struct GitGraphApp {
     recent: Vec<String>,
     show_details: bool,
     show_files: bool,
+    light_theme: bool,
     side_by_side: bool,
     ssh_key: Option<String>,
     about: bool,
@@ -1549,6 +1556,7 @@ impl Workspace {
             side_by_side,
             show_details,
             show_files,
+            light_theme: false,
             file_tree: FileTree::default(),
             file_selected: None,
             file_viewers: Vec::new(),
@@ -1605,6 +1613,7 @@ impl Workspace {
             side_by_side: self.side_by_side,
             ssh_key: self.ssh_key.clone(),
             dock_layout: self.dock_layout.clone(),
+            light_theme: self.light_theme,
         };
         if let Ok(text) = serde_json::to_string_pretty(&config) {
             let _ = std::fs::write(path, text);
@@ -2470,6 +2479,11 @@ impl Workspace {
                 self.show_files = !self.show_files;
                 self.save_config();
             }
+            BarAction::ToggleLightTheme => {
+                self.light_theme = !self.light_theme;
+                theme::apply_theme(ctx, self.light_theme);
+                self.save_config();
+            }
             BarAction::ResetLayout => {
                 self.dock_layout = None;
                 self.layout_dirty = false;
@@ -3153,8 +3167,8 @@ impl Workspace {
         let mut abort_op = false;
         let idle = self.busy.is_none();
         egui::Frame::NONE
-            .fill(Color32::from_rgb(0x3a, 0x2c, 0x1a))
-            .stroke(Stroke::new(1.0, theme::YELLOW.gamma_multiply(0.55)))
+            .fill(theme::banner_warn_bg())
+            .stroke(Stroke::new(1.0, theme::yellow().gamma_multiply(0.55)))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -3162,13 +3176,13 @@ impl Workspace {
                         RichText::new(format!("{} 进行中", operation_label(op).trim()))
                             .size(12.0)
                             .strong()
-                            .color(theme::YELLOW),
+                            .color(theme::yellow()),
                     );
                     if conflicts > 0 {
                         ui.label(
                             RichText::new(format!("· 还有 {conflicts} 个冲突文件未解决"))
                                 .size(11.5)
-                                .color(theme::FG_PRIMARY),
+                                .color(theme::fg_primary()),
                         );
                         if ui
                             .small_button("解决冲突…")
@@ -3181,7 +3195,7 @@ impl Workspace {
                         ui.label(
                             RichText::new("· 冲突已全部解决，可以继续")
                                 .size(11.5)
-                                .color(theme::GREEN),
+                                .color(theme::green()),
                         );
                     }
                     if ui
@@ -3261,21 +3275,21 @@ impl Workspace {
                     RichText::new("冲突解决")
                         .size(16.0)
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(theme::fg_bright()),
                 );
                 if let Some(op) = operation {
                     chip_label(
                         ui,
                         &format!("{} 进行中", operation_label(op).trim()),
                         Color32::from_rgba_unmultiplied(0xe0, 0xb4, 0x4a, 40),
-                        theme::YELLOW,
-                        Color32::from_rgb(0xf2, 0xdc, 0x9e),
+                        theme::yellow(),
+                        theme::chip_warn_fg(),
                     );
                 }
                 ui.label(
                     RichText::new(format!("· 仍未解决 {total_conflicted} 个文件"))
                         .size(11.5)
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("关闭").clicked() {
@@ -3287,7 +3301,7 @@ impl Workspace {
             ui.label(
                 RichText::new("逐个冲突块选择保留「当前（ours）」「传入（theirs）」「两者」或自定义文本；保存后写入文件并 git add。全部解决后点“继续”完成操作。")
                     .size(11.5)
-                    .color(theme::FG_MUTED),
+                    .color(theme::fg_muted()),
             );
             ui.add_space(6.0);
             ui.separator();
@@ -3300,7 +3314,7 @@ impl Workspace {
                     } else {
                         "当前没有冲突文件。"
                     };
-                    ui.label(RichText::new(text).size(13.0).color(theme::GREEN));
+                    ui.label(RichText::new(text).size(13.0).color(theme::green()));
                 });
                 ui.add_space(26.0);
             } else {
@@ -3311,7 +3325,7 @@ impl Workspace {
                             RichText::new("冲突文件")
                                 .size(11.0)
                                 .strong()
-                                .color(theme::FG_MUTED),
+                                .color(theme::fg_muted()),
                         );
                         ui.add_space(3.0);
                         let entries: Vec<(usize, String)> = state_holder
@@ -3366,12 +3380,12 @@ impl Workspace {
                                     RichText::new(path.as_str())
                                         .strong()
                                         .size(13.0)
-                                        .color(theme::FG_PRIMARY),
+                                        .color(theme::fg_primary()),
                                 );
                                 ui.label(
                                     RichText::new(format!("{conflict_count} 处冲突"))
                                         .size(11.0)
-                                        .color(theme::FG_MUTED),
+                                        .color(theme::fg_muted()),
                                 );
                                 if load_error.is_none() && conflict_count > 0 {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3397,14 +3411,14 @@ impl Workspace {
                             ui.add_space(4.0);
                             if let Some(error) = load_error {
                                 ui.add_space(12.0);
-                                ui.label(RichText::new(error.as_str()).size(12.0).color(theme::YELLOW));
+                                ui.label(RichText::new(error.as_str()).size(12.0).color(theme::yellow()));
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(
                                         "点击下方“标记为已解决（暂存）”可直接把当前工作区内容暂存；二进制文件请用外部工具处理后暂存。",
                                     )
                                     .size(11.5)
-                                    .color(theme::FG_MUTED),
+                                    .color(theme::fg_muted()),
                                 );
                             } else {
                                 let mut conflict_index = 0usize;
@@ -3420,7 +3434,7 @@ impl Workspace {
                                                     let lines: Vec<&str> = text.lines().collect();
                                                     let keep = 6usize;
                                                     egui::Frame::NONE
-                                                        .fill(theme::BG_ROOT)
+                                                        .fill(theme::bg_root())
                                                         .inner_margin(Margin::symmetric(8, 4))
                                                         .show(ui, |ui| {
                                                             if lines.len() > keep * 2 + 1 {
@@ -3429,7 +3443,7 @@ impl Workspace {
                                                                         egui::Label::new(
                                                                             RichText::new(*line)
                                                                                 .font(FontId::new(11.5, FontFamily::Monospace))
-                                                                                .color(theme::FG_MUTED),
+                                                                                .color(theme::fg_muted()),
                                                                         )
                                                                         .truncate(),
                                                                     );
@@ -3440,14 +3454,14 @@ impl Workspace {
                                                                         lines.len() - keep * 2
                                                                     ))
                                                                     .size(11.0)
-                                                                    .color(theme::FG_MUTED),
+                                                                    .color(theme::fg_muted()),
                                                                 );
                                                                 for line in lines.iter().skip(lines.len() - keep) {
                                                                     ui.add(
                                                                         egui::Label::new(
                                                                             RichText::new(*line)
                                                                                 .font(FontId::new(11.5, FontFamily::Monospace))
-                                                                                .color(theme::FG_MUTED),
+                                                                                .color(theme::fg_muted()),
                                                                         )
                                                                         .truncate(),
                                                                     );
@@ -3458,7 +3472,7 @@ impl Workspace {
                                                                         egui::Label::new(
                                                                             RichText::new(*line)
                                                                                 .font(FontId::new(11.5, FontFamily::Monospace))
-                                                                                .color(theme::FG_MUTED),
+                                                                                .color(theme::fg_muted()),
                                                                         )
                                                                         .truncate(),
                                                                     );
@@ -3472,8 +3486,8 @@ impl Workspace {
                                                     conflict_index += 1;
                                                     ui.add_space(4.0);
                                                     egui::Frame::NONE
-                                                        .fill(theme::BG_CARD)
-                                                        .stroke(Stroke::new(1.0, theme::BORDER))
+                                                        .fill(theme::bg_card())
+                                                        .stroke(Stroke::new(1.0, theme::border()))
                                                         .corner_radius(6)
                                                         .inner_margin(Margin::symmetric(8, 6))
                                                         .show(ui, |ui| {
@@ -3482,7 +3496,7 @@ impl Workspace {
                                                                     RichText::new(format!("冲突块 #{}", ci + 1))
                                                                         .size(12.0)
                                                                         .strong()
-                                                                        .color(theme::YELLOW),
+                                                                        .color(theme::yellow()),
                                                                 );
                                                                 if !hunk.base.is_empty() {
                                                                     ui.label(
@@ -3492,7 +3506,7 @@ impl Workspace {
                                                                             hunk.base.len()
                                                                         ))
                                                                         .size(11.0)
-                                                                        .color(theme::FG_MUTED),
+                                                                        .color(theme::fg_muted()),
                                                                     );
                                                                 }
                                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3532,7 +3546,7 @@ impl Workspace {
                                                                                 ui.label(
                                                                                     RichText::new("（无内容）")
                                                                                         .size(11.5)
-                                                                                        .color(theme::FG_MUTED),
+                                                                                        .color(theme::fg_muted()),
                                                                                 );
                                                                             }
                                                                             for line in lines {
@@ -3540,15 +3554,15 @@ impl Workspace {
                                                                                     egui::Label::new(
                                                                                         RichText::new(line.as_str())
                                                                                             .font(FontId::new(11.5, FontFamily::Monospace))
-                                                                                            .color(theme::FG_PRIMARY),
+                                                                                            .color(theme::fg_primary()),
                                                                                     )
                                                                                     .truncate(),
                                                                                 );
                                                                             }
                                                                         });
                                                                 };
-                                                                draw_side(&mut cols[0], "当前（ours）", &hunk.ours_label, &hunk.ours, theme::DIFF_DEL_FG, theme::DIFF_DEL_BG);
-                                                                draw_side(&mut cols[1], "传入（theirs）", &hunk.theirs_label, &hunk.theirs, theme::DIFF_ADD_FG, theme::DIFF_ADD_BG);
+                                                                draw_side(&mut cols[0], "当前（ours）", &hunk.ours_label, &hunk.ours, theme::diff_del_fg(), theme::diff_del_bg());
+                                                                draw_side(&mut cols[1], "传入（theirs）", &hunk.theirs_label, &hunk.theirs, theme::diff_add_fg(), theme::diff_add_bg());
                                                             });
                                                             if let Some(choice) = choices.get_mut(ci) {
                                                                 if let Choice::Custom(text) = choice {
@@ -3556,7 +3570,7 @@ impl Workspace {
                                                                     ui.label(
                                                                         RichText::new("自定义合并结果")
                                                                             .size(11.0)
-                                                                            .color(theme::FG_MUTED),
+                                                                            .color(theme::fg_muted()),
                                                                     );
                                                                     ui.add(
                                                                         egui::TextEdit::multiline(text)
@@ -3585,7 +3599,7 @@ impl Workspace {
                 ui.label(
                     RichText::new(&state_holder.error)
                         .size(12.0)
-                        .color(theme::RED),
+                        .color(theme::red()),
                 );
                 ui.add_space(4.0);
             }
@@ -3606,7 +3620,7 @@ impl Workspace {
                             egui::Button::new(
                                 RichText::new(label).strong().color(Color32::WHITE),
                             )
-                            .fill(theme::ACCENT_SOFT),
+                            .fill(theme::accent_soft()),
                         )
                         .on_hover_text("把解决后的内容写入文件并执行 git add")
                         .clicked()
@@ -3625,9 +3639,9 @@ impl Workspace {
                             .add_enabled(
                                 !busy,
                                 egui::Button::new(abort_label).fill(if state_holder.abort_armed {
-                                    theme::RED.gamma_multiply(0.8)
+                                    theme::red().gamma_multiply(0.8)
                                 } else {
-                                    theme::BG_CARD
+                                    theme::bg_card()
                                 }),
                             )
                             .clicked()
@@ -3649,7 +3663,7 @@ impl Workspace {
                                     .strong()
                                     .color(Color32::WHITE),
                                 )
-                                .fill(theme::ACCENT_SOFT),
+                                .fill(theme::accent_soft()),
                             )
                             .on_hover_text("冲突全部解决并暂存后继续完成操作")
                             .clicked()
@@ -3733,7 +3747,7 @@ impl Workspace {
                         RichText::new("配置远程仓库")
                             .size(16.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::fg_bright()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("取消").clicked() {
@@ -3747,7 +3761,7 @@ impl Workspace {
                         prompt.branch
                     ))
                     .size(12.0)
-                    .color(theme::FG_SECONDARY),
+                    .color(theme::fg_secondary()),
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -3767,11 +3781,11 @@ impl Workspace {
                 ui.label(
                     RichText::new("支持 HTTPS、SSH（git@host:owner/repo.git）或本地路径；保存后可在「设置 → 身份、远程、分支跟踪与凭据…」继续修改。")
                         .size(11.0)
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                 );
                 ui.add_space(4.0);
                 if !prompt.error.is_empty() {
-                    ui.label(RichText::new(&prompt.error).size(12.0).color(theme::RED));
+                    ui.label(RichText::new(&prompt.error).size(12.0).color(theme::red()));
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -3978,13 +3992,13 @@ impl Workspace {
                     RichText::new("仓库配置与凭据")
                         .size(16.0)
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(theme::fg_bright()),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("身份 · 远程 · 分支跟踪 · SSH · 代理")
                         .size(11.0)
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("关闭").clicked() {
@@ -3995,7 +4009,7 @@ impl Workspace {
             ui.label(
                 RichText::new("所有设置直接写入本机 git 配置与 ~/.ssh；各作用域互相独立，应用自身不保存密码或令牌。")
                     .size(11.5)
-                    .color(theme::FG_MUTED),
+                    .color(theme::fg_muted()),
             );
             ui.add_space(6.0);
             ui.separator();
@@ -4017,7 +4031,7 @@ impl Workspace {
                         ];
                         for (section, title, hint) in entries {
                             let selected = state.section == section;
-                            let color = if selected { Color32::WHITE } else { theme::FG_SECONDARY };
+                            let color = if selected { theme::fg_bright() } else { theme::fg_secondary() };
                             let resp = ui.add_sized(
                                 [ui.available_width(), 46.0],
                                 egui::Button::new(
@@ -4026,12 +4040,12 @@ impl Workspace {
                                         .color(color),
                                 )
                                 .fill(if selected {
-                                    theme::BG_SELECTED
+                                    theme::bg_selected()
                                 } else {
                                     Color32::TRANSPARENT
                                 })
                                 .stroke(if selected {
-                                    Stroke::new(1.0, theme::ACCENT_SOFT)
+                                    Stroke::new(1.0, theme::accent_soft())
                                 } else {
                                     Stroke::new(0.0, Color32::TRANSPARENT)
                                 })
@@ -4047,12 +4061,12 @@ impl Workspace {
                                 RichText::new("作用域说明")
                                     .size(10.5)
                                     .strong()
-                                    .color(theme::FG_SECONDARY),
+                                    .color(theme::fg_secondary()),
                             );
                             ui.label(
                                 RichText::new("本仓库写入 .git/config（--local）；全局写入 ~/.gitconfig（--global）；系统级只读展示。保存任一层都不会改动其他层。")
                                     .size(10.5)
-                                    .color(theme::FG_MUTED),
+                                    .color(theme::fg_muted()),
                             );
                         });
                     },
@@ -4064,7 +4078,7 @@ impl Workspace {
                 ui.painter().vline(
                     rule_rect.center().x,
                     rule_rect.y_range(),
-                    Stroke::new(1.0, theme::BORDER_SOFT),
+                    Stroke::new(1.0, theme::border_soft()),
                 );
                 ui.allocate_ui_with_layout(
                     Vec2::new(688.0, BODY_H),
@@ -4103,10 +4117,10 @@ impl Workspace {
             });
             ui.add_space(4.0);
             if !state.error.is_empty() {
-                ui.label(RichText::new(&state.error).size(12.0).color(theme::RED));
+                ui.label(RichText::new(&state.error).size(12.0).color(theme::red()));
             }
             if !state.note.is_empty() {
-                ui.label(RichText::new(&state.note).size(12.0).color(theme::GREEN));
+                ui.label(RichText::new(&state.note).size(12.0).color(theme::green()));
             }
         });
         if close || resp.should_close() {
@@ -4359,7 +4373,7 @@ impl Workspace {
             )
         });
         egui::Frame::NONE
-            .fill(Color32::from_rgb(0x21, 0x28, 0x34))
+            .fill(theme::compare_bar_bg())
             .inner_margin(Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -4367,22 +4381,22 @@ impl Workspace {
                         RichText::new("比较")
                             .size(11.0)
                             .strong()
-                            .color(theme::ACCENT),
+                            .color(theme::accent()),
                     );
                     if let Some((target_text, _)) = &active {
                         ui.label(
                             RichText::new(&base_text)
                                 .size(11.5)
                                 .font(FontId::new(11.5, FontFamily::Monospace))
-                                .color(theme::FG_PRIMARY),
+                                .color(theme::fg_primary()),
                         )
                         .on_hover_text("基准 A（旧）");
-                        ui.label(RichText::new("→").size(11.5).color(theme::FG_MUTED));
+                        ui.label(RichText::new("→").size(11.5).color(theme::fg_muted()));
                         ui.label(
                             RichText::new(target_text)
                                 .size(11.5)
                                 .font(FontId::new(11.5, FontFamily::Monospace))
-                                .color(theme::FG_PRIMARY),
+                                .color(theme::fg_primary()),
                         )
                         .on_hover_text("目标 B（新）");
                     } else {
@@ -4390,13 +4404,13 @@ impl Workspace {
                             RichText::new(&base_text)
                                 .size(11.5)
                                 .font(FontId::new(11.5, FontFamily::Monospace))
-                                .color(theme::FG_PRIMARY),
+                                .color(theme::fg_primary()),
                         )
                         .on_hover_text("比较基准 A（旧）");
                         ui.label(
                             RichText::new("· 右键另一个提交，选择“与基准比较”")
                                 .size(11.0)
-                                .color(theme::FG_MUTED),
+                                .color(theme::fg_muted()),
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4434,6 +4448,7 @@ impl Workspace {
         let idle = self.busy.is_none();
         push_menu_action(ui, "刷新（F5）", self.session.is_some() && idle, "重新读取分支、提交与工作区状态", BarAction::Refresh, &mut action);
         push_menu_action(ui, "重置面板布局", idle, "恢复默认布局：左侧仓库与文件并排标签，右侧提交图、更改与文件内容标签组", BarAction::ResetLayout, &mut action);
+        push_menu_action(ui, if self.light_theme { "切换为深色主题" } else { "切换为浅色主题" }, true, "在默认深色与 GitHub 风格浅色背景之间切换", BarAction::ToggleLightTheme, &mut action);
         ui.separator();
         push_menu_action(ui, "身份、远程与凭据设置…", self.session.is_some(), "管理身份、远程地址、分支上游、SSH 密钥与凭据助手", BarAction::OpenCredentials, &mut action);
         push_menu_action(ui, "关于 Git Graph Studio", true, "", BarAction::ShowAbout, &mut action);
@@ -4459,7 +4474,7 @@ impl Workspace {
             self.toolbar_left_group(ui, &mut action);
             if self.session.is_some() {
                 // 右侧预留固定宽度给开关组，搜索框吃掉中间剩余空间
-                let right_reserve = 340.0;
+                let right_reserve = 396.0;
                 let search_w = (ui.available_width() - right_reserve).clamp(100.0, 360.0);
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
@@ -4514,12 +4529,12 @@ impl Workspace {
             (None, None) => "空仓库".to_string(),
         };
         egui::ComboBox::from_id_salt("branch_picker")
-            .selected_text(RichText::new(head_text).color(theme::ACCENT))
+            .selected_text(RichText::new(head_text).color(theme::accent()))
             .width(160.0)
             .show_ui(ui, |ui| {
                 ui.set_min_width(180.0);
                 if session.branch_refs.is_empty() {
-                    ui.label(RichText::new("没有本地分支").color(theme::FG_MUTED));
+                    ui.label(RichText::new("没有本地分支").color(theme::fg_muted()));
                 }
                 for (name, _) in &session.branch_refs {
                     let is_head = session.branch_head.as_deref() == Some(name.as_str());
@@ -4618,6 +4633,13 @@ impl Workspace {
         {
             *action = Some(BarAction::ToggleDetails);
         }
+        if ui
+            .selectable_label(self.light_theme, "浅色")
+            .on_hover_text("切换浅色或深色主题；浅色采用 GitHub 风格浅底配色，选择会自动保存")
+            .clicked()
+        {
+            *action = Some(BarAction::ToggleLightTheme);
+        }
     }
 
     /// 绘制底部状态栏
@@ -4631,7 +4653,7 @@ impl Workspace {
                 ui.label(
                     RichText::new(session.root.display().to_string())
                         .size(11.0)
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                 );
                 ui.separator();
                 let count_text = if session.more_commits {
@@ -4639,7 +4661,7 @@ impl Workspace {
                 } else {
                     format!("{} 个提交", session.commits.len())
                 };
-                ui.label(RichText::new(count_text).size(11.0).color(theme::FG_MUTED));
+                ui.label(RichText::new(count_text).size(11.0).color(theme::fg_muted()));
                 if session.more_commits {
                     if ui.small_button("加载更多").clicked() {
                         self.load_more = true;
@@ -4651,11 +4673,11 @@ impl Workspace {
                     ui.label(
                         RichText::new(format!("{}…", job.label))
                             .size(11.0)
-                            .color(theme::ACCENT),
+                            .color(theme::accent()),
                     );
                 }
             } else {
-                ui.label(RichText::new("未打开仓库").size(11.0).color(theme::FG_MUTED));
+                ui.label(RichText::new("未打开仓库").size(11.0).color(theme::fg_muted()));
             }
         });
         if self.load_more {
@@ -4684,17 +4706,17 @@ impl Workspace {
                     RichText::new(session.name())
                         .size(15.0)
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(theme::fg_bright()),
                 );
                 ui.label(
                     RichText::new(session.root.display().to_string())
                         .size(10.5)
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                 );
                 ui.add_space(6.0);
 
                 egui::Frame::NONE
-                    .fill(theme::BG_CARD)
+                    .fill(theme::bg_card())
                     .corner_radius(6)
                     .inner_margin(Margin::symmetric(9, 7))
                     .show(ui, |ui| {
@@ -4715,8 +4737,8 @@ impl Workspace {
                                     .unwrap_or_else(|| "尚无提交".to_string()),
                             ),
                         };
-                        ui.label(RichText::new(text).color(theme::ACCENT).strong().size(13.0));
-                        ui.label(RichText::new(sub).size(10.5).color(theme::FG_MUTED));
+                        ui.label(RichText::new(text).color(theme::accent()).strong().size(13.0));
+                        ui.label(RichText::new(sub).size(10.5).color(theme::fg_muted()));
                     });
                 ui.add_space(4.0);
 
@@ -4728,7 +4750,7 @@ impl Workspace {
                 let resp = ref_row(
                     ui,
                     "未提交的更改",
-                    Some(if dirty > 0 { theme::YELLOW } else { theme::FG_MUTED }),
+                    Some(if dirty > 0 { theme::yellow() } else { theme::fg_muted() }),
                     Some(&trailing),
                     selected,
                     false,
@@ -4848,7 +4870,7 @@ impl Workspace {
                     section_header(ui, "远程分支", session.remote_branches.len(), false);
                     for (name, hash) in &session.remote_branches {
                         let selected = self.selected.as_deref() == Some(hash.as_str());
-                        let resp = ref_row(ui, name, Some(theme::PURPLE), None, selected, false);
+                        let resp = ref_row(ui, name, Some(theme::purple()), None, selected, false);
                         if resp.clicked() {
                             action = Some(SideAction::Select(hash.clone()));
                         }
@@ -4873,7 +4895,7 @@ impl Workspace {
                     section_header(ui, "标签", session.tag_refs.len(), false);
                     for (name, hash) in &session.tag_refs {
                         let selected = self.selected.as_deref() == Some(hash.as_str());
-                        let resp = ref_row(ui, name, Some(theme::YELLOW), None, selected, false);
+                        let resp = ref_row(ui, name, Some(theme::yellow()), None, selected, false);
                         if resp.clicked() {
                             action = Some(SideAction::Select(hash.clone()));
                         }
@@ -4894,13 +4916,13 @@ impl Workspace {
                     ui.label(
                         RichText::new("没有暂存记录")
                             .size(11.0)
-                            .color(theme::FG_MUTED),
+                            .color(theme::fg_muted()),
                     );
                 }
                 for stash in &session.stashes {
                     let selected = self.selected.as_deref() == Some(stash.hash.as_str());
                     let label = format!("{}  {}", stash.selector, stash.message);
-                    let resp = ref_row(ui, &label, Some(theme::CYAN), None, selected, false);
+                    let resp = ref_row(ui, &label, Some(theme::cyan()), None, selected, false);
                     if resp.clicked() {
                         action = Some(SideAction::Select(stash.hash.clone()));
                     }
@@ -4944,7 +4966,7 @@ impl Workspace {
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new("在左侧的提交图中选择一个提交，查看详情与文件差异")
-                        .color(theme::FG_MUTED)
+                        .color(theme::fg_muted())
                         .size(12.5),
                 );
             });
@@ -5037,18 +5059,18 @@ impl Workspace {
                         RichText::new(format!("{} 个文件更改", details.file_changes.len()))
                             .strong()
                             .size(12.5)
-                            .color(theme::FG_PRIMARY),
+                            .color(theme::fg_primary()),
                     );
                     if !uncommitted {
                         ui.label(
                             RichText::new(format!("+{total_add}"))
                                 .size(12.0)
-                                .color(theme::DIFF_ADD_FG),
+                                .color(theme::diff_add_fg()),
                         );
                         ui.label(
                             RichText::new(format!("-{total_del}"))
                                 .size(12.0)
-                                .color(theme::DIFF_DEL_FG),
+                                .color(theme::diff_del_fg()),
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5077,7 +5099,7 @@ impl Workspace {
                             RichText::new("提交更改")
                                 .strong()
                                 .size(13.5)
-                                .color(Color32::WHITE),
+                                .color(theme::fg_bright()),
                         );
                         ui.add_space(2.0);
                         ui.label(
@@ -5085,7 +5107,7 @@ impl Workspace {
                                 "已暂存 {staged_n} 项 · 未暂存 {unstaged_n} 项 · 未跟踪 {untracked_n} 项 · 冲突 {conflicted_n} 项"
                             ))
                             .size(11.0)
-                            .color(theme::FG_MUTED),
+                            .color(theme::fg_muted()),
                         );
                         ui.add_space(5.0);
                         ui.add(
@@ -5108,7 +5130,7 @@ impl Workspace {
                                                 .strong()
                                                 .color(Color32::WHITE),
                                         )
-                                        .fill(theme::ACCENT_SOFT),
+                                        .fill(theme::accent_soft()),
                                     )
                                     .clicked()
                                 {
@@ -5139,13 +5161,13 @@ impl Workspace {
                                 ))
                                 .size(15.0)
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(theme::fg_bright()),
                             );
                             chip_label(
                                 ui,
                                 "比较视图",
-                                theme::ACCENT_SOFT,
-                                theme::ACCENT,
+                                theme::accent_soft(),
+                                theme::accent(),
                                 Color32::WHITE,
                             );
                         });
@@ -5154,14 +5176,14 @@ impl Workspace {
                             ui.label(
                                 RichText::new(body)
                                     .size(12.0)
-                                    .color(theme::FG_SECONDARY),
+                                    .color(theme::fg_secondary()),
                             );
                         }
                         ui.add_space(5.0);
                         ui.label(
                             RichText::new("右侧展示从基准 A（旧）到目标 B（新）的全部文件差异；可在上方切换并排/行内与全部文件/单文件。")
                                 .size(11.0)
-                                .color(theme::FG_MUTED),
+                                .color(theme::fg_muted()),
                         );
                     } else {
                         let (subject, body) = format::split_message(&details.body);
@@ -5170,18 +5192,18 @@ impl Workspace {
                                 RichText::new(subject)
                                     .size(15.0)
                                     .strong()
-                                    .color(Color32::WHITE),
+                                    .color(theme::fg_bright()),
                             );
                             if is_head {
-                                chip_label(ui, "HEAD", theme::ACCENT_SOFT, theme::ACCENT, Color32::WHITE);
+                                chip_label(ui, "HEAD", theme::accent_soft(), theme::accent(), Color32::WHITE);
                             }
                             if details.parents.len() > 1 {
                                 chip_label(
                                     ui,
                                     "合并提交",
                                     Color32::from_rgba_unmultiplied(0xb4, 0x8c, 0xf0, 40),
-                                    theme::PURPLE,
-                                    Color32::from_rgb(0xdc, 0xc8, 0xff),
+                                    theme::purple(),
+                                    theme::chip_merge_fg(),
                                 );
                             }
                         });
@@ -5190,7 +5212,7 @@ impl Workspace {
                             ui.label(
                                 RichText::new(body)
                                     .size(12.5)
-                                    .color(theme::FG_SECONDARY),
+                                    .color(theme::fg_secondary()),
                             );
                         }
                         ui.add_space(7.0);
@@ -5198,7 +5220,7 @@ impl Workspace {
                             ui.label(
                                 RichText::new(&details.hash)
                                     .font(FontId::new(11.5, FontFamily::Monospace))
-                                    .color(theme::FG_SECONDARY),
+                                    .color(theme::fg_secondary()),
                             );
                             if ui.small_button("复制").clicked() {
                                 acts.push(DetailAction::CopyHash);
@@ -5211,7 +5233,7 @@ impl Workspace {
                                     details.author, details.author_email
                                 ))
                                 .size(12.0)
-                                .color(theme::FG_PRIMARY),
+                                .color(theme::fg_primary()),
                             );
                         });
                         meta_row(ui, "日期", |ui| {
@@ -5225,7 +5247,7 @@ impl Workspace {
                                     relative
                                 )
                             };
-                            ui.label(RichText::new(text).size(12.0).color(theme::FG_PRIMARY))
+                            ui.label(RichText::new(text).size(12.0).color(theme::fg_primary()))
                                 .on_hover_text("作者时间");
                         });
                         if details.committer != details.author
@@ -5240,7 +5262,7 @@ impl Workspace {
                                         format::absolute_time(details.committer_date)
                                     ))
                                     .size(12.0)
-                                    .color(theme::FG_SECONDARY),
+                                    .color(theme::fg_secondary()),
                                 );
                             });
                         }
@@ -5249,7 +5271,7 @@ impl Workspace {
                                 ui.label(
                                     RichText::new("（根提交，没有父提交）")
                                         .size(11.5)
-                                        .color(theme::FG_MUTED),
+                                        .color(theme::fg_muted()),
                                 );
                             }
                             for parent in &details.parents {
@@ -5257,7 +5279,7 @@ impl Workspace {
                                 let button = egui::Button::new(
                                     RichText::new(short)
                                         .font(FontId::new(11.5, FontFamily::Monospace))
-                                        .color(theme::ACCENT),
+                                        .color(theme::accent()),
                                 )
                                 .frame(false);
                                 if ui.add(button).on_hover_text(parent).clicked() {
@@ -5278,7 +5300,7 @@ impl Workspace {
             if details.file_changes.is_empty() {
                 ui.add_space(22.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("没有文件更改").size(12.0).color(theme::FG_MUTED));
+                    ui.label(RichText::new("没有文件更改").size(12.0).color(theme::fg_muted()));
                 });
             } else if fresh.is_none() {
                 ui.add_space(16.0);
@@ -5288,7 +5310,7 @@ impl Workspace {
                     ui.label(
                         RichText::new("正在后台加载合并差异，可先点击下方文件标签查看…")
                             .size(12.0)
-                            .color(theme::FG_SECONDARY),
+                            .color(theme::fg_secondary()),
                     );
                 });
             } else if !ready {
@@ -5297,7 +5319,7 @@ impl Workspace {
                     ui.label(
                         RichText::new("没有可显示的差异（可能是二进制文件、空文件或仅修改了文件模式）")
                             .size(12.0)
-                            .color(theme::FG_MUTED),
+                            .color(theme::fg_muted()),
                     );
                 });
             } else {
@@ -5310,7 +5332,7 @@ impl Workspace {
                                     "已自动打开前 {MAX_AUTO_TABS} 个文件标签；点击下方任意文件标题可在新标签页中打开其余文件"
                                 ))
                                 .size(11.0)
-                                .color(theme::FG_MUTED),
+                                .color(theme::fg_muted()),
                             );
                         });
                 }
@@ -5466,7 +5488,7 @@ impl Workspace {
         let tab_count = self.tabs.len();
         let tabs = &self.tabs;
         egui::Frame::NONE
-            .fill(theme::BG_PANEL)
+            .fill(theme::bg_panel())
             .inner_margin(Margin {
                 left: 8,
                 right: 8,
@@ -5647,7 +5669,7 @@ impl Workspace {
             .map(|editor| editor.dirty())
             .unwrap_or(false);
         egui::Frame::NONE
-            .fill(theme::BG_ROOT)
+            .fill(theme::bg_root())
             .inner_margin(Margin::symmetric(12, 5))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -5657,7 +5679,7 @@ impl Workspace {
                         egui::Label::new(
                             RichText::new(&title)
                                 .font(FontId::new(11.5, FontFamily::Monospace))
-                                .color(theme::FG_PRIMARY),
+                                .color(theme::fg_primary()),
                         )
                         .truncate(),
                     );
@@ -5665,19 +5687,19 @@ impl Workspace {
                         ui.label(
                             RichText::new(format!("+{add}"))
                                 .size(11.0)
-                                .color(theme::DIFF_ADD_FG),
+                                .color(theme::diff_add_fg()),
                         );
                         ui.label(
                             RichText::new(format!("-{del}"))
                                 .size(11.0)
-                                .color(theme::DIFF_DEL_FG),
+                                .color(theme::diff_del_fg()),
                         );
                     }
                     if editor_index.is_some() && editor_dirty {
                         ui.label(
                             RichText::new("● 未保存")
                                 .size(11.0)
-                                .color(theme::YELLOW),
+                                .color(theme::yellow()),
                         );
                     }
                     if uncommitted {
@@ -5762,7 +5784,7 @@ impl Workspace {
                 ui.label(
                     RichText::new("没有可显示的差异（可能是二进制文件、空文件或仅修改了文件模式）")
                         .size(12.0)
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                 );
             });
         } else if self.side_by_side {
@@ -5804,23 +5826,23 @@ impl Workspace {
         let error = editor.error.clone();
         let path = editor.path.clone();
         egui::Frame::NONE
-            .fill(theme::BG_PANEL_ALT)
+            .fill(theme::bg_panel_alt())
             .inner_margin(Margin::symmetric(12, 4))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if let Some(message) = &error {
-                        ui.label(RichText::new(message).size(11.5).color(theme::RED));
+                        ui.label(RichText::new(message).size(11.5).color(theme::red()));
                     } else if dirty {
                         ui.label(
                             RichText::new("● 有未保存的修改")
                                 .size(11.5)
-                                .color(theme::YELLOW),
+                                .color(theme::yellow()),
                         );
                         ui.label(
                             RichText::new("按 Ctrl+S 或点击“保存”写回工作区")
                                 .size(11.5)
-                                .color(theme::FG_MUTED),
+                                .color(theme::fg_muted()),
                         );
                     } else {
                         ui.label(
@@ -5828,7 +5850,7 @@ impl Workspace {
                                 "直接编辑工作区文件：修改后按 Ctrl+S 或点击“保存”写回，保存后自动刷新差异",
                             )
                             .size(11.5)
-                            .color(theme::FG_MUTED),
+                            .color(theme::fg_muted()),
                         );
                     }
                 });
@@ -5836,7 +5858,7 @@ impl Workspace {
         let scroll_salt = (self.ui_key, "file_editor", path);
         let Some(editor) = self.editors.get_mut(index) else { return };
         egui::Frame::NONE
-            .fill(theme::BG_PANEL)
+            .fill(theme::bg_panel())
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ScrollArea::vertical()
@@ -5874,7 +5896,7 @@ impl Workspace {
             .as_ref()
             .map(|job| format!("{}…", job.label));
         egui::Frame::NONE
-            .fill(theme::BG_ROOT)
+            .fill(theme::bg_root())
             .inner_margin(Margin::same(48))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -5884,13 +5906,13 @@ impl Workspace {
                         RichText::new("Git Graph Studio")
                             .size(30.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::fg_bright()),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("轻量级 Git 桌面客户端 · 分支图移植自 VS Code Git Graph")
                             .size(13.0)
-                            .color(theme::FG_SECONDARY),
+                            .color(theme::fg_secondary()),
                     );
                     ui.add_space(22.0);
                     if ui
@@ -5898,7 +5920,7 @@ impl Workspace {
                             egui::Button::new(
                                 RichText::new("打开仓库…").size(14.0).color(Color32::WHITE),
                             )
-                            .fill(theme::ACCENT_SOFT)
+                            .fill(theme::accent_soft())
                             .min_size(Vec2::new(170.0, 36.0)),
                         )
                         .clicked()
@@ -5911,10 +5933,10 @@ impl Workspace {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("克隆仓库…").size(12.5).color(theme::FG_PRIMARY),
+                                    RichText::new("克隆仓库…").size(12.5).color(theme::fg_primary()),
                                 )
-                                .fill(theme::BG_CARD)
-                                .stroke(Stroke::new(1.0, theme::BORDER))
+                                .fill(theme::bg_card())
+                                .stroke(Stroke::new(1.0, theme::border()))
                                 .min_size(Vec2::new(150.0, 30.0)),
                             )
                             .on_hover_text("git clone：从远程地址克隆仓库到本地")
@@ -5927,10 +5949,10 @@ impl Workspace {
                                 egui::Button::new(
                                     RichText::new("初始化新仓库…")
                                         .size(12.5)
-                                        .color(theme::FG_PRIMARY),
+                                        .color(theme::fg_primary()),
                                 )
-                                .fill(theme::BG_CARD)
-                                .stroke(Stroke::new(1.0, theme::BORDER))
+                                .fill(theme::bg_card())
+                                .stroke(Stroke::new(1.0, theme::border()))
                                 .min_size(Vec2::new(150.0, 30.0)),
                             )
                             .on_hover_text("git init：在指定目录初始化一个新的 Git 仓库")
@@ -5943,14 +5965,14 @@ impl Workspace {
                         ui.add_space(8.0);
                         ui.horizontal_centered(|ui| {
                             ui.spinner();
-                            ui.label(RichText::new(text).size(12.0).color(theme::ACCENT));
+                            ui.label(RichText::new(text).size(12.0).color(theme::accent()));
                         });
                     }
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new("也可以双击 .git 所在目录，或在命令行运行 git-graph-studio <仓库路径>")
                             .size(11.0)
-                            .color(theme::FG_MUTED),
+                            .color(theme::fg_muted()),
                     );
                 });
                 if !recent.is_empty() {
@@ -5960,7 +5982,7 @@ impl Workspace {
                             RichText::new("最近打开")
                                 .size(12.0)
                                 .strong()
-                                .color(theme::FG_SECONDARY),
+                                .color(theme::fg_secondary()),
                         );
                     });
                     ui.add_space(6.0);
@@ -5972,8 +5994,8 @@ impl Workspace {
                                         .size(12.5)
                                         .font(FontId::new(12.5, FontFamily::Monospace)),
                                 )
-                                .fill(theme::BG_CARD)
-                                .stroke(Stroke::new(1.0, theme::BORDER))
+                                .fill(theme::bg_card())
+                                .stroke(Stroke::new(1.0, theme::border()))
                                 .min_size(Vec2::new(460.0, 30.0)),
                             )
                             .clicked();
@@ -6027,14 +6049,14 @@ impl Workspace {
                          交互参考 Sublime Merge。所有读写操作都通过本机的 git 命令完成，常驻内存低、空闲时不占 CPU。",
                     )
                     .size(12.5)
-                    .color(theme::FG_SECONDARY),
+                    .color(theme::fg_secondary()),
                 );
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new("常用操作")
                         .size(12.0)
                         .strong()
-                        .color(theme::FG_PRIMARY),
+                        .color(theme::fg_primary()),
                 );
                 for line in [
                     "F5            刷新仓库",
@@ -6053,7 +6075,7 @@ impl Workspace {
                         RichText::new(line)
                             .size(12.0)
                             .font(FontId::new(12.0, FontFamily::Monospace))
-                            .color(theme::FG_SECONDARY),
+                            .color(theme::fg_secondary()),
                     );
                 }
                 ui.add_space(10.0);
@@ -6088,13 +6110,13 @@ impl Workspace {
                         RichText::new(title_text)
                             .size(15.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::fg_bright()),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(message_text)
                             .size(12.5)
-                            .color(theme::FG_SECONDARY),
+                            .color(theme::fg_secondary()),
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
@@ -6103,9 +6125,9 @@ impl Workspace {
                             ui.close();
                         }
                         let fill = if danger {
-                            theme::RED.gamma_multiply(0.8)
+                            theme::red().gamma_multiply(0.8)
                         } else {
-                            theme::ACCENT_SOFT
+                            theme::accent_soft()
                         };
                         if ui
                             .add(
@@ -6143,7 +6165,7 @@ impl Workspace {
                         RichText::new("关闭编辑")
                             .size(15.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::fg_bright()),
                     );
                     ui.add_space(6.0);
                     ui.label(
@@ -6152,7 +6174,7 @@ impl Workspace {
                             path_text
                         ))
                         .size(12.5)
-                        .color(theme::FG_SECONDARY),
+                        .color(theme::fg_secondary()),
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
@@ -6165,7 +6187,7 @@ impl Workspace {
                                 egui::Button::new(
                                     RichText::new("放弃修改并关闭").color(Color32::WHITE),
                                 )
-                                .fill(theme::RED.gamma_multiply(0.8)),
+                                .fill(theme::red().gamma_multiply(0.8)),
                             )
                             .clicked()
                         {
@@ -6203,7 +6225,7 @@ impl Workspace {
                         RichText::new(format!("更改提交信息 {short_text}"))
                             .size(15.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::fg_bright()),
                     );
                     ui.add_space(3.0);
                     ui.label(
@@ -6211,7 +6233,7 @@ impl Workspace {
                             "第一行是提交标题，空行之后是正文；保存后会重写该提交及其后代的哈希，文件内容保持不变",
                         )
                         .size(11.5)
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                     );
                     ui.add_space(8.0);
                     ui.add(
@@ -6222,7 +6244,7 @@ impl Workspace {
                     );
                     if !error_text.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(&error_text).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -6233,7 +6255,7 @@ impl Workspace {
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("保存").color(Color32::WHITE))
-                                    .fill(theme::ACCENT_SOFT),
+                                    .fill(theme::accent_soft()),
                             )
                             .clicked()
                         {
@@ -6283,7 +6305,7 @@ impl Workspace {
                         RichText::new(title_text)
                             .size(15.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::fg_bright()),
                     );
                     ui.add_space(6.0);
                     let edit = ui.add(
@@ -6302,7 +6324,7 @@ impl Workspace {
                         ui.label(
                             RichText::new("标签说明（可选；填写后创建附注标签）")
                                 .size(12.0)
-                                .color(theme::FG_SECONDARY),
+                                .color(theme::fg_secondary()),
                         );
                         ui.add(
                             egui::TextEdit::multiline(&mut message)
@@ -6313,7 +6335,7 @@ impl Workspace {
                     }
                     if !error_text.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(&error_text).color(theme::RED).size(12.0));
+                        ui.label(RichText::new(&error_text).color(theme::red()).size(12.0));
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -6324,7 +6346,7 @@ impl Workspace {
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("确定").color(Color32::WHITE))
-                                    .fill(theme::ACCENT_SOFT),
+                                    .fill(theme::accent_soft()),
                             )
                             .clicked()
                         {
@@ -6405,23 +6427,23 @@ impl Workspace {
                         RichText::new("克隆仓库")
                             .size(15.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::fg_bright()),
                     );
                     ui.add_space(3.0);
                     ui.label(
                         RichText::new("从远程地址克隆一个仓库到本地目录，完成后自动打开")
                             .size(11.5)
-                            .color(theme::FG_MUTED),
+                            .color(theme::fg_muted()),
                     );
                     ui.add_space(8.0);
-                    ui.label(RichText::new("仓库地址").size(12.0).color(theme::FG_SECONDARY));
+                    ui.label(RichText::new("仓库地址").size(12.0).color(theme::fg_secondary()));
                     ui.add(
                         egui::TextEdit::singleline(&mut url)
                             .hint_text("https://github.com/user/repo.git 或 git@github.com:user/repo.git")
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(6.0);
-                    ui.label(RichText::new("克隆到目录").size(12.0).color(theme::FG_SECONDARY));
+                    ui.label(RichText::new("克隆到目录").size(12.0).color(theme::fg_secondary()));
                     ui.horizontal(|ui| {
                         let button_w = 86.0;
                         let edit_w = (ui.available_width() - button_w - 6.0).max(120.0);
@@ -6447,12 +6469,12 @@ impl Workspace {
                         ui.label(
                             RichText::new(format!("目标：{}", preview.1.display()))
                                 .size(11.5)
-                                .color(theme::FG_MUTED),
+                                .color(theme::fg_muted()),
                         );
                     }
                     if !error_text.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(&error_text).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -6465,7 +6487,7 @@ impl Workspace {
                                 egui::Button::new(
                                     RichText::new("克隆").color(Color32::WHITE),
                                 )
-                                .fill(theme::ACCENT_SOFT),
+                                .fill(theme::accent_soft()),
                             )
                             .clicked()
                         {
@@ -6510,16 +6532,16 @@ impl Workspace {
                         RichText::new("初始化新仓库")
                             .size(15.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::fg_bright()),
                     );
                     ui.add_space(3.0);
                     ui.label(
                         RichText::new("在指定目录执行 git init，目录不存在时自动创建，完成后自动打开")
                             .size(11.5)
-                            .color(theme::FG_MUTED),
+                            .color(theme::fg_muted()),
                     );
                     ui.add_space(8.0);
-                    ui.label(RichText::new("仓库目录").size(12.0).color(theme::FG_SECONDARY));
+                    ui.label(RichText::new("仓库目录").size(12.0).color(theme::fg_secondary()));
                     ui.horizontal(|ui| {
                         let button_w = 86.0;
                         let edit_w = (ui.available_width() - button_w - 6.0).max(120.0);
@@ -6539,7 +6561,7 @@ impl Workspace {
                     });
                     if !error_text.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(&error_text).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -6552,7 +6574,7 @@ impl Workspace {
                                 egui::Button::new(
                                     RichText::new("初始化").color(Color32::WHITE),
                                 )
-                                .fill(theme::ACCENT_SOFT),
+                                .fill(theme::accent_soft()),
                             )
                             .clicked()
                         {
@@ -6597,13 +6619,13 @@ impl Workspace {
                         RichText::new("重命名分支")
                             .size(15.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::fg_bright()),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!("把本地分支 {old_text} 重命名为："))
                             .size(12.5)
-                            .color(theme::FG_SECONDARY),
+                            .color(theme::fg_secondary()),
                     );
                     ui.add_space(4.0);
                     let edit = ui.add(
@@ -6616,7 +6638,7 @@ impl Workspace {
                     }
                     if !error_text.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(&error_text).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -6627,7 +6649,7 @@ impl Workspace {
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("重命名").color(Color32::WHITE))
-                                    .fill(theme::ACCENT_SOFT),
+                                    .fill(theme::accent_soft()),
                             )
                             .clicked()
                         {
@@ -6677,7 +6699,7 @@ impl Workspace {
                         RichText::new("交互式 rebase")
                             .size(16.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::fg_bright()),
                     );
                     ui.add_space(3.0);
                     ui.label(
@@ -6685,7 +6707,7 @@ impl Workspace {
                             "将基准 {base_short}「{base_text}」之后的提交按下面的顺序重放到它之上（旧的在前）；squash / fixup 会合并到它上面最近的保留提交。"
                         ))
                         .size(11.5)
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                     );
                     ui.add_space(8.0);
                     ScrollArea::vertical()
@@ -6697,9 +6719,9 @@ impl Workspace {
                             for (index, item) in items.iter_mut().enumerate() {
                                 egui::Frame::NONE
                                     .fill(if index % 2 == 0 {
-                                        theme::BG_PANEL_ALT
+                                        theme::bg_panel_alt()
                                     } else {
-                                        theme::BG_PANEL
+                                        theme::bg_panel()
                                     })
                                     .corner_radius(4)
                                     .inner_margin(Margin::symmetric(6, 4))
@@ -6708,7 +6730,7 @@ impl Workspace {
                                             ui.label(
                                                 RichText::new(format!("{:>2}", index + 1))
                                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                                    .color(theme::FG_MUTED),
+                                                    .color(theme::fg_muted()),
                                             );
                                             if ui
                                                 .add_enabled(index > 0, egui::Button::new("↑").small())
@@ -6743,16 +6765,16 @@ impl Workspace {
                                             ui.label(
                                                 RichText::new(&item.short)
                                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                                    .color(theme::FG_SECONDARY),
+                                                    .color(theme::fg_secondary()),
                                             )
                                             .on_hover_text(format!(
                                                 "{}\n作者：{}\n{}",
                                                 item.subject, item.author, item.hash
                                             ));
                                             let fg = if item.action == RebaseAction::Drop {
-                                                theme::FG_MUTED
+                                                theme::fg_muted()
                                             } else {
-                                                theme::FG_PRIMARY
+                                                theme::fg_primary()
                                             };
                                             ui.add(
                                                 egui::Label::new(
@@ -6785,7 +6807,7 @@ impl Workspace {
                     }
                     if !error.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(&error).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(&error).size(12.0).color(theme::red()));
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -6811,7 +6833,7 @@ impl Workspace {
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
-                                    .fill(theme::ACCENT_SOFT),
+                                    .fill(theme::accent_soft()),
                                 )
                                 .clicked()
                             {
@@ -6856,16 +6878,16 @@ impl Workspace {
         let Some(toast) = &self.toast else { return };
         let (fill, stroke, fg, icon) = if toast.error {
             (
-                Color32::from_rgb(0x3a, 0x1f, 0x22),
-                theme::RED,
-                Color32::from_rgb(0xff, 0xdc, 0xdc),
+                theme::toast_err_bg(),
+                theme::red(),
+                theme::toast_err_fg(),
                 "!",
             )
         } else {
             (
-                Color32::from_rgb(0x1b, 0x2f, 0x24),
-                theme::GREEN,
-                Color32::from_rgb(0xda, 0xf7, 0xe1),
+                theme::toast_ok_bg(),
+                theme::green(),
+                theme::toast_ok_fg(),
                 "✓",
             )
         };
@@ -6919,9 +6941,9 @@ impl Workspace {
         egui::Panel::top(Id::new("ggs_toolbar"))
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::BG_PANEL_ALT)
+                    .fill(theme::bg_panel_alt())
                     .inner_margin(Margin::symmetric(8, 5))
-                    .stroke(Stroke::new(1.0, theme::BORDER_SOFT)),
+                    .stroke(Stroke::new(1.0, theme::border_soft())),
             )
             .show(ui, |ui| self.toolbar(ui, &ctx));
 
@@ -6934,13 +6956,13 @@ impl Workspace {
         egui::Panel::bottom(Id::new("ggs_status_bar"))
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::BG_ROOT)
+                    .fill(theme::bg_root())
                     .inner_margin(Margin::symmetric(8, 4)),
             )
             .show(ui, |ui| self.status_bar(ui));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG_ROOT))
+            .frame(egui::Frame::NONE.fill(theme::bg_root()))
             .show(ui, |ui| {
                 if self.session.is_some() {
                     self.panel_area(ui, &ctx);
@@ -7089,7 +7111,7 @@ impl Workspace {
             };
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(text).size(12.0).color(theme::FG_MUTED));
+                ui.label(RichText::new(text).size(12.0).color(theme::fg_muted()));
             });
         } else {
             let selected = self.file_selected.as_deref();
@@ -7396,7 +7418,7 @@ impl Workspace {
         let active = self.active_viewer_index();
         let scroll = std::mem::take(&mut self.file_viewer_scroll);
         egui::Frame::NONE
-            .fill(theme::BG_PANEL)
+            .fill(theme::bg_panel())
             .inner_margin(Margin {
                 left: 8,
                 right: 8,
@@ -7415,7 +7437,7 @@ impl Workspace {
                             ui.horizontal(|ui| {
                                 for (index, (path, dirty)) in editors.iter().enumerate() {
                                     let label = viewer_tab_title(path);
-                                    let badge = dirty.then_some(("●", theme::YELLOW));
+                                    let badge = dirty.then_some(("●", theme::yellow()));
                                     let id = Id::new(("ggs_file_view_tab", self.ui_key, path.as_str()));
                                     let is_active = active == Some(index);
                                     let (response, close_rect) =
@@ -7461,7 +7483,7 @@ impl Workspace {
         let error = editor.error.clone();
         let idle = self.busy.is_none();
         egui::Frame::NONE
-            .fill(theme::BG_PANEL)
+            .fill(theme::bg_panel())
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -7470,7 +7492,7 @@ impl Workspace {
                             RichText::new(&path)
                                 .size(12.5)
                                 .strong()
-                                .color(theme::FG_PRIMARY),
+                                .color(theme::fg_primary()),
                         )
                         .truncate(),
                     );
@@ -7489,13 +7511,13 @@ impl Workspace {
                         cmds.push(ViewerCmd::Close(path.clone()));
                     }
                     if dirty {
-                        ui.label(RichText::new("● 未保存修改").size(11.5).color(theme::YELLOW));
+                        ui.label(RichText::new("● 未保存修改").size(11.5).color(theme::yellow()));
                     } else {
-                        ui.label(RichText::new("保留原换行风格").size(11.0).color(theme::FG_MUTED));
+                        ui.label(RichText::new("保留原换行风格").size(11.0).color(theme::fg_muted()));
                     }
                 });
                 if let Some(error) = &error {
-                    ui.label(RichText::new(error).size(11.5).color(theme::RED));
+                    ui.label(RichText::new(error).size(11.5).color(theme::red()));
                 }
             });
         ui.separator();
@@ -7577,10 +7599,10 @@ impl GitGraphApp {
     /// 应用实例
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
-        theme::apply_theme(&cc.egui_ctx);
         let config = config_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|text| serde_json::from_str::<Config>(&text).ok());
+        theme::apply_theme(&cc.egui_ctx, config.as_ref().map(|c| c.light_theme).unwrap_or(false));
         let mut app = Self::from_config(config);
         // 命令行参数优先于当前目录
         let start = std::env::args()
@@ -7609,6 +7631,7 @@ impl GitGraphApp {
             recent: config.as_ref().map(|c| c.recent.clone()).unwrap_or_default(),
             show_details: config.as_ref().map(|c| c.show_details).unwrap_or(true),
             show_files: config.as_ref().map(|c| c.show_files).unwrap_or(true),
+            light_theme: config.as_ref().map(|c| c.light_theme).unwrap_or(false),
             side_by_side: config.as_ref().map(|c| c.side_by_side).unwrap_or(false),
             ssh_key: config.as_ref().and_then(|c| c.ssh_key.clone()),
             about: false,
@@ -7645,7 +7668,7 @@ impl GitGraphApp {
     fn new_empty_workspace(&mut self) -> Workspace {
         let key = self.next_key;
         self.next_key += 1;
-        Workspace::from_shared(
+        let mut workspace = Workspace::from_shared(
             key,
             self.recent.clone(),
             self.show_details,
@@ -7653,7 +7676,9 @@ impl GitGraphApp {
             self.side_by_side,
             self.ssh_key.clone(),
             self.dock_layout.clone(),
-        )
+        );
+        workspace.light_theme = self.light_theme;
+        workspace
     }
 
     /// 把顶层共享偏好写入指定工作区
@@ -7665,6 +7690,7 @@ impl GitGraphApp {
         let ssh_key = self.ssh_key.clone();
         let show_details = self.show_details;
         let show_files = self.show_files;
+        let light_theme = self.light_theme;
         let side_by_side = self.side_by_side;
         let about = self.about;
         let dock_layout = self.dock_layout.clone();
@@ -7673,6 +7699,7 @@ impl GitGraphApp {
             workspace.ssh_key = ssh_key;
             workspace.show_details = show_details;
             workspace.show_files = show_files;
+            workspace.light_theme = light_theme;
             workspace.side_by_side = side_by_side;
             workspace.about = about;
             workspace.dock_layout = dock_layout;
@@ -7690,17 +7717,19 @@ impl GitGraphApp {
                 workspace.ssh_key.clone(),
                 workspace.show_details,
                 workspace.show_files,
+                workspace.light_theme,
                 workspace.side_by_side,
                 workspace.about,
                 workspace.dock_layout.clone(),
             )
         });
-        if let Some((recent, ssh_key, show_details, show_files, side_by_side, about, dock_layout)) = snapshot
+        if let Some((recent, ssh_key, show_details, show_files, light_theme, side_by_side, about, dock_layout)) = snapshot
         {
             self.recent = recent;
             self.ssh_key = ssh_key;
             self.show_details = show_details;
             self.show_files = show_files;
+            self.light_theme = light_theme;
             self.side_by_side = side_by_side;
             self.about = about;
             self.dock_layout = dock_layout;
@@ -8022,7 +8051,7 @@ fn paint_repo_tab_body(
     const PAD_X: f32 = 8.0;
     const DOT_AREA: f32 = 10.0;
     if active {
-        painter.rect_filled(rect, CornerRadius::same(5), theme::BG_PANEL);
+        painter.rect_filled(rect, CornerRadius::same(5), theme::bg_panel());
         let line_w = (rect.width() - 12.0).max(0.0);
         painter.rect_filled(
             Rect::from_min_size(
@@ -8030,17 +8059,17 @@ fn paint_repo_tab_body(
                 Vec2::new(line_w, 2.0),
             ),
             CornerRadius::same(1),
-            theme::ACCENT,
+            theme::accent(),
         );
     } else if hovered {
-        painter.rect_filled(rect, CornerRadius::same(5), theme::BG_HOVER);
+        painter.rect_filled(rect, CornerRadius::same(5), theme::bg_hover());
     }
     let dot_colour = if active {
-        theme::ACCENT
+        theme::accent()
     } else if busy {
-        theme::YELLOW
+        theme::yellow()
     } else {
-        theme::FG_MUTED
+        theme::fg_muted()
     };
     painter.circle_filled(
         Pos2::new(rect.left() + PAD_X + 3.0, rect.center().y),
@@ -8048,11 +8077,11 @@ fn paint_repo_tab_body(
         dot_colour,
     );
     let text_colour = if active {
-        Color32::WHITE
+        theme::fg_bright()
     } else if hovered {
-        theme::FG_PRIMARY
+        theme::fg_primary()
     } else {
-        theme::FG_SECONDARY
+        theme::fg_secondary()
     };
     let galley = fit_text(
         painter,
@@ -8080,7 +8109,7 @@ fn paint_repo_tab_body(
 /// - `hovered`：是否悬停
 fn paint_repo_close_icon(painter: &egui::Painter, rect: Rect, colour: Color32, hovered: bool) {
     if hovered {
-        painter.rect_filled(rect, CornerRadius::same(4), theme::BG_HOVER);
+        painter.rect_filled(rect, CornerRadius::same(4), theme::bg_hover());
     }
     let c = rect.center();
     painter.line_segment(
@@ -8126,7 +8155,7 @@ fn paint_repo_tab(
     let measure = painter.layout_no_wrap(
         text.clone(),
         FontId::new(12.0, FontFamily::Proportional),
-        theme::FG_PRIMARY,
+        theme::fg_primary(),
     );
     let text_w = measure.size().x.min(190.0);
     let trailing = if show_close { 2.0 + CLOSE_W } else { 0.0 };
@@ -8145,11 +8174,11 @@ fn paint_repo_tab(
     paint_repo_tab_body(&painter, rect, &text, active, hovered, busy);
     if show_close {
         let colour = if close_hovered {
-            Color32::WHITE
+            theme::fg_bright()
         } else if active {
-            theme::FG_SECONDARY
+            theme::fg_secondary()
         } else {
-            theme::FG_MUTED
+            theme::fg_muted()
         };
         paint_repo_close_icon(&painter, close_rect, colour, close_hovered);
     }
@@ -8386,8 +8415,8 @@ fn cred_badge(ui: &mut Ui, text: &str, color: Color32) {
 /// - `add_contents`：卡片内容回调
 fn cred_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
-        .fill(theme::BG_ROOT)
-        .stroke(Stroke::new(1.0, theme::BORDER_SOFT))
+        .fill(theme::bg_root())
+        .stroke(Stroke::new(1.0, theme::border_soft()))
         .corner_radius(7)
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
@@ -8407,10 +8436,10 @@ fn cred_heading(ui: &mut Ui, title: &str, subtitle: &str) {
         RichText::new(title)
             .strong()
             .size(14.0)
-            .color(Color32::WHITE),
+            .color(theme::fg_bright()),
     );
     ui.add_space(2.0);
-    ui.label(RichText::new(subtitle).size(11.3).color(theme::FG_MUTED));
+    ui.label(RichText::new(subtitle).size(11.3).color(theme::fg_muted()));
     ui.add_space(6.0);
 }
 
@@ -8444,10 +8473,10 @@ fn identity_scope(local: &str, global: &str, system: &str) -> &'static str {
 /// 颜色
 fn identity_scope_color(scope: &str) -> Color32 {
     match scope {
-        "本仓库" => theme::CYAN,
-        "全局" => theme::PURPLE,
-        "系统" => theme::YELLOW,
-        _ => theme::FG_MUTED,
+        "本仓库" => theme::cyan(),
+        "全局" => theme::purple(),
+        "系统" => theme::yellow(),
+        _ => theme::fg_muted(),
     }
 }
 
@@ -8484,12 +8513,12 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                 RichText::new("当前生效身份")
                     .size(11.5)
                     .strong()
-                    .color(theme::FG_SECONDARY),
+                    .color(theme::fg_secondary()),
             );
             ui.label(
                 RichText::new("git config --get 的优先级：本仓库 > 全局 > 系统")
                     .size(10.5)
-                    .color(theme::FG_MUTED),
+                    .color(theme::fg_muted()),
             );
         });
         ui.add_space(4.0);
@@ -8498,7 +8527,7 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
             ui.label(
                 RichText::new("user.name")
                     .font(FontId::new(11.5, FontFamily::Monospace))
-                    .color(theme::FG_MUTED),
+                    .color(theme::fg_muted()),
             );
             ui.add_space(4.0);
             ui.label(
@@ -8506,9 +8535,9 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                     .size(12.5)
                     .strong()
                     .color(if state.effective_name.is_empty() {
-                        theme::FG_MUTED
+                        theme::fg_muted()
                     } else {
-                        theme::FG_PRIMARY
+                        theme::fg_primary()
                     }),
             );
             cred_badge(
@@ -8526,16 +8555,16 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
             ui.label(
                 RichText::new("user.email")
                     .font(FontId::new(11.5, FontFamily::Monospace))
-                    .color(theme::FG_MUTED),
+                    .color(theme::fg_muted()),
             );
             ui.add_space(4.0);
             ui.label(
                 RichText::new(show_or_unset(&state.effective_email))
                     .size(12.0)
                     .color(if state.effective_email.is_empty() {
-                        theme::FG_MUTED
+                        theme::fg_muted()
                     } else {
-                        theme::FG_PRIMARY
+                        theme::fg_primary()
                     }),
             );
             cred_badge(
@@ -8558,31 +8587,31 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                 RichText::new("本仓库")
                     .strong()
                     .size(12.5)
-                    .color(theme::FG_PRIMARY),
+                    .color(theme::fg_primary()),
             );
-            cred_badge(ui, "仅此仓库 · --local", theme::CYAN);
+            cred_badge(ui, "仅此仓库 · --local", theme::cyan());
             if state.local_override {
-                cred_badge(ui, "已单独设置", theme::GREEN);
+                cred_badge(ui, "已单独设置", theme::green());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(".git/config")
                         .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                 );
             });
         });
         ui.add_space(4.0);
         ui.columns(2, |cols| {
             let name_width = (cols[0].available_width() - 6.0).max(80.0);
-            cols[0].label(RichText::new("user.name · 用户名").size(11.0).color(theme::FG_MUTED));
+            cols[0].label(RichText::new("user.name · 用户名").size(11.0).color(theme::fg_muted()));
             cols[0].add(
                 egui::TextEdit::singleline(&mut state.local_name)
                     .hint_text("例如 Zhang San")
                     .desired_width(name_width),
             );
             let email_width = (cols[1].available_width() - 6.0).max(80.0);
-            cols[1].label(RichText::new("user.email · 邮箱").size(11.0).color(theme::FG_MUTED));
+            cols[1].label(RichText::new("user.email · 邮箱").size(11.0).color(theme::fg_muted()));
             cols[1].add(
                 egui::TextEdit::singleline(&mut state.local_email)
                     .hint_text("name@example.com")
@@ -8616,7 +8645,7 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
         ui.label(
             RichText::new("只写入 .git/config，不改动全局或系统配置；清除后此仓库自动回退到全局身份。")
                 .size(10.8)
-                .color(theme::FG_MUTED),
+                .color(theme::fg_muted()),
         );
     });
     ui.add_space(7.0);
@@ -8628,28 +8657,28 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                 RichText::new("全局默认")
                     .strong()
                     .size(12.5)
-                    .color(theme::FG_PRIMARY),
+                    .color(theme::fg_primary()),
             );
-            cred_badge(ui, "所有仓库 · --global", theme::PURPLE);
+            cred_badge(ui, "所有仓库 · --global", theme::purple());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new("~/.gitconfig")
                         .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                 );
             });
         });
         ui.add_space(4.0);
         ui.columns(2, |cols| {
             let name_width = (cols[0].available_width() - 6.0).max(80.0);
-            cols[0].label(RichText::new("user.name · 用户名").size(11.0).color(theme::FG_MUTED));
+            cols[0].label(RichText::new("user.name · 用户名").size(11.0).color(theme::fg_muted()));
             cols[0].add(
                 egui::TextEdit::singleline(&mut state.global_name)
                     .hint_text("例如 Zhang San")
                     .desired_width(name_width),
             );
             let email_width = (cols[1].available_width() - 6.0).max(80.0);
-            cols[1].label(RichText::new("user.email · 邮箱").size(11.0).color(theme::FG_MUTED));
+            cols[1].label(RichText::new("user.email · 邮箱").size(11.0).color(theme::fg_muted()));
             cols[1].add(
                 egui::TextEdit::singleline(&mut state.global_email)
                     .hint_text("name@example.com")
@@ -8674,13 +8703,13 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
             ui.label(
                 RichText::new("此仓库已单独设置身份：修改全局默认不会覆盖它，只影响未单独设置的仓库。")
                     .size(10.8)
-                    .color(theme::YELLOW),
+                    .color(theme::yellow()),
             );
         } else {
             ui.label(
                 RichText::new("全局值保存在 ~/.gitconfig，独立于本仓库 .git/config。")
                     .size(10.8)
-                    .color(theme::FG_MUTED),
+                    .color(theme::fg_muted()),
             );
         }
     });
@@ -8693,14 +8722,14 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                 RichText::new("系统级")
                     .strong()
                     .size(12.5)
-                    .color(theme::FG_PRIMARY),
+                    .color(theme::fg_primary()),
             );
-            cred_badge(ui, "机器级 · --system · 只读", theme::YELLOW);
+            cred_badge(ui, "机器级 · --system · 只读", theme::yellow());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new("Git 安装目录的 etc/gitconfig")
                         .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                 );
             });
         });
@@ -8712,12 +8741,12 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                 show_or_unset(&state.system_email)
             ))
             .size(11.5)
-            .color(theme::FG_SECONDARY),
+            .color(theme::fg_secondary()),
         );
         ui.label(
             RichText::new("本界面不会写入系统级配置；只有本仓库与全局都未设置时，它才作为最后回退。")
                 .size(10.8)
-                .color(theme::FG_MUTED),
+                .color(theme::fg_muted()),
         );
     });
 }
@@ -8735,11 +8764,11 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
         "管理本仓库的 remote.<name>.url：编辑后保存等价于 git remote set-url；添加 / 删除等价于 git remote add / remove。",
     );
     ui.horizontal(|ui| {
-        cred_badge(ui, "仅此仓库 · --local", theme::CYAN);
+        cred_badge(ui, "仅此仓库 · --local", theme::cyan());
         ui.label(
             RichText::new("remote.<name>.url 保存在 .git/config，不涉及全局配置")
                 .size(10.8)
-                .color(theme::FG_MUTED),
+                .color(theme::fg_muted()),
         );
     });
     ui.add_space(6.0);
@@ -8749,12 +8778,12 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                 RichText::new("此仓库还没有配置远程")
                     .strong()
                     .size(12.0)
-                    .color(theme::YELLOW),
+                    .color(theme::yellow()),
             );
             ui.label(
                 RichText::new("在下方添加一个远程（例如 origin），即可推送、拉取并为分支设置上游跟踪。")
                     .size(11.3)
-                    .color(theme::FG_SECONDARY),
+                    .color(theme::fg_secondary()),
             );
         });
         ui.add_space(6.0);
@@ -8766,7 +8795,7 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
         cred_card(ui, |ui| {
             ui.horizontal(|ui| {
                 egui::Frame::NONE
-                    .fill(theme::BG_CARD)
+                    .fill(theme::bg_card())
                     .corner_radius(4)
                     .inner_margin(Margin::symmetric(7, 2))
                     .show(ui, |ui| {
@@ -8774,17 +8803,17 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                             RichText::new(&name)
                                 .strong()
                                 .font(FontId::new(11.5, FontFamily::Monospace))
-                                .color(theme::ACCENT),
+                                .color(theme::accent()),
                         );
                     });
                 ui.label(
                     RichText::new("fetch / push 使用同一地址")
                         .size(10.5)
-                        .color(theme::FG_MUTED),
+                        .color(theme::fg_muted()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if dirty {
-                        cred_badge(ui, "有未保存修改", theme::YELLOW);
+                        cred_badge(ui, "有未保存修改", theme::yellow());
                     }
                 });
             });
@@ -8832,7 +8861,7 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                             remote.confirm_remove = false;
                         }
                         if ui
-                            .button(RichText::new("确认删除？").color(theme::RED))
+                            .button(RichText::new("确认删除？").color(theme::red()))
                             .on_hover_text("git remote remove，同时删除对应的远程跟踪分支与分支上游配置")
                             .clicked()
                         {
@@ -8856,21 +8885,21 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
             RichText::new("添加远程")
                 .strong()
                 .size(12.5)
-                .color(theme::FG_PRIMARY),
+                .color(theme::fg_primary()),
         );
         ui.add_space(4.0);
         egui::Grid::new("cred_add_remote_grid")
             .num_columns(2)
             .spacing(Vec2::new(10.0, 6.0))
             .show(ui, |ui| {
-                ui.label(RichText::new("名称").size(11.0).color(theme::FG_MUTED));
+                ui.label(RichText::new("名称").size(11.0).color(theme::fg_muted()));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut state.new_remote_name)
                             .hint_text("例如 origin")
                             .desired_width(150.0),
                     );
-                    ui.label(RichText::new("常用：").size(10.5).color(theme::FG_MUTED));
+                    ui.label(RichText::new("常用：").size(10.5).color(theme::fg_muted()));
                     if ui.small_button("origin").clicked() {
                         state.new_remote_name = "origin".to_string();
                     }
@@ -8879,7 +8908,7 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                     }
                 });
                 ui.end_row();
-                ui.label(RichText::new("地址").size(11.0).color(theme::FG_MUTED));
+                ui.label(RichText::new("地址").size(11.0).color(theme::fg_muted()));
                 let add_width = (ui.available_width() - 12.0).max(140.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.new_remote_url)
@@ -8904,7 +8933,7 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
             ui.label(
                 RichText::new("新增后会自动出现在「分支跟踪」的远程列表中")
                     .size(10.8)
-                    .color(theme::FG_MUTED),
+                    .color(theme::fg_muted()),
             );
         });
     });
@@ -8923,11 +8952,11 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
         "为每个本地分支指定它对应的远程与远程分支（branch.<name>.remote / branch.<name>.merge）。fetch / pull / push 默认以这里为准；只写入本仓库 .git/config，不影响全局配置。",
     );
     ui.horizontal(|ui| {
-        cred_badge(ui, "仅此仓库 · --local", theme::CYAN);
+        cred_badge(ui, "仅此仓库 · --local", theme::cyan());
         ui.label(
             RichText::new("等价于 git branch --set-upstream-to=<远程>/<分支> <本地分支>")
                 .size(10.8)
-                .color(theme::FG_MUTED),
+                .color(theme::fg_muted()),
         );
     });
     ui.add_space(6.0);
@@ -8938,12 +8967,12 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                 RichText::new("还没有可用的远程")
                     .strong()
                     .size(12.0)
-                    .color(theme::YELLOW),
+                    .color(theme::yellow()),
             );
             ui.label(
                 RichText::new("请先在「远程地址」中添加至少一个远程（如 origin），再回来为分支选择对应的远程分支。")
                     .size(11.3)
-                    .color(theme::FG_SECONDARY),
+                    .color(theme::fg_secondary()),
             );
             ui.add_space(4.0);
             if ui.button("前往远程地址设置").clicked() {
@@ -8957,7 +8986,7 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
             ui.label(
                 RichText::new("此仓库还没有本地分支（尚无提交）")
                     .size(11.5)
-                    .color(theme::FG_MUTED),
+                    .color(theme::fg_muted()),
             );
         });
         return;
@@ -8990,32 +9019,32 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                     RichText::new(&branch_name)
                         .strong()
                         .font(FontId::new(12.0, FontFamily::Monospace))
-                        .color(theme::FG_PRIMARY),
+                        .color(theme::fg_primary()),
                 );
                 if branch.is_head {
-                    cred_badge(ui, "HEAD", theme::ACCENT);
+                    cred_badge(ui, "HEAD", theme::accent());
                 }
-                ui.label(RichText::new("→").size(12.0).color(theme::FG_MUTED));
+                ui.label(RichText::new("→").size(12.0).color(theme::fg_muted()));
                 if branch.has_upstream && !branch.upstream.is_empty() {
-                    cred_badge(ui, &format!("跟踪 {}", branch.upstream), theme::GREEN);
+                    cred_badge(ui, &format!("跟踪 {}", branch.upstream), theme::green());
                     if !saved_exists {
                         ui.label(
                             RichText::new("尚未在本地发现对应的远程跟踪分支")
                                 .size(10.5)
-                                .color(theme::YELLOW),
+                                .color(theme::yellow()),
                         );
                     }
                 } else {
                     ui.label(
                         RichText::new("未设置上游")
                             .size(11.3)
-                            .color(theme::FG_MUTED),
+                            .color(theme::fg_muted()),
                     );
                 }
             });
             ui.add_space(5.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("远程").size(11.0).color(theme::FG_MUTED));
+                ui.label(RichText::new("远程").size(11.0).color(theme::fg_muted()));
                 egui::ComboBox::from_id_salt(format!("cred_branch_remote_{branch_name}"))
                     .selected_text(if branch.selected_remote.is_empty() {
                         "未选择".to_string()
@@ -9025,7 +9054,7 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                     .width(124.0)
                     .show_ui(ui, |ui| {
                         if remote_names.is_empty() {
-                            ui.label(RichText::new("没有远程").size(11.0).color(theme::FG_MUTED));
+                            ui.label(RichText::new("没有远程").size(11.0).color(theme::fg_muted()));
                         }
                         for remote in &remote_names {
                             let is_selected = branch.selected_remote == *remote;
@@ -9046,7 +9075,7 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                             }
                         }
                     });
-                ui.label(RichText::new("远程分支").size(11.0).color(theme::FG_MUTED));
+                ui.label(RichText::new("远程分支").size(11.0).color(theme::fg_muted()));
                 egui::ComboBox::from_id_salt(format!("cred_branch_target_{branch_name}"))
                     .selected_text(if branch.selected_branch.is_empty() {
                         "未选择".to_string()
@@ -9059,7 +9088,7 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                             ui.label(
                                 RichText::new("请先选择远程")
                                     .size(11.0)
-                                    .color(theme::FG_MUTED),
+                                    .color(theme::fg_muted()),
                             );
                         }
                         for candidate in &candidates {
@@ -9101,7 +9130,7 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
     ui.label(
         RichText::new("跟踪设置保存在本仓库 .git/config 的 branch.<name>.remote / branch.<name>.merge；全局配置中的默认值保持不变。若所选远程分支尚未拉取，保存后首次 push -u 或 fetch 会创建对应的远程跟踪引用。")
             .size(10.8)
-            .color(theme::FG_MUTED),
+            .color(theme::fg_muted()),
     );
 }
 
@@ -9127,7 +9156,7 @@ fn cred_ssh_page(
     );
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("网络操作使用的密钥").size(11.5).color(theme::FG_SECONDARY));
+            ui.label(RichText::new("网络操作使用的密钥").size(11.5).color(theme::fg_secondary()));
             let active_text = active_key
                 .as_ref()
                 .and_then(|path| {
@@ -9167,7 +9196,7 @@ fn cred_ssh_page(
         ui.label(
             RichText::new("选中的密钥会在 fetch / pull / push 时通过 GIT_SSH_COMMAND 传给 ssh（仅指定该密钥）。")
                 .size(10.8)
-                .color(theme::FG_MUTED),
+                .color(theme::fg_muted()),
         );
     });
     ui.add_space(6.0);
@@ -9176,14 +9205,14 @@ fn cred_ssh_page(
             RichText::new(format!("~/.ssh 中的密钥对（{} 个）", state.keys.len()))
                 .strong()
                 .size(12.0)
-                .color(theme::FG_PRIMARY),
+                .color(theme::fg_primary()),
         );
         ui.add_space(4.0);
         if state.keys.is_empty() {
             ui.label(
                 RichText::new("没有找到密钥对（需要私钥与同名 .pub 公钥同时存在）")
                     .size(11.3)
-                    .color(theme::FG_MUTED),
+                    .color(theme::fg_muted()),
             );
         }
         for key in &state.keys {
@@ -9192,9 +9221,9 @@ fn cred_ssh_page(
                     RichText::new(&key.name)
                         .strong()
                         .font(FontId::new(11.5, FontFamily::Monospace))
-                        .color(theme::FG_PRIMARY),
+                        .color(theme::fg_primary()),
                 );
-                cred_badge(ui, &key.kind, theme::FG_SECONDARY);
+                cred_badge(ui, &key.kind, theme::fg_secondary());
                 if ui
                     .small_button("复制公钥")
                     .on_hover_text(&key.public_key)
@@ -9206,7 +9235,7 @@ fn cred_ssh_page(
                     egui::Label::new(
                         RichText::new(key.path.display().to_string())
                             .size(10.5)
-                            .color(theme::FG_MUTED),
+                            .color(theme::fg_muted()),
                     )
                     .truncate(),
                 );
@@ -9219,17 +9248,17 @@ fn cred_ssh_page(
             RichText::new("生成新密钥")
                 .strong()
                 .size(12.0)
-                .color(theme::FG_PRIMARY),
+                .color(theme::fg_primary()),
         );
         ui.add_space(3.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("文件名").size(11.0).color(theme::FG_MUTED));
+            ui.label(RichText::new("文件名").size(11.0).color(theme::fg_muted()));
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_key_name)
                     .hint_text("如 id_ed25519_work")
                     .desired_width(170.0),
             );
-            ui.label(RichText::new("备注").size(11.0).color(theme::FG_MUTED));
+            ui.label(RichText::new("备注").size(11.0).color(theme::fg_muted()));
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_key_comment)
                     .hint_text("例如邮箱")
@@ -9249,7 +9278,7 @@ fn cred_ssh_page(
         ui.label(
             RichText::new("生成的密钥保存在 ~/.ssh，公钥会复制到剪贴板；请把公钥添加到 GitHub / GitLab 等平台。")
                 .size(10.8)
-                .color(theme::FG_MUTED),
+                .color(theme::fg_muted()),
         );
     });
     ui.add_space(6.0);
@@ -9258,11 +9287,11 @@ fn cred_ssh_page(
             RichText::new("连通性测试")
                 .strong()
                 .size(12.0)
-                .color(theme::FG_PRIMARY),
+                .color(theme::fg_primary()),
         );
         ui.add_space(3.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("主机").size(11.0).color(theme::FG_MUTED));
+            ui.label(RichText::new("主机").size(11.0).color(theme::fg_muted()));
             ui.add(
                 egui::TextEdit::singleline(&mut state.host)
                     .hint_text("github.com")
@@ -9288,13 +9317,13 @@ fn cred_ssh_page(
                 ui.spinner();
             }
             ui.label(
-                RichText::new("ssh -T git@主机").size(10.8).color(theme::FG_MUTED),
+                RichText::new("ssh -T git@主机").size(10.8).color(theme::fg_muted()),
             );
         });
         if let Some(output) = &state.test_output {
             ui.add_space(4.0);
             egui::Frame::NONE
-                .fill(theme::BG_INPUT)
+                .fill(theme::bg_input())
                 .corner_radius(5)
                 .inner_margin(Margin::symmetric(9, 6))
                 .show(ui, |ui| {
@@ -9304,7 +9333,7 @@ fn cred_ssh_page(
                             egui::Label::new(
                                 RichText::new(line)
                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(theme::FG_SECONDARY),
+                                    .color(theme::fg_secondary()),
                             )
                             .truncate(),
                         );
@@ -9329,7 +9358,7 @@ fn cred_https_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("当前全局 credential.helper").size(11.5).color(theme::FG_SECONDARY),
+                RichText::new("当前全局 credential.helper").size(11.5).color(theme::fg_secondary()),
             );
             cred_badge(
                 ui,
@@ -9339,15 +9368,15 @@ fn cred_https_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
                     state.helper_current.clone()
                 },
                 if state.helper_current.is_empty() {
-                    theme::FG_MUTED
+                    theme::fg_muted()
                 } else {
-                    theme::GREEN
+                    theme::green()
                 },
             );
         });
         ui.add_space(5.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("常用").size(11.0).color(theme::FG_MUTED));
+            ui.label(RichText::new("常用").size(11.0).color(theme::fg_muted()));
             for preset in ["manager", "manager-core", "store", "cache"] {
                 if ui.small_button(preset).clicked() {
                     state.helper_input = preset.to_string();
@@ -9371,7 +9400,7 @@ fn cred_https_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
             ui.label(
                 RichText::new("提示：store 会把账号密码 / 访问令牌明文保存在用户目录的 .git-credentials 中；Windows 推荐 manager 或 manager-core。")
                     .size(10.8)
-                    .color(theme::YELLOW),
+                    .color(theme::yellow()),
             );
         }
     });
@@ -9393,7 +9422,7 @@ fn cred_proxy_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
     cred_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("当前全局代理").size(11.5).color(theme::FG_SECONDARY),
+                RichText::new("当前全局代理").size(11.5).color(theme::fg_secondary()),
             );
             cred_badge(
                 ui,
@@ -9403,9 +9432,9 @@ fn cred_proxy_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
                     state.proxy_current.clone()
                 },
                 if state.proxy_current.is_empty() {
-                    theme::FG_MUTED
+                    theme::fg_muted()
                 } else {
-                    theme::GREEN
+                    theme::green()
                 },
             );
         });
@@ -9420,12 +9449,12 @@ fn cred_proxy_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
                 }
             ))
             .size(11.0)
-            .color(theme::FG_SECONDARY),
+            .color(theme::fg_secondary()),
         );
         ui.label(
             RichText::new("未设置 Git 代理且没有代理环境变量时，网络操作会自动尝试沿用上面的系统代理。")
                 .size(10.8)
-                .color(theme::FG_MUTED),
+                .color(theme::fg_muted()),
         );
         ui.add_space(5.0);
         let input_width = (ui.available_width() - 110.0).max(180.0);
@@ -9441,7 +9470,7 @@ fn cred_proxy_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
         });
         ui.add_space(3.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("常用端口").size(11.0).color(theme::FG_MUTED));
+            ui.label(RichText::new("常用端口").size(11.0).color(theme::fg_muted()));
             for preset in ["http://127.0.0.1:7890", "http://127.0.0.1:7897", "socks5://127.0.0.1:7890"] {
                 if ui.small_button(preset).clicked() {
                     state.proxy_input = preset.to_string();
@@ -9469,13 +9498,13 @@ fn section_header(ui: &mut Ui, title: &str, count: usize, plus: bool) -> bool {
             RichText::new(title)
                 .size(11.0)
                 .strong()
-                .color(theme::FG_MUTED),
+                .color(theme::fg_muted()),
         );
         if count > 0 {
             ui.label(
                 RichText::new(count.to_string())
                     .size(10.5)
-                    .color(theme::FG_MUTED),
+                    .color(theme::fg_muted()),
             );
         }
         if plus {
@@ -9517,9 +9546,9 @@ fn ref_row(
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 23.0), Sense::click());
     let painter = ui.painter().clone();
     if selected {
-        painter.rect_filled(rect, CornerRadius::same(4), theme::BG_SELECTED);
+        painter.rect_filled(rect, CornerRadius::same(4), theme::bg_selected());
     } else if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(4), theme::BG_HOVER);
+        painter.rect_filled(rect, CornerRadius::same(4), theme::bg_hover());
     }
     let mut x = rect.left() + 6.0;
     if let Some(colour) = dot {
@@ -9532,21 +9561,21 @@ fn ref_row(
             let tg = painter.layout_no_wrap(
                 t.to_string(),
                 FontId::new(10.0, FontFamily::Proportional),
-                theme::FG_MUTED,
+                theme::fg_muted(),
             );
             let tw = tg.size().x;
             painter.galley(
                 Pos2::new(right - tw, rect.center().y - tg.size().y * 0.5),
                 tg,
-                theme::FG_MUTED,
+                theme::fg_muted(),
             );
             right -= tw + 8.0;
         }
     }
     let fg = if selected {
-        Color32::WHITE
+        theme::fg_bright()
     } else {
-        theme::FG_PRIMARY
+        theme::fg_primary()
     };
     let galley = fit_text(
         &painter,
@@ -9604,7 +9633,7 @@ fn meta_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
             Vec2::new(48.0, 18.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.label(RichText::new(label).size(11.0).color(theme::FG_MUTED));
+                ui.label(RichText::new(label).size(11.0).color(theme::fg_muted()));
             },
         );
         add(ui);
@@ -9635,9 +9664,9 @@ fn paint_mini_button(
     let hovered = response.hovered() && enabled;
     let painter = ui.painter();
     let fill = if hovered {
-        theme::BG_HOVER
+        theme::bg_hover()
     } else {
-        theme::BG_CARD
+        theme::bg_card()
     };
     painter.rect_filled(rect, CornerRadius::same(4), fill);
     painter.rect_stroke(
@@ -9647,11 +9676,11 @@ fn paint_mini_button(
         egui::StrokeKind::Inside,
     );
     let fg = if !enabled {
-        theme::FG_MUTED
+        theme::fg_muted()
     } else if hovered {
-        Color32::WHITE
+        theme::fg_bright()
     } else {
-        theme::FG_PRIMARY
+        theme::fg_primary()
     };
     let galley = painter.layout_no_wrap(
         label.to_string(),
@@ -9844,7 +9873,7 @@ fn tree_context_menu(
 /// 徽标颜色与字母
 fn scm_badge(scm: &repo::ScmChange) -> (Color32, &'static str) {
     if scm.untracked {
-        return (theme::GREEN, "U");
+        return (theme::green(), "U");
     }
     let kind = if scm.conflicted {
         '!'
@@ -9883,9 +9912,9 @@ fn paint_tree_row(
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, CornerRadius::same(3), theme::BG_SELECTED);
+        painter.rect_filled(rect, CornerRadius::same(3), theme::bg_selected());
     } else if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(3), theme::BG_HOVER);
+        painter.rect_filled(rect, CornerRadius::same(3), theme::bg_hover());
     }
 
     let indent = (row.depth as f32) * 14.0;
@@ -9900,7 +9929,7 @@ fn paint_tree_row(
     };
     let reserve_right = if scm.is_some() || dir_dirty { 22.0 } else { 6.0 };
     let max_name = (rect.right() - reserve_right - text_x).max(16.0);
-    let text_color = if selected { Color32::WHITE } else { theme::FG_PRIMARY };
+    let text_color = if selected { theme::fg_bright() } else { theme::fg_primary() };
     let font = FontId::new(12.0, FontFamily::Proportional);
     let name_galley = fit_text(painter, &row.name, font, text_color, max_name);
     let name_w = name_galley.size().x;
@@ -9914,10 +9943,10 @@ fn paint_tree_row(
                 painter,
                 &format!("({})", row.detail),
                 FontId::new(11.0, FontFamily::Proportional),
-                theme::FG_MUTED,
+                theme::fg_muted(),
                 detail_w,
             );
-            painter.galley(Pos2::new(detail_x, cy - galley.size().y * 0.5), galley, theme::FG_MUTED);
+            painter.galley(Pos2::new(detail_x, cy - galley.size().y * 0.5), galley, theme::fg_muted());
         }
     }
 
@@ -9931,7 +9960,7 @@ fn paint_tree_row(
             color,
         );
     } else if row.is_dir && dir_dirty {
-        painter.circle_filled(Pos2::new(rect.right() - 11.0, cy), 3.0, theme::YELLOW);
+        painter.circle_filled(Pos2::new(rect.right() - 11.0, cy), 3.0, theme::yellow());
     }
     response
 }
@@ -9954,7 +9983,7 @@ fn paint_expand_arrow(painter: &egui::Painter, center: Pos2, expanded: bool) {
         .collect();
     painter.add(egui::Shape::convex_polygon(
         points,
-        theme::FG_SECONDARY,
+        theme::fg_secondary(),
         Stroke::NONE,
     ));
 }
@@ -9965,7 +9994,7 @@ fn paint_expand_arrow(painter: &egui::Painter, center: Pos2, expanded: bool) {
 /// - `painter`：绘制器
 /// - `origin`：图标左上角坐标
 fn paint_folder_icon(painter: &egui::Painter, origin: Pos2) {
-    let color = Color32::from_rgb(0xc2, 0xa6, 0x6a);
+    let color = theme::folder_fg();
     painter.rect_filled(
         Rect::from_min_size(origin + Vec2::new(0.0, 0.5), Vec2::new(5.5, 3.0)),
         CornerRadius::same(1),
@@ -10086,11 +10115,11 @@ fn paint_viewer_gutter(
     painter.rect_filled(
         Rect::from_min_max(body_rect.left_top(), Pos2::new(right, body_rect.bottom())),
         0.0,
-        theme::BG_PANEL,
+        theme::bg_panel(),
     );
     painter.line_segment(
         [Pos2::new(right, body_rect.top()), Pos2::new(right, body_rect.bottom())],
-        Stroke::new(1.0, theme::BORDER_SOFT),
+        Stroke::new(1.0, theme::border_soft()),
     );
     let origin_y = out.galley_pos.y;
     for (index, &start) in line_starts.iter().enumerate() {
@@ -10103,9 +10132,9 @@ fn paint_viewer_gutter(
             continue;
         }
         let color = if number == active_line {
-            theme::FG_PRIMARY
+            theme::fg_primary()
         } else {
-            theme::FG_MUTED
+            theme::fg_muted()
         };
         painter.text(
             Pos2::new(right - 10.0, y),
@@ -10140,13 +10169,13 @@ fn paint_viewer_status_bar(
     crlf: bool,
 ) {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::BG_PANEL);
+    painter.rect_filled(rect, 0.0, theme::bg_panel());
     painter.line_segment(
         [
             Pos2::new(rect.left(), rect.top()),
             Pos2::new(rect.right(), rect.top()),
         ],
-        Stroke::new(1.0, theme::BORDER_SOFT),
+        Stroke::new(1.0, theme::border_soft()),
     );
     let kind = if from_mouse { "鼠标" } else { "光标" };
     let mut left = format!("{kind} 行 {line}，列 {col}");
@@ -10159,7 +10188,7 @@ fn paint_viewer_status_bar(
         Align2::LEFT_CENTER,
         left,
         small_font.clone(),
-        theme::FG_SECONDARY,
+        theme::fg_secondary(),
     );
     let newline = if crlf { "CRLF" } else { "LF" };
     painter.text(
@@ -10167,7 +10196,7 @@ fn paint_viewer_status_bar(
         Align2::RIGHT_CENTER,
         format!("共 {total_lines} 行   {newline}"),
         small_font,
-        theme::FG_MUTED,
+        theme::fg_muted(),
     );
 }
 
@@ -10239,7 +10268,7 @@ fn file_view_editor(ui: &mut Ui, editor: &mut FileEditor, ui_key: u64, idle: boo
         Pos2::new(full_rect.left(), body_rect.bottom()),
         Pos2::new(full_rect.right(), body_rect.bottom() + VIEWER_STATUS_H),
     );
-    ui.painter().rect_filled(body_rect, 0.0, theme::BG_ROOT);
+    ui.painter().rect_filled(body_rect, 0.0, theme::bg_root());
 
     let font_id = ui
         .style()
@@ -10419,13 +10448,13 @@ fn reveal_in_explorer(path: &Path) -> Result<(), String> {
 /// 颜色与字母
 fn change_badge(kind: char) -> (Color32, &'static str) {
     match kind {
-        'A' => (theme::GREEN, "A"),
-        'M' => (theme::YELLOW, "M"),
-        'D' => (theme::RED, "D"),
-        'R' => (theme::CYAN, "R"),
-        'U' => (theme::FG_MUTED, "U"),
-        '!' => (theme::PURPLE, "!"),
-        _ => (theme::FG_SECONDARY, "?"),
+        'A' => (theme::green(), "A"),
+        'M' => (theme::yellow(), "M"),
+        'D' => (theme::red(), "D"),
+        'R' => (theme::cyan(), "R"),
+        'U' => (theme::fg_muted(), "U"),
+        '!' => (theme::purple(), "!"),
+        _ => (theme::fg_secondary(), "?"),
     }
 }
 
@@ -10477,9 +10506,9 @@ fn paint_detail_tab(
     const TAB_H: f32 = 28.0;
     let font = FontId::new(12.0, FontFamily::Proportional);
     let fg = if active {
-        Color32::from_rgb(0xf0, 0xf3, 0xf8)
+        theme::fg_bright()
     } else {
-        theme::FG_SECONDARY
+        theme::fg_secondary()
     };
     let label_w = ui
         .painter()
@@ -10507,11 +10536,11 @@ fn paint_detail_tab(
     };
     if active {
         // 当前标签在视觉上与下方差异内容连成一体
-        painter.rect_filled(rect, radius, theme::BG_ROOT);
+        painter.rect_filled(rect, radius, theme::bg_root());
         painter.rect_stroke(
             rect,
             radius,
-            Stroke::new(1.0, theme::BORDER),
+            Stroke::new(1.0, theme::border()),
             egui::StrokeKind::Inside,
         );
         painter.rect_filled(
@@ -10520,7 +10549,7 @@ fn paint_detail_tab(
                 Pos2::new(rect.right() - 1.0, rect.bottom()),
             ),
             0,
-            theme::BG_ROOT,
+            theme::bg_root(),
         );
         painter.rect_filled(
             Rect::from_min_size(
@@ -10528,12 +10557,12 @@ fn paint_detail_tab(
                 Vec2::new((rect.width() - 14.0).max(6.0), 2.0),
             ),
             CornerRadius::same(1),
-            theme::ACCENT,
+            theme::accent(),
         );
     } else if response.hovered() {
-        painter.rect_filled(rect, radius, theme::BG_HOVER);
+        painter.rect_filled(rect, radius, theme::bg_hover());
     } else {
-        painter.rect_filled(rect, radius, theme::BG_PANEL_ALT);
+        painter.rect_filled(rect, radius, theme::bg_panel_alt());
     }
     let mut x = rect.left() + pad_left;
     if let Some((letter, colour)) = badge {
@@ -10567,12 +10596,12 @@ fn paint_detail_tab(
             .map(|pos| close.contains(pos))
             .unwrap_or(false);
         if close_hovered {
-            painter.rect_filled(close, CornerRadius::same(4), theme::BG_HOVER);
+            painter.rect_filled(close, CornerRadius::same(4), theme::bg_hover());
         }
         let colour = if close_hovered {
-            Color32::WHITE
+            theme::fg_bright()
         } else {
-            theme::FG_MUTED
+            theme::fg_muted()
         };
         let centre = close.center();
         let stroke = Stroke::new(1.3, colour);
@@ -10720,11 +10749,11 @@ fn paint_diff_line(
     gutter_w: f32,
 ) {
     let (fg, bg) = match line.kind {
-        DiffKind::Add => (theme::DIFF_ADD_FG, Some(theme::DIFF_ADD_BG)),
-        DiffKind::Del => (theme::DIFF_DEL_FG, Some(theme::DIFF_DEL_BG)),
-        DiffKind::Hunk => (theme::DIFF_HUNK_FG, Some(theme::DIFF_HUNK_BG)),
-        DiffKind::Meta => (theme::DIFF_META_FG, None),
-        DiffKind::Context => (theme::FG_PRIMARY, None),
+        DiffKind::Add => (theme::diff_add_fg(), Some(theme::diff_add_bg())),
+        DiffKind::Del => (theme::diff_del_fg(), Some(theme::diff_del_bg())),
+        DiffKind::Hunk => (theme::diff_hunk_fg(), Some(theme::diff_hunk_bg())),
+        DiffKind::Meta => (theme::diff_meta_fg(), None),
+        DiffKind::Context => (theme::fg_primary(), None),
     };
     if let Some(bg) = bg {
         painter.rect_filled(rect, 0, bg);
@@ -10735,7 +10764,7 @@ fn paint_diff_line(
             Align2::RIGHT_CENTER,
             n.to_string(),
             gutter_font.clone(),
-            theme::FG_MUTED,
+            theme::fg_muted(),
         );
     }
     if let Some(n) = line.new_no {
@@ -10744,7 +10773,7 @@ fn paint_diff_line(
             Align2::RIGHT_CENTER,
             n.to_string(),
             gutter_font.clone(),
-            theme::FG_MUTED,
+            theme::fg_muted(),
         );
     }
     let x = rect.left() + gutter_w + 4.0;
@@ -10789,11 +10818,11 @@ fn paint_side_row(
     match row {
         SideRow::Span(line) => {
             let (fg, bg) = match line.kind {
-                DiffKind::Hunk => (theme::DIFF_HUNK_FG, Some(theme::DIFF_HUNK_BG)),
-                DiffKind::Meta => (theme::DIFF_META_FG, None),
-                DiffKind::Add => (theme::DIFF_ADD_FG, Some(theme::DIFF_ADD_BG)),
-                DiffKind::Del => (theme::DIFF_DEL_FG, Some(theme::DIFF_DEL_BG)),
-                DiffKind::Context => (theme::FG_PRIMARY, None),
+                DiffKind::Hunk => (theme::diff_hunk_fg(), Some(theme::diff_hunk_bg())),
+                DiffKind::Meta => (theme::diff_meta_fg(), None),
+                DiffKind::Add => (theme::diff_add_fg(), Some(theme::diff_add_bg())),
+                DiffKind::Del => (theme::diff_del_fg(), Some(theme::diff_del_bg())),
+                DiffKind::Context => (theme::fg_primary(), None),
             };
             if let Some(bg) = bg {
                 painter.rect_filled(rect, 0, bg);
@@ -10819,7 +10848,7 @@ fn paint_side_row(
             paint_side_cell(painter, right_rect, right.as_ref(), false, font, gutter_font, gutter_w);
             painter.line_segment(
                 [Pos2::new(mid, rect.top()), Pos2::new(mid, rect.bottom())],
-                Stroke::new(1.0, theme::BORDER),
+                Stroke::new(1.0, theme::border()),
             );
         }
     }
@@ -10845,13 +10874,13 @@ fn paint_side_cell(
     gutter_w: f32,
 ) {
     let Some(cell) = cell else {
-        painter.rect_filled(rect, 0, theme::DIFF_EMPTY_BG);
+        painter.rect_filled(rect, 0, theme::diff_empty_bg());
         return;
     };
     let (fg, bg) = match cell.kind {
-        DiffKind::Del => (theme::DIFF_DEL_FG, Some(theme::DIFF_DEL_BG)),
-        DiffKind::Add => (theme::DIFF_ADD_FG, Some(theme::DIFF_ADD_BG)),
-        _ => (theme::FG_PRIMARY, None),
+        DiffKind::Del => (theme::diff_del_fg(), Some(theme::diff_del_bg())),
+        DiffKind::Add => (theme::diff_add_fg(), Some(theme::diff_add_bg())),
+        _ => (theme::fg_primary(), None),
     };
     if let Some(bg) = bg {
         painter.rect_filled(rect, 0, bg);
@@ -10863,7 +10892,7 @@ fn paint_side_cell(
             Align2::RIGHT_CENTER,
             n.to_string(),
             gutter_font.clone(),
-            theme::FG_MUTED,
+            theme::fg_muted(),
         );
     }
     let text_x = rect.left() + gutter_w + 2.0;
@@ -10893,29 +10922,29 @@ fn paint_side_header(ui: &mut Ui, old_label: &str, new_label: &str) {
     let width = ui.available_width().max(280.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, 0, theme::BG_ROOT);
+    painter.rect_filled(rect, 0, theme::bg_root());
     let mid = rect.center().x;
     painter.text(
         Pos2::new(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         old_label,
         FontId::new(11.0, FontFamily::Proportional),
-        theme::FG_MUTED,
+        theme::fg_muted(),
     );
     painter.text(
         Pos2::new(mid + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         new_label,
         FontId::new(11.0, FontFamily::Proportional),
-        theme::FG_MUTED,
+        theme::fg_muted(),
     );
     painter.line_segment(
         [Pos2::new(mid, rect.top()), Pos2::new(mid, rect.bottom())],
-        Stroke::new(1.0, theme::BORDER),
+        Stroke::new(1.0, theme::border()),
     );
     painter.line_segment(
         [Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.right(), rect.bottom())],
-        Stroke::new(1.0, theme::BORDER_SOFT),
+        Stroke::new(1.0, theme::border_soft()),
     );
 }
 
@@ -11040,15 +11069,15 @@ fn render_all_diffs(
                             rect,
                             0,
                             if response.hovered() {
-                                theme::BG_HOVER
+                                theme::bg_hover()
                             } else {
-                                theme::BG_PANEL_ALT
+                                theme::bg_panel_alt()
                             },
                         );
                         painter.rect_filled(
                             Rect::from_min_size(rect.left_top(), Vec2::new(rect.width(), 1.0)),
                             0,
-                            theme::BORDER,
+                            theme::border(),
                         );
 
                         let (badge_colour, badge_letter) = change_badge(section.change.kind);
@@ -11105,7 +11134,7 @@ fn render_all_diffs(
                                     "取消",
                                     idle,
                                     ui.id().with(("all_unstage", section.index)),
-                                    theme::FG_SECONDARY,
+                                    theme::fg_secondary(),
                                 ) {
                                     acts.push(DetailAction::Unstage(path.clone()));
                                 }
@@ -11123,7 +11152,7 @@ fn render_all_diffs(
                                     "暂存",
                                     idle,
                                     ui.id().with(("all_stage", section.index)),
-                                    theme::ACCENT,
+                                    theme::accent(),
                                 ) {
                                     acts.push(DetailAction::Stage(path.clone()));
                                 }
@@ -11137,25 +11166,25 @@ fn render_all_diffs(
                             let del_galley = painter.layout_no_wrap(
                                 format!("-{del}"),
                                 stats_font.clone(),
-                                theme::DIFF_DEL_FG,
+                                theme::diff_del_fg(),
                             );
                             x -= del_galley.size().x;
                             painter.galley(
                                 Pos2::new(x, rect.center().y - del_galley.size().y * 0.5),
                                 del_galley,
-                                theme::DIFF_DEL_FG,
+                                theme::diff_del_fg(),
                             );
                             x -= 6.0;
                             let add_galley = painter.layout_no_wrap(
                                 format!("+{add}"),
                                 stats_font,
-                                theme::DIFF_ADD_FG,
+                                theme::diff_add_fg(),
                             );
                             x -= add_galley.size().x;
                             painter.galley(
                                 Pos2::new(x, rect.center().y - add_galley.size().y * 0.5),
                                 add_galley,
-                                theme::DIFF_ADD_FG,
+                                theme::diff_add_fg(),
                             );
                         }
 
@@ -11169,13 +11198,13 @@ fn render_all_diffs(
                             &painter,
                             &path_text,
                             FontId::new(12.0, FontFamily::Proportional),
-                            theme::FG_PRIMARY,
+                            theme::fg_primary(),
                             (stats_right - path_x - 10.0).max(30.0),
                         );
                         painter.galley(
                             Pos2::new(path_x, rect.center().y - galley.size().y * 0.5),
                             galley,
-                            theme::FG_PRIMARY,
+                            theme::fg_primary(),
                         );
 
                         let response = response.on_hover_text("点击在标签页中打开此文件的差异");
@@ -11213,32 +11242,32 @@ fn render_all_diffs(
                             &painter,
                             text,
                             FontId::new(11.5, FontFamily::Proportional),
-                            theme::DIFF_META_FG,
+                            theme::diff_meta_fg(),
                             (width - 44.0).max(80.0),
                         );
                         painter.galley(
                             Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
                             galley,
-                            theme::DIFF_META_FG,
+                            theme::diff_meta_fg(),
                         );
                     }
                     AllRow::Truncated(hidden) => {
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
                         let painter = ui.painter();
-                        painter.rect_filled(rect, 0, theme::BG_ROOT);
+                        painter.rect_filled(rect, 0, theme::bg_root());
                         let text = format!("还有 {hidden} 个文件未展开（差异内容过多，已截断）");
                         let galley = fit_text(
                             &painter.clone(),
                             &text,
                             FontId::new(11.5, FontFamily::Proportional),
-                            theme::FG_MUTED,
+                            theme::fg_muted(),
                             (width - 44.0).max(80.0),
                         );
                         painter.galley(
                             Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
                             galley,
-                            theme::FG_MUTED,
+                            theme::fg_muted(),
                         );
                     }
                 }
@@ -12908,5 +12937,37 @@ mod tests {
         run_frame(&mut app);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 浅色主题切换动作更新色板并持久化到配置文件
+    #[test]
+    fn light_theme_toggle_updates_palette_and_persists_config() {
+        let _guard = TestConfigDirGuard::new("light_theme");
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, false);
+        assert!(!theme::is_light_mode());
+        assert_eq!(theme::bg_root(), egui::Color32::from_rgb(0x17, 0x19, 0x1e));
+
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        assert!(!workspace.light_theme);
+        workspace.apply_bar_action(BarAction::ToggleLightTheme, &ctx);
+        assert!(workspace.light_theme);
+        assert!(theme::is_light_mode());
+        assert_eq!(theme::bg_root(), egui::Color32::from_rgb(0xff, 0xff, 0xff));
+        assert_eq!(theme::fg_primary(), egui::Color32::from_rgb(0x1f, 0x23, 0x28));
+        assert_eq!(
+            ctx.style_of(egui::Theme::Light).visuals.panel_fill,
+            egui::Color32::from_rgb(0xf6, 0xf8, 0xfa)
+        );
+
+        let saved = std::fs::read_to_string(config_path().unwrap()).unwrap();
+        let parsed: Config = serde_json::from_str(&saved).unwrap();
+        assert!(parsed.light_theme);
+        let app = GitGraphApp::from_config(Some(parsed));
+        assert!(app.light_theme);
+        assert!(app.workspaces[0].light_theme);
+
+        theme::apply_theme(&ctx, false);
+        assert!(!theme::is_light_mode());
     }
 }

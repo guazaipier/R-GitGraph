@@ -58,8 +58,8 @@ impl PanelId {
     /// 与各面板原有配色一致的主题色
     pub fn fill(self) -> Color32 {
         match self {
-            PanelId::Sidebar | PanelId::Files => theme::BG_PANEL_ALT,
-            PanelId::Graph | PanelId::Details | PanelId::FileView => theme::BG_PANEL,
+            PanelId::Sidebar | PanelId::Files => theme::bg_panel_alt(),
+            PanelId::Graph | PanelId::Details | PanelId::FileView => theme::bg_panel(),
         }
     }
 
@@ -1044,11 +1044,11 @@ fn hit_test(
 fn paint_group_frame(painter: &Painter, rect: Rect, fill: Color32) {
     painter.rect_filled(rect, CornerRadius::same(0), fill);
     let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER_H));
-    painter.rect_filled(header, CornerRadius::same(0), theme::BG_CARD);
+    painter.rect_filled(header, CornerRadius::same(0), theme::bg_card());
     painter.rect_stroke(
         rect,
         CornerRadius::same(0),
-        Stroke::new(1.0, theme::BORDER),
+        Stroke::new(1.0, theme::border()),
         egui::StrokeKind::Inside,
     );
 }
@@ -1063,9 +1063,9 @@ fn paint_group_frame(painter: &Painter, rect: Rect, fill: Color32) {
 /// - `hovered`：指针是否悬停
 fn paint_tab(painter: &Painter, rect: Rect, title: &str, active: bool, hovered: bool) {
     let fill = if active {
-        theme::BG_ROOT
+        theme::bg_root()
     } else if hovered {
-        theme::BG_HOVER
+        theme::bg_hover()
     } else {
         Color32::TRANSPARENT
     };
@@ -1076,7 +1076,7 @@ fn paint_tab(painter: &Painter, rect: Rect, title: &str, active: bool, hovered: 
                 Pos2::new(rect.left() + 6.0, rect.bottom() - 2.0),
                 Pos2::new(rect.right() - 6.0, rect.bottom() - 2.0),
             ],
-            Stroke::new(2.0, theme::ACCENT),
+            Stroke::new(2.0, theme::accent()),
         );
     }
     painter.text(
@@ -1085,9 +1085,9 @@ fn paint_tab(painter: &Painter, rect: Rect, title: &str, active: bool, hovered: 
         title,
         FontId::new(12.0, egui::FontFamily::Proportional),
         if active {
-            Color32::WHITE
+            theme::fg_bright()
         } else {
-            theme::FG_SECONDARY
+            theme::fg_secondary()
         },
     );
 }
@@ -1100,9 +1100,9 @@ fn paint_tab(painter: &Painter, rect: Rect, title: &str, active: bool, hovered: 
 /// - `hovered`：指针是否悬停
 fn paint_splitter(painter: &Painter, splitter: &SplitterBox, hovered: bool) {
     let color = if hovered {
-        theme::ACCENT
+        theme::accent()
     } else {
-        theme::BORDER_SOFT
+        theme::border_soft()
     };
     let width = if hovered { 2.0 } else { 1.0 };
     match splitter.axis {
@@ -1147,7 +1147,7 @@ fn paint_drop_preview(
     let Some(target) = geometry.groups.get(group) else {
         return;
     };
-    let accent = theme::ACCENT;
+    let accent = theme::accent();
     let tint = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30);
     let (area, text) = match zone {
         DropZone::Merge(insert) => {

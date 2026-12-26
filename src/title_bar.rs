@@ -65,9 +65,9 @@ pub fn show_panel(
         .exact_size(TITLE_BAR_H)
         .frame(
             egui::Frame::NONE
-                .fill(theme::BG_PANEL_ALT)
+                .fill(theme::bg_panel_alt())
                 .inner_margin(Margin::symmetric(MARGIN_X, 0))
-                .stroke(Stroke::new(1.0, theme::BORDER_SOFT)),
+                .stroke(Stroke::new(1.0, theme::border_soft())),
         )
         .show(ui, |ui| show(ui, ctx, maximized, content))
         .inner
@@ -200,13 +200,13 @@ fn drag_requested(ctx: &Context, rects: &[Rect]) -> bool {
 fn paint_button(painter: &egui::Painter, rect: Rect, button: WindowAction, hovered: bool) {
     let is_close = button == WindowAction::Close;
     if hovered {
-        let fill = if is_close { theme::RED } else { theme::BG_HOVER };
+        let fill = if is_close { theme::red() } else { theme::bg_hover() };
         painter.rect_filled(rect, CornerRadius::ZERO, fill);
     }
     let colour = if hovered {
-        Color32::WHITE
+        if is_close { Color32::WHITE } else { theme::fg_bright() }
     } else {
-        theme::FG_SECONDARY
+        theme::fg_secondary()
     };
     let stroke = Stroke::new(1.2, colour);
     let kind = egui::StrokeKind::Middle;

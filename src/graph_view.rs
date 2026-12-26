@@ -81,14 +81,14 @@ fn build_chips(
         chips.push(Chip {
             text: "基准 A".to_string(),
             kind: ChipKind::CompareBase,
-            branch_colour: theme::ACCENT,
+            branch_colour: theme::accent(),
         });
     }
     if let Some(stash) = &commit.stash {
         chips.push(Chip {
             text: stash.selector.clone(),
             kind: ChipKind::Stash,
-            branch_colour: theme::FG_MUTED,
+            branch_colour: theme::fg_muted(),
         });
     }
     let is_head_commit = session.head_commit.as_deref() == Some(commit.hash.as_str());
@@ -98,7 +98,7 @@ fn build_chips(
             chips.push(Chip {
                 text: format!("HEAD → {name}"),
                 kind: ChipKind::Head,
-                branch_colour: lane_colour.unwrap_or(theme::ACCENT),
+                branch_colour: lane_colour.unwrap_or(theme::accent()),
             });
             head_added = true;
         } else {
@@ -116,7 +116,7 @@ fn build_chips(
             Chip {
                 text: "HEAD".to_string(),
                 kind: ChipKind::Head,
-                branch_colour: theme::ACCENT,
+                branch_colour: theme::accent(),
             },
         );
     }
@@ -124,14 +124,14 @@ fn build_chips(
         chips.push(Chip {
             text: remote.name.clone(),
             kind: ChipKind::Remote,
-            branch_colour: theme::PURPLE,
+            branch_colour: theme::purple(),
         });
     }
     for tag in &commit.tags {
         chips.push(Chip {
             text: tag.clone(),
             kind: ChipKind::Tag,
-            branch_colour: theme::YELLOW,
+            branch_colour: theme::yellow(),
         });
     }
     chips
@@ -233,7 +233,7 @@ fn paint_graph(
             let y1 = row_y(origin.y, range_start, line.p1.y);
             let x2 = lane_x(line.p2.x);
             let y2 = row_y(origin.y, range_start, line.p2.y);
-            let stroke_colour = if line.is_committed { colour } else { theme::GRAPH_UNCOMMITTED };
+            let stroke_colour = if line.is_committed { colour } else { theme::graph_uncommitted() };
             let line_stroke = Stroke::new(2.2, stroke_colour);
             let shadow_stroke = Stroke::new(5.0, Color32::from_black_alpha(70));
             if line.p1.x == line.p2.x {
@@ -271,16 +271,16 @@ fn paint_graph(
             continue;
         }
         let background = if Some(row) == selected_row {
-            theme::BG_SELECTED
+            theme::bg_selected()
         } else {
-            theme::BG_PANEL
+            theme::bg_panel()
         };
         let cx = lane_x(info.x);
         let cy = row_y(origin.y, range_start, row);
         let colour = if info.is_committed {
             theme::graph_colour(info.colour)
         } else {
-            theme::GRAPH_UNCOMMITTED
+            theme::graph_uncommitted()
         };
         if info.is_current {
             painter.circle_filled(Pos2::new(cx, cy), 5.6, background);
@@ -326,7 +326,7 @@ pub fn show(
             } else {
                 "没有匹配筛选条件的提交"
             };
-            ui.label(egui::RichText::new(text).size(14.0).color(theme::FG_MUTED));
+            ui.label(egui::RichText::new(text).size(14.0).color(theme::fg_muted()));
         });
         return;
     }
@@ -360,20 +360,20 @@ pub fn show(
             let is_selected = selected == Some(commit.hash.as_str());
 
             if is_selected {
-                painter.rect_filled(rect, 0, theme::BG_SELECTED);
+                painter.rect_filled(rect, 0, theme::bg_selected());
             } else if response.hovered() {
-                painter.rect_filled(rect, 0, theme::BG_HOVER);
+                painter.rect_filled(rect, 0, theme::bg_hover());
             }
 
             // ---- 右侧元信息：作者与相对时间 ----
             let date_text = crate::format::relative_time(commit.date);
-            let date_galley = painter.layout_no_wrap(date_text, meta_font.clone(), theme::FG_MUTED);
+            let date_galley = painter.layout_no_wrap(date_text, meta_font.clone(), theme::fg_muted());
             let date_w = date_galley.size().x;
             let date_x = rect.right() - 10.0 - date_w;
             painter.galley(
                 Pos2::new(date_x, rect.center().y - date_galley.size().y * 0.5),
                 date_galley,
-                theme::FG_MUTED,
+                theme::fg_muted(),
             );
             let author_limit = (date_x - 8.0).max(rect.left() + graph_w + 120.0);
             let author_name = if commit.hash == UNCOMMITTED {
@@ -385,7 +385,7 @@ pub fn show(
                 &painter,
                 author_name,
                 meta_font.clone(),
-                theme::FG_SECONDARY,
+                theme::fg_secondary(),
                 (author_limit - rect.left() - graph_w - 240.0).clamp(40.0, 130.0),
             );
             let author_w = author_galley.size().x;
@@ -393,7 +393,7 @@ pub fn show(
                 painter.galley(
                     Pos2::new(author_limit - author_w, rect.center().y - author_galley.size().y * 0.5),
                     author_galley,
-                    theme::FG_SECONDARY,
+                    theme::fg_secondary(),
                 );
             }
 
@@ -404,7 +404,7 @@ pub fn show(
                 if vertex.is_committed {
                     theme::graph_colour(vertex.colour)
                 } else {
-                    theme::GRAPH_UNCOMMITTED
+                    theme::graph_uncommitted()
                 }
             });
             let chips = build_chips(session, commit, lane_colour, compare_base);
@@ -413,31 +413,31 @@ pub fn show(
                 let (fill, stroke, fg) = match chip.kind {
                     ChipKind::Head => {
                         let c = chip.branch_colour;
-                        (c.gamma_multiply(0.42), c, Color32::WHITE)
+                        (theme::head_chip_bg(c), c, Color32::WHITE)
                     }
                     ChipKind::Local => {
                         let c = chip.branch_colour;
-                        (c.gamma_multiply(0.28), c, c.gamma_multiply(1.35))
+                        (theme::chip_tint(c), c, theme::chip_tint_fg(c))
                     }
                     ChipKind::Remote => (
                         Color32::from_rgba_unmultiplied(0x8b, 0x6c, 0xd0, 38),
                         Color32::from_rgb(0x8b, 0x78, 0xc8),
-                        Color32::from_rgb(0xc5, 0xb6, 0xf0),
+                        theme::chip_remote_fg(),
                     ),
                     ChipKind::Tag => (
                         Color32::from_rgba_unmultiplied(0xe0, 0xb4, 0x4a, 30),
                         Color32::from_rgb(0x9a, 0x80, 0x3c),
-                        Color32::from_rgb(0xe8, 0xc6, 0x6e),
+                        theme::chip_tag_fg(),
                     ),
                     ChipKind::Stash => (
                         Color32::from_rgba_unmultiplied(0x90, 0x99, 0xa8, 34),
                         Color32::from_rgb(0x5f, 0x67, 0x74),
-                        Color32::from_rgb(0xc0, 0xc6, 0xd0),
+                        theme::chip_stash_fg(),
                     ),
                     ChipKind::CompareBase => (
                         Color32::from_rgba_unmultiplied(0x4c, 0x9a, 0xff, 56),
-                        theme::ACCENT,
-                        Color32::WHITE,
+                        theme::accent(),
+                        theme::chip_base_fg(),
                     ),
                 };
                 let galley = painter.layout_no_wrap(chip.text.clone(), chip_font.clone(), fg);
@@ -467,23 +467,23 @@ pub fn show(
             }
             if hidden_chips > 0 {
                 let more = format!("+{hidden_chips}");
-                let galley = painter.layout_no_wrap(more, chip_font.clone(), theme::FG_MUTED);
+                let galley = painter.layout_no_wrap(more, chip_font.clone(), theme::fg_muted());
                 let more_w = galley.size().x;
                 painter.galley(
                     Pos2::new(x, rect.center().y - galley.size().y * 0.5),
                     galley,
-                    theme::FG_MUTED,
+                    theme::fg_muted(),
                 );
                 x += more_w + 5.0;
             }
 
             // 提交标题，按剩余宽度截断
             let msg_colour = if commit.hash == UNCOMMITTED {
-                theme::FG_SECONDARY
+                theme::fg_secondary()
             } else if is_selected {
-                Color32::WHITE
+                theme::fg_bright()
             } else {
-                theme::FG_PRIMARY
+                theme::fg_primary()
             };
             let max_msg_w = (text_right - x).max(40.0);
             let msg_galley = fit_text(&painter, &commit.message, msg_font.clone(), msg_colour, max_msg_w);
