@@ -2,7 +2,7 @@
 //!
 //! 从 VS Code Git Graph 扩展的泳道放置算法（web/graph.ts 的 Graph.loadCommits 与 determinePath）忠实移植
 //! 每个提交是一个顶点，每条分支是由网格点 (lane, row) 组成的彩色折线
-//! 每行从左到右分配第一个空闲泳道，由此压缩泳道并形成 Git Graph 紧凑圆角的外观
+//! 当前检出的 HEAD 分支优先占用 0 号泳道，其余行从上到下分配第一个空闲泳道，形成紧凑圆角的外观
 //! 像素坐标、曲线与圆点等绘制工作由 graph_view.rs 负责
 
 use std::collections::HashMap;
@@ -223,7 +223,7 @@ impl GraphLayout {
     ///
     /// # 参数
     /// - `commits`：提交列表，新的在前，每个父提交排在其子提交之后
-    /// - `head`：当前检出提交的哈希
+    /// - `head`：当前检出提交的哈希，其所在分支优先放在最左侧 0 号泳道
     /// - `first_parent_only`：是否只沿第一父提交布局
     ///
     /// # 返回值
@@ -274,6 +274,7 @@ impl GraphLayout {
         }
 
         let mut available_colours: Vec<usize> = Vec::new();
+        place_head_branch_first(&mut verts, &mut layout.branches, &mut available_colours);
         let mut i = 0usize;
         let mut visits_at_i = 0usize;
         while i < n {
@@ -318,6 +319,46 @@ impl GraphLayout {
             })
             .collect();
         layout
+    }
+}
+
+/// 优先把 HEAD 分支放在 0 号泳道，并在 HEAD 上方预留该泳道避免其他分支占用
+///
+/// # 参数
+/// - `verts`：全部顶点
+/// - `branches`：分支折线列表
+/// - `available`：各配色槽的结束行
+fn place_head_branch_first(
+    verts: &mut [Vertex],
+    branches: &mut Vec<Branch>,
+    available: &mut Vec<usize>,
+) {
+    let Some(mut anchor) = verts.iter().position(|v| v.is_current) else {
+        return;
+    };
+    // 紧贴 HEAD 上方的未提交合成行与 HEAD 共用 0 号泳道，保持圆点在同一直线上
+    while anchor > 0 {
+        let prev = &verts[anchor - 1];
+        if prev.is_committed || prev.parents.len() != 1 || prev.parents[0] != Some(anchor) {
+            break;
+        }
+        anchor -= 1;
+    }
+
+    determine_path(verts, branches, available, anchor);
+    let Some(branch_id) = verts[anchor].on_branch else {
+        return;
+    };
+    for row in 0..anchor {
+        verts[row].register_unavailable_point(0, Some(anchor), branch_id);
+    }
+    if anchor > 0 {
+        let top = Point { x: 0, y: 0 };
+        let bottom = Point {
+            x: 0,
+            y: anchor,
+        };
+        branches[branch_id].add_line(top, bottom, true, true);
     }
 }
 
@@ -524,6 +565,44 @@ mod tests {
         assert_eq!(layout.max_x, 2);
         // 所有行都已落在分支上
         assert!(layout.vertices.iter().all(|v| v.on_branch));
+    }
+
+    /// 验证其他分支提交时间更新排在上方时，检出的 HEAD 分支仍占最左 0 号泳道
+    #[test]
+    fn checked_out_branch_stays_leftmost_when_other_branch_is_newer() {
+        // cad 分支提交更新排在第 0、1 行，main 的 HEAD 在第 2 行
+        let commits = vec![
+            commit("cad_tip", &["cad_prev"]),
+            commit("cad_prev", &["base"]),
+            commit("main_tip", &["base"]),
+            commit("base", &[]),
+        ];
+        let layout = GraphLayout::compute(&commits, Some("main_tip"), false);
+        assert!(layout.vertices[2].is_current);
+        assert_eq!(layout.vertices[2].x, 0);
+        assert_eq!(layout.vertices[3].x, 0);
+        assert!(layout.vertices[0].x >= 1);
+        assert!(layout.vertices[1].x >= 1);
+        assert!(layout.max_x >= 2);
+    }
+
+    /// 验证 HEAD 上方未提交行与其他更新分支并存时，未提交行和 HEAD 同在 0 号泳道
+    #[test]
+    fn uncommitted_above_head_shares_leftmost_lane_with_foreign_branch_above() {
+        // 第 0 行是未提交行但其父提交在第 2 行，第 1 行是其他分支的更新提交
+        let mut uncommitted = commit(UNCOMMITTED, &["main_tip"]);
+        uncommitted.parents = vec!["main_tip".to_string()];
+        let commits = vec![
+            uncommitted,
+            commit("cad_tip", &["base"]),
+            commit("main_tip", &["base"]),
+            commit("base", &[]),
+        ];
+        let layout = GraphLayout::compute(&commits, Some("main_tip"), false);
+        assert_eq!(layout.vertices[2].x, 0);
+        assert_eq!(layout.vertices[3].x, 0);
+        assert!(layout.vertices[0].x >= 1);
+        assert!(layout.vertices[1].x >= 1);
     }
 
     /// 验证两个互不相关的根提交各占一条泳道
