@@ -2473,8 +2473,8 @@ impl Workspace {
     /// 环境变量键值列表
     fn network_envs(&self, root: &Path) -> Vec<(String, String)> {
         let mut env = ssh_envs(self.ssh_key.as_deref());
-        // git 未配置代理且环境变量没有代理时回退到 Windows 系统代理
-        // 桌面启动不会继承终端里的代理环境变量
+        // git 配置了 http.proxy/https.proxy 时交给 git 处理；
+        // 未配置时优先注入 Windows 系统代理，避免从终端启动继承到临时环境变量代理而失败
         let git_proxy = {
             let http = creds::get_identity(root, "http.proxy");
             if http.is_empty() {
@@ -2483,22 +2483,12 @@ impl Workspace {
                 http
             }
         };
-        const PROXY_KEYS: [&str; 6] = [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ];
-        let env_proxy = PROXY_KEYS
-            .iter()
-            .any(|key| std::env::var_os(key).is_some());
-        if git_proxy.is_empty() && !env_proxy {
-            if let Some(proxy) = creds::windows_system_proxy() {
-                for key in PROXY_KEYS {
-                    env.push((key.to_string(), proxy.clone()));
-                }
+        const PROXY_KEYS: [&str; 6] = PROXY_ENV_KEYS;
+        if let Some(proxy) =
+            recovery::network_proxy_env_override(&git_proxy, creds::windows_system_proxy().as_deref())
+        {
+            for key in PROXY_KEYS {
+                env.push((key.to_string(), proxy.clone()));
             }
         }
         env
@@ -4655,6 +4645,16 @@ impl Workspace {
         let mut actions: Vec<CredAction> = Vec::new();
         let mut close = false;
         let mut retry_job: Option<(RetryableOp, String)> = None;
+        let mut system_proxy_pick: Option<String> = None;
+        let banner_system_proxy = if self
+            .cred_recovery
+            .as_ref()
+            .is_some_and(|r| r.kind == recovery::SettingsRecoveryKind::Proxy)
+        {
+            creds::windows_system_proxy()
+        } else {
+            None
+        };
         let mut cred_recovery = self.cred_recovery.take();
         let state = self.cred_ui.as_mut().unwrap();
         let banner_visible = cred_recovery
@@ -4694,12 +4694,33 @@ impl Workspace {
                 .as_ref()
                 .filter(|r| cred_section_for_recovery(r.kind) == state.section)
             {
-                let (retry, dismiss) = draw_cred_recovery_banner(ui, recovery);
-                if retry {
-                    retry_job = Some((recovery.retry.clone(), recovery.retry_label.clone()));
-                }
-                if dismiss {
-                    cred_recovery = None;
+                let proxy_hint = if recovery.kind == recovery::SettingsRecoveryKind::Proxy {
+                    Some(recovery::describe_effective_proxy(
+                        &creds::local_proxy(&root),
+                        &state.proxy_global,
+                        banner_system_proxy.as_deref(),
+                        env_proxy_url().as_deref(),
+                    ))
+                } else {
+                    None
+                };
+                let banner_action = draw_cred_recovery_banner(
+                    ui,
+                    recovery,
+                    proxy_hint.as_deref(),
+                    banner_system_proxy.as_deref(),
+                );
+                match banner_action {
+                    CredBannerAction::None => {}
+                    CredBannerAction::Retry => {
+                        retry_job = Some((recovery.retry.clone(), recovery.retry_label.clone()));
+                    }
+                    CredBannerAction::UseSystemProxy(sys) => {
+                        system_proxy_pick = Some(sys);
+                    }
+                    CredBannerAction::Dismiss => {
+                        cred_recovery = None;
+                    }
                 }
                 ui.add_space(8.0);
             }
@@ -4780,6 +4801,21 @@ impl Workspace {
             self.cred_ui = None;
             self.cred_recovery = None;
             return;
+        }
+        if let Some(sys) = system_proxy_pick {
+            if let Some(r) = cred_recovery.as_ref() {
+                match creds::set_local_proxy(&root, &sys) {
+                    Ok(_) => retry_job = Some((r.retry.clone(), r.retry_label.clone())),
+                    Err(error) => {
+                        self.cred_recovery = cred_recovery;
+                        if let Some(state) = self.cred_ui.as_mut() {
+                            state.error = format!("设置系统代理失败：{error}");
+                            state.note.clear();
+                        }
+                        return;
+                    }
+                }
+            }
         }
         if let Some((op, label)) = retry_job {
             self.cred_ui = None;
@@ -9634,9 +9670,53 @@ fn show_or_unset(value: &str) -> String {
 ///
 /// # 返回值
 /// `(是否点击重试, 是否关闭横幅)`
-fn draw_cred_recovery_banner(ui: &mut Ui, recovery: &CredRecovery) -> (bool, bool) {
-    let mut retry = false;
-    let mut dismiss = false;
+const PROXY_ENV_KEYS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// 读取进程环境中首个非空代理环境变量，用于横幅展示
+///
+/// # 返回值
+/// 环境变量代理地址，未设置时返回 None
+fn env_proxy_url() -> Option<String> {
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+}
+
+/// 恢复横幅按钮动作
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CredBannerAction {
+    None,
+    Retry,
+    Dismiss,
+    UseSystemProxy(String),
+}
+
+/// 绘制仓库设置恢复横幅并返回用户点击动作
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `recovery`：恢复上下文
+/// - `proxy_hint`：网络代理恢复时展示的当前生效代理说明
+/// - `system_proxy`：Windows 系统代理地址，未启用时为 None
+///
+/// # 返回值
+/// 用户本帧点击的横幅动作
+fn draw_cred_recovery_banner(
+    ui: &mut Ui,
+    recovery: &CredRecovery,
+    proxy_hint: Option<&str>,
+    system_proxy: Option<&str>,
+) -> CredBannerAction {
+    let mut action = CredBannerAction::None;
     egui::Frame::NONE
         .fill(theme::bg_card())
         .stroke(Stroke::new(1.0, theme::yellow().gamma_multiply(0.75)))
@@ -9654,7 +9734,7 @@ fn draw_cred_recovery_banner(ui: &mut Ui, recovery: &CredRecovery) -> (bool, boo
                 ui.label(RichText::new(title).size(13.5).strong().color(theme::fg_bright()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(egui::Button::new("关闭提示").min_size(Vec2::new(80.0, 28.0))).clicked() {
-                        dismiss = true;
+                        action = CredBannerAction::Dismiss;
                     }
                 });
             });
@@ -9664,6 +9744,9 @@ fn draw_cred_recovery_banner(ui: &mut Ui, recovery: &CredRecovery) -> (bool, boo
                     .size(12.0)
                     .color(theme::fg_secondary()),
             );
+            if let Some(hint) = proxy_hint {
+                ui.label(RichText::new(hint).size(12.0).color(theme::fg_primary()).strong());
+            }
             for tip in &recovery.tips {
                 ui.label(RichText::new(format!("• {tip}")).size(12.0).color(theme::fg_secondary()));
             }
@@ -9671,16 +9754,23 @@ fn draw_cred_recovery_banner(ui: &mut Ui, recovery: &CredRecovery) -> (bool, boo
             ui.horizontal(|ui| {
                 let text = format!("重试：{}", recovery.retry_label);
                 if ui.add(primary_dialog_button(&text).min_size(Vec2::new(152.0, 30.0))).clicked() {
-                    retry = true;
+                    action = CredBannerAction::Retry;
                 }
-                ui.label(
-                    RichText::new("手动确认后执行；点击会关闭设置窗口并重新运行原操作")
-                        .size(11.5)
-                        .color(theme::fg_muted()),
-                );
+                if let Some(sys) = system_proxy {
+                    let label = format!("用系统代理（{sys}）重试");
+                    if ui.add(secondary_dialog_button(&label).min_size(Vec2::new(230.0, 30.0))).clicked() {
+                        action = CredBannerAction::UseSystemProxy(sys.to_string());
+                    }
+                }
             });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("手动确认后执行；点击会关闭设置窗口并重新运行原操作，「用系统代理重试」会先把该代理写入本仓库")
+                    .size(11.5)
+                    .color(theme::fg_muted()),
+            );
         });
-    (retry, dismiss)
+    action
 }
 
 /// 绘制身份配置页

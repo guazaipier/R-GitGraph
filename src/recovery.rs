@@ -131,7 +131,7 @@ pub fn classify_settings_recovery(
         "connection timed out", "operation timed out", "could not resolve host",
         "could not resolve proxy", "failed to receive handshake", "empty reply from server",
         "network is unreachable", "connection refused", "proxy connect", "ssl_connect",
-        "ssl_error", "server closed abruptly",
+        "ssl_error", "server closed abruptly", "connect tunnel failed",
     ];
     if NETWORK.iter().any(|key| lower.contains(key)) {
         return Some(SettingsRecoveryKind::Proxy);
@@ -180,8 +180,8 @@ pub fn settings_recovery_tips(kind: SettingsRecoveryKind) -> Vec<String> {
             "保存完成后点击上方「重试」按钮，会关闭本窗口并重新执行刚才的操作",
         ],
         SettingsRecoveryKind::Proxy => &[
-            "未单独配置 Git 代理时程序会自动尝试 Windows 系统代理；若代理软件刚换端口或已关闭，请在下方修正或清空代理后保存",
-            "下方代理只写当前仓库（例如 http://127.0.0.1:7890，端口按本机实际修改），保存后点击上方「重试」测试",
+            "若报错含「代理建立隧道返回 502」，说明当前代理能连上但无法转发到目标站点（节点失效、规则拦截或端口指向了专用代理）；未配置 Git 代理时程序优先使用 Windows 系统代理",
+            "可在下方填写本仓库代理保存后点「重试」，或直接点击上方「用系统代理重试」将本仓库代理切换为系统代理",
         ],
         SettingsRecoveryKind::HttpsAuth => &[
             "HTTPS 远程需使用访问令牌（Access Token）而非登录密码；若缓存了旧密码，请在 Windows「凭据管理器 → Windows 凭据」更新对应 git 条目",
@@ -193,6 +193,55 @@ pub fn settings_recovery_tips(kind: SettingsRecoveryKind) -> Vec<String> {
         ],
     };
     lines.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// 判断未配置 Git 代理时是否需要向子进程注入代理环境变量以覆盖继承的终端环境代理
+///
+/// # 参数
+/// - `git_proxy`：git `http.proxy` 或 `https.proxy` 配置值（空表示未配置）
+/// - `system_proxy`：Windows 系统代理地址，未启用时传 None
+///
+/// # 返回值
+/// 需要注入的代理地址；git 已自行配置代理或无系统代理时返回 None
+pub fn network_proxy_env_override(git_proxy: &str, system_proxy: Option<&str>) -> Option<String> {
+    if !git_proxy.trim().is_empty() {
+        return None;
+    }
+    system_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 生成网络代理恢复横幅中展示的当前生效代理说明
+///
+/// # 参数
+/// - `local`：本仓库 `--local` 代理配置
+/// - `global`：全局代理配置
+/// - `system`：Windows 系统代理
+/// - `env`：进程继承的环境变量代理
+///
+/// # 返回值
+/// 一行中文代理来源与地址说明
+pub fn describe_effective_proxy(
+    local: &str,
+    global: &str,
+    system: Option<&str>,
+    env: Option<&str>,
+) -> String {
+    if !local.trim().is_empty() {
+        return format!("本次将使用代理 {}（来自本仓库 http.proxy / https.proxy）", local.trim());
+    }
+    if !global.trim().is_empty() {
+        return format!("本次将使用代理 {}（来自全局 http.proxy）", global.trim());
+    }
+    if let Some(sys) = system.filter(|s| !s.trim().is_empty()) {
+        return format!("本次将使用代理 {}（Windows 系统代理，优先于终端环境变量）", sys);
+    }
+    if let Some(value) = env.filter(|s| !s.trim().is_empty()) {
+        return format!("本次将使用代理 {}（来自环境变量）", value);
+    }
+    "当前未检测到可用代理，将尝试直接连接".to_string()
 }
 
 /// 判断 stderr 是否为拉取当前分支缺少上游跟踪信息
@@ -341,6 +390,26 @@ mod tests {
         assert!(is_pull_upstream_error("fatal: Please specify which branch you want to merge with."));
         assert!(!is_pull_upstream_error("fatal: unable to access 'https://example.com': timed out"));
         assert_eq!(tracking_branch_from_error("error: nothing"), None);
+    }
+
+    /// 验证代理环境变量覆盖优先级与生效代理说明文案
+    #[test]
+    fn proxy_env_override_and_description_respect_git_then_system() {
+        assert_eq!(network_proxy_env_override("http://127.0.0.1:1", Some("http://127.0.0.1:2")), None);
+        assert_eq!(network_proxy_env_override("", Some("http://127.0.0.1:2")), Some("http://127.0.0.1:2".to_string()));
+        assert_eq!(network_proxy_env_override("", None), None);
+
+        assert!(describe_effective_proxy("http://a:1", "http://b:2", Some("http://c:3"), Some("http://d:4")).contains("本仓库"));
+        assert!(describe_effective_proxy("", "http://b:2", Some("http://c:3"), None).contains("全局"));
+        assert!(describe_effective_proxy("", "", Some("http://c:3"), Some("http://d:4")).contains("系统代理"));
+        assert!(describe_effective_proxy("", "", None, Some("http://d:4")).contains("环境变量"));
+        assert!(describe_effective_proxy("", "", None, None).contains("直接连接"));
+
+        let stderr = "fatal: unable to access 'https://example.com/': CONNECT tunnel failed, response 502";
+        assert_eq!(
+            classify_settings_recovery(FailureOp::Pull, stderr, "https://example.com/r.git"),
+            Some(SettingsRecoveryKind::Proxy)
+        );
     }
 
     /// 验证默认远程分支优先本地同名，缺失时回退到远程默认分支

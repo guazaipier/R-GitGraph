@@ -105,6 +105,7 @@ pub fn advice_for(stderr: &str) -> Option<&'static str> {
         "could not resolve proxy", "failed to receive handshake", "empty reply from server",
         "network is unreachable", "connection refused", "proxy connect", "ssl_connect",
         "ssl_error", "schannel: server closed abruptly", "server closed abruptly",
+        "connect tunnel failed",
     ];
     if NETWORK.iter().any(|n| lower.contains(n)) {
         return Some("网络连接不畅。若直连远程服务器不稳定，可在工具栏右侧「仓库设置 → 网络代理」填写本机代理（如 http://127.0.0.1:7890），也可把远程地址转为 SSH 后重试");
@@ -326,6 +327,18 @@ fn match_worktree(core: &str) -> Option<String> {
 /// 命中规则时返回中文文本
 fn match_remote(core: &str) -> Option<String> {
     let c = core.strip_suffix('.').unwrap_or(core);
+    let detail = c.rsplit_once("': ").map(|(_, tail)| tail).unwrap_or(c);
+    if let Some(rest) = detail.strip_prefix("CONNECT tunnel failed") {
+        let code = rest
+            .trim()
+            .trim_start_matches(',')
+            .trim()
+            .strip_prefix("response ")
+            .unwrap_or("未知状态码");
+        return Some(format!(
+            "通过代理连接目标站点失败（代理建立隧道返回 {code}）：当前代理无法转发到该服务器或拦截了该站点，请检查代理软件的节点与规则，或在「仓库设置 → 网络代理」改用系统代理"
+        ));
+    }
     if let Some(url) = c.strip_prefix("Authentication failed for ") {
         return Some(format!("认证失败：用户名、密码或访问令牌无效（{url}）"));
     }
@@ -763,6 +776,20 @@ mod tests {
         assert!(zh.contains("请先点击「拉取」"), "{zh}");
         assert!(!zh.contains("hint:"), "{zh}");
         assert!(advice_for(raw).unwrap().contains("请先点「拉取」"));
+    }
+
+    /// 验证代理隧道 502 报错翻译为中文且摘要与建议不含英文原文
+    #[test]
+    fn proxy_connect_tunnel_failure_translates_to_chinese() {
+        let raw = "fatal: unable to access 'https://github.com/guazaipier/monitor.git/': CONNECT tunnel failed, response 502";
+        let zh = translate_output(raw);
+        assert!(zh.contains("通过代理连接目标站点失败"), "{zh}");
+        assert!(zh.contains("502"), "{zh}");
+        assert!(!zh.contains("CONNECT tunnel"), "{zh}");
+        assert!(advice_for(raw).is_some());
+        let summary = summarize_error(raw);
+        assert!(summary.contains("代理"), "{summary}");
+        assert!(!summary.contains("CONNECT tunnel"), "{summary}");
     }
 
     /// 验证网络与认证建议文本指向新菜单名且无关文本不返回建议
