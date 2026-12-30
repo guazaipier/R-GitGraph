@@ -1115,6 +1115,8 @@ enum BarAction {
     NewTagAtHead,
     /// 打开关于弹窗
     OpenCredentials,
+    /// 打开集中式分支管理窗口
+    OpenBranchManager,
     ShowAbout,
     /// 退出整个程序
     Quit,
@@ -1130,6 +1132,7 @@ enum SideAction {
     PushCurrent,
     UpstreamSettings,
     CompareRemoteWithCurrent(String),
+    OpenBranchManager,
     DeleteBranch(String),
     DeleteTag(String),
     DeleteRemoteBranch(String),
@@ -1404,6 +1407,25 @@ enum PullFromAction {
     Run,
     FetchOnly,
     AddRemote,
+}
+
+/// 分支管理窗口的缓存状态
+struct BranchMgrState {
+    /// 本地分支及其上游配置快照，仓库重载后刷新
+    tracks: Vec<creds::BranchTrack>,
+    /// 远程分支筛选的远程名，空字符串表示全部远程
+    filter_remote: String,
+}
+
+/// 分支管理窗口内用户触发的动作
+enum BranchMgrAction {
+    FetchAll,
+    SwitchLocal(String),
+    CheckoutRemoteOrSwitch(String),
+    PullUpstream,
+    /// 转交给侧栏动作处理的按钮（会关闭分支管理窗口避免弹窗叠放）
+    ViaSide(SideAction),
+    PullFrom { remote: String, branch: String },
 }
 
 /// 无上游拉取处理窗口中触发的动作
@@ -1793,6 +1815,7 @@ struct Workspace {
     remote_prompt: Option<RemotePrompt>,
     upstream_pull: Option<UpstreamPullPrompt>,
     pull_from: Option<PullFromPrompt>,
+    branch_mgr: Option<BranchMgrState>,
     reload_counter: u64,
     commit_message: String,
     amend: bool,
@@ -2033,6 +2056,7 @@ impl Workspace {
             remote_prompt: None,
             upstream_pull: None,
             pull_from: None,
+            branch_mgr: None,
             reload_counter: 0,
             commit_message: String::new(),
             amend: false,
@@ -2507,6 +2531,15 @@ impl Workspace {
         }
         self.refresh_details();
         self.refresh_file_tree();
+        self.refresh_branch_mgr_tracks();
+    }
+
+    /// 分支管理窗口打开时刷新其本地分支上游快照
+    fn refresh_branch_mgr_tracks(&mut self) {
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        if let Some(state) = &mut self.branch_mgr {
+            state.tracks = creds::list_branch_tracking(&root);
+        }
     }
 
     /// 从 git 索引与未跟踪列表重新加载文件树路径，自动忽略 .gitignore 排除的目录
@@ -3047,6 +3080,7 @@ impl Workspace {
                 self.start_op(Op::FetchRemote(name.clone()), &format!("获取远程 {name}"), ctx);
             }
             BarAction::PullFromBranchPrompt => self.open_pull_from_prompt(None, false),
+            BarAction::OpenBranchManager => self.open_branch_manager(),
             BarAction::Pull => self.start_op(Op::Pull { rebase: false }, "拉取", ctx),
             BarAction::PullRebase => {
                 self.start_op(Op::Pull { rebase: true }, "拉取（rebase）", ctx)
@@ -3230,6 +3264,7 @@ impl Workspace {
                     state.section = CredSection::Branches;
                 }
             }
+            SideAction::OpenBranchManager => self.open_branch_manager(),
             SideAction::CompareRemoteWithCurrent(remote_hash) => {
                 if let Some(head) = self.session.as_ref().and_then(|s| s.head_commit.clone()) {
                     self.start_compare(remote_hash, head);
@@ -4592,6 +4627,89 @@ impl Workspace {
         });
     }
 
+    /// 打开集中式分支管理窗口并加载本地分支上游快照
+    fn open_branch_manager(&mut self) {
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        let tracks = creds::list_branch_tracking(&root);
+        self.branch_mgr = Some(BranchMgrState {
+            tracks,
+            filter_remote: String::new(),
+        });
+    }
+
+    /// 绘制分支管理窗口并在弹窗间安全分发动作
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_branch_manager(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.branch_mgr.take() else { return };
+        let Some(session) = &self.session else { return };
+        let idle = self.busy.is_none();
+        let mut close = false;
+        let mut action: Option<BranchMgrAction> = None;
+        let resp = egui::Modal::new(Id::new("ggs_branch_manager")).show(ctx, |ui| {
+            ui.set_width(840.0);
+            ui.set_max_width(840.0);
+            draw_branch_mgr_header(ui, session, idle, &mut state, &mut action, &mut close);
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ScrollArea::vertical()
+                .id_salt("branch_mgr_scroll")
+                .max_height(540.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    draw_branch_mgr_local_section(ui, &state.tracks, idle, &mut action);
+                    ui.add_space(12.0);
+                    let rows = filter_remote_branches_by_remote(
+                        &session.remote_branches,
+                        &session.remotes,
+                        &state.filter_remote,
+                    );
+                    draw_branch_mgr_remote_section(ui, &rows, session, idle, &mut action);
+                });
+        });
+        if close || resp.should_close() {
+            return;
+        }
+        if let Some(action) = action {
+            self.apply_branch_mgr_action(state, action, ctx);
+        } else {
+            self.branch_mgr = Some(state);
+        }
+    }
+
+    /// 执行分支管理窗口中的按钮动作，避免多个模态窗口叠放
+    ///
+    /// # 参数
+    /// - `state`：窗口当前缓存状态
+    /// - `action`：用户触发的动作
+    /// - `ctx`：egui 上下文
+    fn apply_branch_mgr_action(&mut self, state: BranchMgrState, action: BranchMgrAction, ctx: &egui::Context) {
+        match action {
+            BranchMgrAction::FetchAll => {
+                self.branch_mgr = Some(state);
+                self.start_op(Op::Fetch, "获取全部远程分支", ctx);
+            }
+            BranchMgrAction::SwitchLocal(name) => {
+                self.branch_mgr = Some(state);
+                self.start_op(Op::CheckoutBranch(name), "检出分支", ctx);
+            }
+            BranchMgrAction::CheckoutRemoteOrSwitch(full_name) => {
+                self.branch_mgr = Some(state);
+                self.checkout_remote_or_switch(&full_name, ctx);
+            }
+            BranchMgrAction::PullUpstream => {
+                self.branch_mgr = Some(state);
+                self.start_op(Op::Pull { rebase: false }, "拉取", ctx);
+            }
+            BranchMgrAction::ViaSide(side) => self.apply_sidebar_action(side, ctx),
+            BranchMgrAction::PullFrom { remote, branch } => {
+                self.open_pull_from_prompt(Some((remote.as_str(), branch.as_str())), false);
+            }
+        }
+    }
+
     /// 打开从指定远程分支拉取到当前分支的选择窗口
     ///
     /// # 参数
@@ -5589,6 +5707,10 @@ impl Workspace {
                 }
                 if ui.add_enabled(idle, egui::Button::new("新建标签…")).clicked() {
                     *action = Some(BarAction::NewTagAtHead);
+                    ui.close();
+                }
+                if ui.button("管理所有分支…").clicked() {
+                    *action = Some(BarAction::OpenBranchManager);
                     ui.close();
                 }
             });
@@ -7958,6 +8080,7 @@ impl Workspace {
         self.show_modal(&ctx);
         self.show_conflict_editor(&ctx);
         self.show_credentials(&ctx);
+        self.show_branch_manager(&ctx);
         self.show_remote_prompt(&ctx);
         self.show_upstream_pull_prompt(&ctx);
         self.show_pull_from_prompt(&ctx);
@@ -10724,6 +10847,234 @@ fn upstream_prompt_buttons(
     });
 }
 
+/// 按所选远程名过滤远程分支列表
+///
+/// # 参数
+/// - `remote_branches`：（完整远程分支名, 顶端哈希）列表
+/// - `remotes`：仓库配置的远程名列表
+/// - `filter`：选中的远程名，空字符串表示不过滤
+///
+/// # 返回值
+/// 符合远程筛选条件的远程分支列表
+fn filter_remote_branches_by_remote(
+    remote_branches: &[(String, String)],
+    remotes: &[String],
+    filter: &str,
+) -> Vec<(String, String)> {
+    if filter.is_empty() {
+        return remote_branches.to_vec();
+    }
+    remote_branches
+        .iter()
+        .filter(|(name, _)| split_remote_branch(name, remotes).0 == filter)
+        .cloned()
+        .collect()
+}
+
+/// 绘制分支管理窗口顶部标题、获取按钮与远程筛选行
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `session`：当前仓库会话
+/// - `idle`：当前没有后台任务在运行
+/// - `state`：窗口筛选与缓存状态
+/// - `action`：收集分支管理动作
+/// - `close`：收集关闭标记
+fn draw_branch_mgr_header(
+    ui: &mut Ui,
+    session: &RepoSession,
+    idle: bool,
+    state: &mut BranchMgrState,
+    action: &mut Option<BranchMgrAction>,
+    close: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("分支管理").size(16.5).strong().color(theme::fg_bright()));
+        ui.add_space(4.0);
+        ui.label(RichText::new(session.root.display().to_string()).size(12.0).color(theme::fg_muted()));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("关闭").clicked() {
+                *close = true;
+            }
+        });
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if ui.add_enabled(idle, egui::Button::new("获取全部远程分支")).clicked() {
+            *action = Some(BranchMgrAction::FetchAll);
+        }
+        let filter_text = if state.filter_remote.is_empty() {
+            "全部远程".to_string()
+        } else {
+            state.filter_remote.clone()
+        };
+        egui::ComboBox::from_id_salt("branch_mgr_remote_filter")
+            .selected_text(filter_text)
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.filter_remote, String::new(), "全部远程");
+                for remote in &session.remotes {
+                    ui.selectable_value(&mut state.filter_remote, remote.clone(), remote);
+                }
+            });
+        if ui.button("+ 新建本地分支").clicked() {
+            let at = session.head_commit.clone().unwrap_or_default();
+            *action = Some(BranchMgrAction::ViaSide(SideAction::NewBranchAt(at)));
+        }
+        ui.label(
+            RichText::new("管理窗口只执行你点击的操作，不会自动合并或覆盖其他分支")
+                .size(11.5)
+                .color(theme::fg_muted()),
+        );
+    });
+}
+
+/// 绘制本地分支管理区块
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `tracks`：本地分支及其上游快照
+/// - `idle`：当前没有后台任务在运行
+/// - `action`：收集分支管理动作
+fn draw_branch_mgr_local_section(
+    ui: &mut Ui,
+    tracks: &[creds::BranchTrack],
+    idle: bool,
+    action: &mut Option<BranchMgrAction>,
+) {
+    ui.label(RichText::new(format!("本地分支（{}）", tracks.len())).size(13.0).strong().color(theme::fg_bright()));
+    ui.add_space(4.0);
+    egui::Grid::new("branch_mgr_local_grid")
+        .num_columns(3)
+        .spacing(Vec2::new(16.0, 6.0))
+        .show(ui, |ui| {
+            for label in ["分支名", "上游分支", "操作"] {
+                ui.label(RichText::new(label).size(11.5).color(theme::fg_muted()));
+            }
+            ui.end_row();
+            for track in tracks {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        if track.is_head {
+                            RichText::new(&track.name).strong().color(theme::accent())
+                        } else {
+                            RichText::new(&track.name).color(theme::fg_primary())
+                        },
+                    );
+                    if track.is_head {
+                        ui.label(RichText::new("HEAD").size(11.0).color(theme::fg_muted()));
+                    }
+                });
+                if track.upstream.is_empty() {
+                    ui.label(RichText::new("未设置").size(12.0).color(theme::fg_muted()));
+                } else {
+                    ui.label(RichText::new(&track.upstream).size(12.0).color(theme::fg_secondary()));
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if ui.add_enabled(!track.is_head && idle, egui::Button::new("切换")).clicked() {
+                        *action = Some(BranchMgrAction::SwitchLocal(track.name.clone()));
+                    }
+                    if ui
+                        .add_enabled(track.is_head && track.has_upstream() && idle, egui::Button::new("拉取"))
+                        .clicked()
+                    {
+                        *action = Some(BranchMgrAction::PullUpstream);
+                    }
+                    if ui.add_enabled(track.is_head && idle, egui::Button::new("推送")).clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::PushCurrent));
+                    }
+                    if ui.button("上游设置").clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::UpstreamSettings));
+                    }
+                    if ui.button("重命名").clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::RenameBranch(track.name.clone())));
+                    }
+                    if ui.add_enabled(!track.is_head && idle, egui::Button::new("删除")).clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::DeleteBranch(track.name.clone())));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+}
+
+/// 绘制远程分支管理区块
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `rows`：已按远程筛选的（完整远程分支名, 顶端哈希）列表
+/// - `session`：当前仓库会话
+/// - `idle`：当前没有后台任务在运行
+/// - `action`：收集分支管理动作
+fn draw_branch_mgr_remote_section(
+    ui: &mut Ui,
+    rows: &[(String, String)],
+    session: &RepoSession,
+    idle: bool,
+    action: &mut Option<BranchMgrAction>,
+) {
+    ui.label(RichText::new(format!("远程分支（{}）", rows.len())).size(13.0).strong().color(theme::fg_bright()));
+    ui.label(
+        RichText::new("显示完整「远程名/分支名」快照；拉取到当前分支前会先弹出方向确认窗口")
+            .size(11.5)
+            .color(theme::fg_muted()),
+    );
+    ui.add_space(4.0);
+    if rows.is_empty() {
+        ui.label(RichText::new("没有匹配的远程分支，可点击上方「获取全部远程分支」刷新").size(12.0).color(theme::fg_muted()));
+        return;
+    }
+    egui::Grid::new("branch_mgr_remote_grid")
+        .num_columns(3)
+        .spacing(Vec2::new(16.0, 6.0))
+        .show(ui, |ui| {
+            for label in ["远程分支", "对应本地分支", "操作"] {
+                ui.label(RichText::new(label).size(11.5).color(theme::fg_muted()));
+            }
+            ui.end_row();
+            for (name, hash) in rows {
+                let local_name = repo::local_name_of_remote(name, &session.remotes);
+                let has_local = session.branches.iter().any(|b| b == &local_name);
+                let is_local_head = session.branch_head.as_deref() == Some(local_name.as_str());
+                let (remote, short) = split_remote_branch(name, &session.remotes);
+                ui.label(RichText::new(name).color(theme::purple()));
+                if has_local {
+                    ui.label(RichText::new(format!("本地分支 {local_name}")).size(12.0).color(theme::fg_secondary()));
+                } else {
+                    ui.label(RichText::new("未检出为本地分支").size(12.0).color(theme::fg_muted()));
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if has_local {
+                        if ui.add_enabled(!is_local_head && idle, egui::Button::new("切换本地")).clicked() {
+                            *action = Some(BranchMgrAction::SwitchLocal(local_name.clone()));
+                        }
+                    } else if ui.add_enabled(idle, egui::Button::new("检出本地")).clicked() {
+                        *action = Some(BranchMgrAction::CheckoutRemoteOrSwitch(name.clone()));
+                    }
+                    if ui
+                        .add_enabled(idle && session.branch_head.is_some(), egui::Button::new("拉取到当前…"))
+                        .clicked()
+                    {
+                        *action = Some(BranchMgrAction::PullFrom {
+                            remote: remote.clone(),
+                            branch: short.clone(),
+                        });
+                    }
+                    if ui.button("新建分支").clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::NewBranchAt(hash.clone())));
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("删除远程")).clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::DeleteRemoteBranch(name.clone())));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+}
+
 /// 生成远程分支列表行的悬停说明
 ///
 /// # 参数
@@ -10757,6 +11108,10 @@ fn draw_local_branch_menu(
     action: &mut Option<SideAction>,
 ) {
     ui.set_min_width(230.0);
+    if ui.button("打开分支管理…").clicked() {
+        *action = Some(SideAction::OpenBranchManager); ui.close();
+    }
+    ui.separator();
     if is_head {
         if ui
             .add_enabled(has_upstream, egui::Button::new("拉取上游更新"))
@@ -10826,6 +11181,10 @@ fn draw_remote_branch_menu(
     action: &mut Option<SideAction>,
 ) {
     ui.set_min_width(240.0);
+    if ui.button("打开分支管理…").clicked() {
+        *action = Some(SideAction::OpenBranchManager); ui.close();
+    }
+    ui.separator();
     let local_name = repo::local_name_of_remote(name, &session.remotes);
     let has_local = session.branches.iter().any(|b| b == &local_name);
     let is_local_head = session.branch_head.as_deref() == Some(local_name.as_str());
@@ -15487,6 +15846,38 @@ mod tests {
 
         workspace.apply_bar_action(BarAction::ToggleCmdLog, &ctx);
         assert!(!workspace.show_cmd_log);
+    }
+
+    /// 验证分支管理窗口的远程筛选与本地分支快照加载
+    #[test]
+    fn branch_mgr_remote_filter_and_tracks_load() {
+        let remotes = vec!["origin".to_string(), "web".to_string()];
+        let rows = vec![
+            ("origin/main".to_string(), "a".to_string()),
+            ("origin/sub/topic".to_string(), "b".to_string()),
+            ("web/main".to_string(), "c".to_string()),
+        ];
+        assert_eq!(filter_remote_branches_by_remote(&rows, &remotes, "").len(), 3);
+        let origin_rows = filter_remote_branches_by_remote(&rows, &remotes, "origin");
+        assert_eq!(origin_rows.len(), 2);
+        assert!(origin_rows.iter().all(|(n, _)| n.starts_with("origin/")));
+        let web_rows = filter_remote_branches_by_remote(&rows, &remotes, "web");
+        assert_eq!(web_rows.len(), 1);
+        assert_eq!(web_rows[0].0, "web/main");
+
+        let dir = test_repo("branch_mgr_tracks");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "-b", "web"]).unwrap();
+        let session = RepoSession::open(&dir).unwrap();
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+        workspace.open_branch_manager();
+        let tracks = workspace.branch_mgr.as_ref().map(|m| m.tracks.clone()).unwrap_or_default();
+        assert!(tracks.iter().any(|t| t.name == "web" && t.is_head));
+        assert!(tracks.iter().all(|t| !t.name.starts_with("heads/")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 验证远程分支检出按本地同名分支存在与否区分切换、新建与已在当前分支
