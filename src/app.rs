@@ -6074,109 +6074,101 @@ impl Workspace {
                     .as_ref()
                     .map(|job| format!("{}…", job.label))
             });
-        egui::Frame::NONE
-            .fill(theme::bg_root())
-            .inner_margin(Margin::same(48))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    ui.add_space(40.0);
-                    ui.label(
-                        RichText::new("Git Graph Studio")
-                            .size(30.0)
-                            .strong()
-                            .color(theme::fg_bright()),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("轻量级 Git 桌面客户端 · 分支图移植自 VS Code Git Graph")
-                            .size(13.0)
-                            .color(theme::fg_secondary()),
-                    );
-                    ui.add_space(22.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("打开仓库…").size(14.0).color(Color32::WHITE),
-                            )
-                            .fill(theme::accent_soft())
-                            .min_size(Vec2::new(170.0, 36.0)),
-                        )
-                        .clicked()
-                    {
-                        open = true;
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("克隆仓库…").size(12.5).color(theme::fg_primary()),
-                                )
-                                .fill(theme::bg_card())
-                                .stroke(Stroke::new(1.0, theme::border()))
-                                .min_size(Vec2::new(150.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            clone = true;
+        let available = ui.available_rect_before_wrap();
+        let col_rect = welcome_column_rect(available);
+        let col_w = col_rect.width();
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(col_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Git Graph Studio")
+                        .size(28.0)
+                        .strong()
+                        .color(theme::fg_bright()),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("打开或克隆一个 Git 仓库开始工作")
+                        .size(13.0)
+                        .color(theme::fg_secondary()),
+                );
+                ui.add_space(26.0);
+                let (row_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(col_w, 84.0), Sense::hover());
+                let gap = 16.0;
+                let card_w = ((row_rect.width() - gap * 2.0) / 3.0).floor();
+                let cards = [
+                    ("打开仓库", "选择本地目录（Ctrl+O）", true),
+                    ("克隆仓库", "从远程地址克隆", false),
+                    ("新建仓库", "初始化本地空仓库", false),
+                ];
+                for (index, (title, subtitle, primary)) in cards.iter().enumerate() {
+                    let x0 = row_rect.left() + (card_w + gap) * index as f32;
+                    let card_rect =
+                        Rect::from_min_size(Pos2::new(x0, row_rect.top()), Vec2::new(card_w, 84.0));
+                    if paint_welcome_action_card(ui, index, card_rect, title, subtitle, *primary) {
+                        match index {
+                            0 => open = true,
+                            1 => clone = true,
+                            _ => init = true,
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("初始化新仓库…")
-                                        .size(12.5)
-                                        .color(theme::fg_primary()),
-                                )
-                                .fill(theme::bg_card())
-                                .stroke(Stroke::new(1.0, theme::border()))
-                                .min_size(Vec2::new(150.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            init = true;
-                        }
-                    });
-                    if let Some(text) = &busy {
-                        ui.add_space(8.0);
-                        ui.horizontal_centered(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new(text).size(12.0).color(theme::accent()));
-                        });
-                    }
-                });
-                if !recent.is_empty() {
-                    ui.add_space(26.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("最近打开")
-                                .size(12.0)
-                                .strong()
-                                .color(theme::fg_secondary()),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    for path in &recent {
-                        let clicked = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(path)
-                                        .size(12.5)
-                                        .font(FontId::new(12.5, FontFamily::Monospace)),
-                                )
-                                .fill(theme::bg_card())
-                                .stroke(Stroke::new(1.0, theme::border()))
-                                .min_size(Vec2::new(460.0, 30.0)),
-                            )
-                            .clicked();
-                        if clicked {
-                            picked = Some(path.clone());
-                        }
-                        ui.add_space(4.0);
                     }
                 }
-            });
+                ui.add_space(12.0);
+                let (busy_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(col_w, 20.0), Sense::hover());
+                if let Some(text) = &busy {
+                    let mut strip = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(busy_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    strip.spacing_mut().item_spacing.x = 6.0;
+                    strip.spinner();
+                    strip.label(RichText::new(text).size(12.0).color(theme::accent()));
+                }
+                ui.add_space(22.0);
+                ui.label(
+                    RichText::new("最近打开")
+                        .size(12.5)
+                        .strong()
+                        .color(theme::fg_secondary()),
+                );
+                ui.add_space(10.0);
+                let items: Vec<&String> = recent.iter().take(5).collect();
+                if items.is_empty() {
+                    let (empty_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(col_w, 44.0), Sense::hover());
+                    ui.painter().rect(
+                        empty_rect,
+                        CornerRadius::same(6),
+                        theme::bg_card(),
+                        Stroke::new(1.0, theme::border_soft()),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        Pos2::new(empty_rect.left() + 14.0, empty_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "暂无最近打开记录",
+                        FontId::new(12.0, FontFamily::Proportional),
+                        theme::fg_muted(),
+                    );
+                } else {
+                    for (index, path) in items.iter().enumerate() {
+                        if index > 0 {
+                            ui.add_space(6.0);
+                        }
+                        if paint_welcome_recent_item(ui, index, path, col_w) {
+                            picked = Some((*path).clone());
+                        }
+                    }
+                }
+            },
+        );
         if open {
             self.open_repo_dialog(ctx);
         }
@@ -7119,28 +7111,30 @@ impl Workspace {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
-        egui::Panel::top(Id::new("ggs_toolbar"))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::bg_panel_alt())
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .stroke(Stroke::new(1.0, theme::border_soft())),
-            )
-            .show(ui, |ui| self.toolbar(ui, &ctx));
+        if self.session.is_some() {
+            egui::Panel::top(Id::new("ggs_toolbar"))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::bg_panel_alt())
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .stroke(Stroke::new(1.0, theme::border_soft())),
+                )
+                .show(ui, |ui| self.toolbar(ui, &ctx));
 
-        if self.session.is_some() && (self.compare_base.is_some() || self.compare.is_some()) {
-            egui::Panel::top(Id::new("ggs_compare_bar")).show(ui, |ui| {
-                self.compare_bar(ui, &ctx);
-            });
+            if self.compare_base.is_some() || self.compare.is_some() {
+                egui::Panel::top(Id::new("ggs_compare_bar")).show(ui, |ui| {
+                    self.compare_bar(ui, &ctx);
+                });
+            }
+
+            egui::Panel::bottom(Id::new("ggs_status_bar"))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::bg_root())
+                        .inner_margin(Margin::symmetric(8, 4)),
+                )
+                .show(ui, |ui| self.status_bar(ui));
         }
-
-        egui::Panel::bottom(Id::new("ggs_status_bar"))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::bg_root())
-                    .inner_margin(Margin::symmetric(8, 4)),
-            )
-            .show(ui, |ui| self.status_bar(ui));
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::bg_root()))
@@ -8355,6 +8349,7 @@ impl GitGraphApp {
                         let name = workspace.tab_title();
                         let tooltip = workspace.tab_tooltip();
                         let busy = workspace.busy.is_some() || workspace.opening.is_some();
+                        let show_dot = workspace.session.is_some() || workspace.opening.is_some();
                         let show_close = workspace.session.is_some()
                             || workspace.opening.is_some()
                             || self.workspaces.len() > 1;
@@ -8365,6 +8360,7 @@ impl GitGraphApp {
                             index == active,
                             busy,
                             show_close,
+                            show_dot,
                         );
                         if close {
                             action = Some(RepoTabAction::Close(index));
@@ -8474,6 +8470,203 @@ fn push_tab_menu_item(
     }
 }
 
+/// 计算欢迎页居中定宽栏区域，整体略偏上放置且不被窗口边缘裁切
+///
+/// # 参数
+/// - `area`：欢迎页可分配区域
+///
+/// # 返回值
+/// 宽 560px（窄窗口自动收窄）且左右居中的内容栏矩形
+fn welcome_column_rect(area: Rect) -> Rect {
+    let w = 560.0_f32.min((area.width() - 32.0).max(240.0));
+    let x0 = area.left() + ((area.width() - w) * 0.5).max(16.0);
+    let h = (area.height() - 24.0).max(0.0);
+    let content_h = h.min(548.0);
+    let mut y0 = area.top() + ((area.height() - content_h) * 0.46).max(16.0);
+    if y0 + content_h > area.bottom() - 12.0 {
+        y0 = (area.bottom() - 12.0 - content_h).max(area.top() + 8.0);
+    }
+    Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(w, h))
+}
+
+/// 取最近仓库路径中的仓库名用于列表首行
+///
+/// # 参数
+/// - `path`：仓库路径字符串
+///
+/// # 返回值
+/// 末级目录名，无法解析时返回原路径
+fn recent_item_title(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    Path::new(trimmed)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// 取最近仓库路径中的上级目录用于列表次行
+///
+/// # 参数
+/// - `path`：仓库路径字符串
+///
+/// # 返回值
+/// 上级目录路径，无法解析时返回原路径
+fn recent_item_parent(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    Path::new(trimmed)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// 绘制欢迎页开始区的单张操作卡片
+///
+/// # 参数
+/// - `ui`：卡片所在界面
+/// - `index`：卡片序号用于交互标识
+/// - `rect`：卡片外接矩形
+/// - `title`：主标题
+/// - `subtitle`：副标题
+/// - `primary`：是否主操作强调色卡片
+///
+/// # 返回值
+/// 卡片被点击时返回 true
+fn paint_welcome_action_card(
+    ui: &mut Ui,
+    index: usize,
+    rect: Rect,
+    title: &str,
+    subtitle: &str,
+    primary: bool,
+) -> bool {
+    let response = ui
+        .interact(rect, ui.id().with(("welcome_card", index)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let (fill, stroke, title_color, sub_color) = if primary {
+        (
+            theme::accent_soft(),
+            if hovered { theme::accent() } else { theme::accent_soft() },
+            Color32::WHITE,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+        )
+    } else {
+        (
+            if hovered { theme::bg_hover() } else { theme::bg_card() },
+            if hovered { theme::accent() } else { theme::border() },
+            theme::fg_bright(),
+            theme::fg_muted(),
+        )
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let title_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 18.0),
+        Pos2::new(rect.right() - 10.0, rect.top() + 42.0),
+    );
+    paint_label_in_rect(
+        ui,
+        title_rect,
+        RichText::new(title).size(15.0).strong().color(title_color),
+    );
+    let sub_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 47.0),
+        Pos2::new(rect.right() - 10.0, rect.top() + 70.0),
+    );
+    paint_label_in_rect(
+        ui,
+        sub_rect,
+        RichText::new(subtitle).size(11.5).color(sub_color),
+    );
+    response.clicked()
+}
+
+/// 在指定矩形内左对齐垂直居中绘制单行截断文字，不推进父界面光标
+///
+/// # 参数
+/// - `ui`：父界面
+/// - `rect`：文字外接矩形
+/// - `text`：富文本内容
+fn paint_label_in_rect(ui: &mut Ui, rect: Rect, text: RichText) {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.spacing_mut().item_spacing = Vec2::ZERO;
+    child.add(egui::Label::new(text).truncate());
+}
+
+/// 绘制欢迎页最近打开列表的单行卡片
+///
+/// # 参数
+/// - `ui`：列表项所在界面
+/// - `index`：列表项序号用于交互标识
+/// - `path`：仓库完整路径
+/// - `width`：行宽
+///
+/// # 返回值
+/// 该行被点击时返回 true
+fn paint_welcome_recent_item(ui: &mut Ui, index: usize, path: &str, width: f32) -> bool {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::hover());
+    let response = ui
+        .interact(rect, ui.id().with(("welcome_recent", index)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        if hovered { theme::bg_hover() } else { theme::bg_card() },
+        Stroke::new(
+            1.0,
+            if hovered { theme::accent() } else { theme::border_soft() },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if hovered {
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 2.0, rect.top() + 10.0),
+                Vec2::new(3.0, rect.height() - 20.0),
+            ),
+            CornerRadius::same(2),
+            theme::accent(),
+        );
+    }
+    let title_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 5.0),
+        Pos2::new(rect.right() - 12.0, rect.top() + 28.0),
+    );
+    paint_label_in_rect(
+        ui,
+        title_rect,
+        RichText::new(recent_item_title(path))
+            .size(13.5)
+            .strong()
+            .color(theme::fg_bright()),
+    );
+    let sub_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 27.0),
+        Pos2::new(rect.right() - 12.0, rect.top() + 47.0),
+    );
+    paint_label_in_rect(
+        ui,
+        sub_rect,
+        RichText::new(recent_item_parent(path))
+            .size(11.0)
+            .color(theme::fg_muted()),
+    );
+    let response = response.on_hover_text(path);
+    response.clicked()
+}
+
 /// 绘制仓库标签的背景、状态圆点与名称
 ///
 /// # 参数
@@ -8483,6 +8676,7 @@ fn push_tab_menu_item(
 /// - `active`：是否当前激活标签
 /// - `hovered`：是否悬停
 /// - `busy`：是否有后台任务在执行
+/// - `show_dot`：是否显示状态圆点，欢迎页空标签传 false
 fn paint_repo_tab_body(
     painter: &egui::Painter,
     rect: Rect,
@@ -8490,6 +8684,7 @@ fn paint_repo_tab_body(
     active: bool,
     hovered: bool,
     busy: bool,
+    show_dot: bool,
 ) {
     const PAD_X: f32 = 8.0;
     const DOT_AREA: f32 = 10.0;
@@ -8507,18 +8702,20 @@ fn paint_repo_tab_body(
     } else if hovered {
         painter.rect_filled(rect, CornerRadius::same(5), theme::bg_hover());
     }
-    let dot_colour = if active {
-        theme::accent()
-    } else if busy {
-        theme::yellow()
-    } else {
-        theme::fg_muted()
-    };
-    painter.circle_filled(
-        Pos2::new(rect.left() + PAD_X + 3.0, rect.center().y),
-        3.0,
-        dot_colour,
-    );
+    if show_dot {
+        let dot_colour = if active {
+            theme::accent()
+        } else if busy {
+            theme::yellow()
+        } else {
+            theme::fg_muted()
+        };
+        painter.circle_filled(
+            Pos2::new(rect.left() + PAD_X + 3.0, rect.center().y),
+            3.0,
+            dot_colour,
+        );
+    }
     let text_colour = if active {
         theme::fg_bright()
     } else if hovered {
@@ -8533,11 +8730,9 @@ fn paint_repo_tab_body(
         text_colour,
         190.0,
     );
+    let text_x = rect.left() + PAD_X + if show_dot { DOT_AREA } else { 0.0 };
     painter.galley(
-        Pos2::new(
-            rect.left() + PAD_X + DOT_AREA,
-            rect.center().y - galley.size().y * 0.5,
-        ),
+        Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
         galley,
         text_colour,
     );
@@ -8574,6 +8769,7 @@ fn paint_repo_close_icon(painter: &egui::Painter, rect: Rect, colour: Color32, h
 /// - `active`：是否当前激活标签
 /// - `busy`：是否有后台任务在执行
 /// - `show_close`：是否显示关闭按钮
+/// - `show_dot`：是否显示状态圆点
 ///
 /// # 返回值
 /// 元组依次表示是否点击切换、是否点击关闭
@@ -8584,6 +8780,7 @@ fn paint_repo_tab(
     active: bool,
     busy: bool,
     show_close: bool,
+    show_dot: bool,
 ) -> (bool, bool) {
     const TAB_H: f32 = 24.0;
     const PAD_X: f32 = 8.0;
@@ -8601,8 +8798,9 @@ fn paint_repo_tab(
         theme::fg_primary(),
     );
     let text_w = measure.size().x.min(190.0);
+    let dot_area = if show_dot { DOT_AREA } else { 0.0 };
     let trailing = if show_close { 2.0 + CLOSE_W } else { 0.0 };
-    let width = (PAD_X * 2.0 + DOT_AREA + text_w + trailing).max(72.0);
+    let width = (PAD_X * 2.0 + dot_area + text_w + trailing).max(72.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, TAB_H), Sense::click());
     let hovered = response.hovered();
     let close_rect = Rect::from_center_size(
@@ -8614,7 +8812,7 @@ fn paint_repo_tab(
             .hover_pos()
             .map(|pos| close_rect.contains(pos))
             .unwrap_or(false);
-    paint_repo_tab_body(&painter, rect, &text, active, hovered, busy);
+    paint_repo_tab_body(&painter, rect, &text, active, hovered, busy, show_dot);
     if show_close {
         let colour = if close_hovered {
             theme::fg_bright()
@@ -12299,6 +12497,79 @@ mod tests {
         assert_eq!(app.workspaces.len(), 1);
         assert!(app.workspaces[0].session.is_none());
         assert!(app.workspaces[0].opening.is_none());
+    }
+
+    /// 验证欢迎页居中栏宽度计算与最近路径拆分
+    #[test]
+    fn welcome_column_and_recent_path_helpers_work() {
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 840.0));
+        let col = welcome_column_rect(area);
+        assert!((col.width() - 560.0).abs() < 0.01);
+        assert!((col.left() - 360.0).abs() < 0.01);
+
+        let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 700.0));
+        let narrow_col = welcome_column_rect(narrow);
+        assert!((narrow_col.left() - 16.0).abs() < 0.01);
+        assert!(narrow_col.right() <= narrow.right() - 16.0);
+
+        assert_eq!(recent_item_title("D:/work/LitchiCore"), "LitchiCore");
+        assert_eq!(recent_item_parent("D:/work/LitchiCore"), "D:/work");
+        assert_eq!(recent_item_title("C:\\Users\\dev\\Repo\\"), "Repo");
+        assert_eq!(recent_item_parent("C:\\Users\\dev\\Repo\\"), "C:/Users/dev");
+    }
+
+    /// 无头渲染欢迎页，断言三张卡片同排居中且最近列表不被底部裁切
+    #[test]
+    fn welcome_page_renders_aligned_cards_and_recent_items() {
+        let _cfg = TestConfigDirGuard::new("welcome_ui");
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, false);
+        let mut app = GitGraphApp::from_config(None);
+        app.workspaces[0].recent = (0..7)
+            .map(|i| format!("D:/projects/demo/repo_{i}"))
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 840.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.workspaces[0].ui(ui));
+        output.textures_delta.clear();
+
+        let rects: Vec<Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(rs) => Some(rs.rect),
+                _ => None,
+            })
+            .collect();
+        let mut cards: Vec<Rect> = rects
+            .iter()
+            .filter(|r| (r.height() - 84.0).abs() < 0.5)
+            .copied()
+            .collect();
+        cards.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert_eq!(cards.len(), 3, "应绘制三张同尺寸开始卡片");
+        assert!((cards[0].top() - cards[1].top()).abs() < 0.5);
+        assert!((cards[1].top() - cards[2].top()).abs() < 0.5);
+        assert!((cards[0].left() - 360.0).abs() < 1.5);
+        assert!((cards[0].width() - cards[1].width()).abs() < 0.5);
+        assert!(((cards[2].right() - cards[0].left()) - 560.0).abs() < 3.0);
+
+        let mut items: Vec<Rect> = rects
+            .iter()
+            .filter(|r| (r.height() - 52.0).abs() < 0.5 && (r.width() - 560.0).abs() < 1.0)
+            .copied()
+            .collect();
+        items.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        assert_eq!(items.len(), 5, "最近列表最多展示 5 条记录");
+        for (index, item) in items.iter().enumerate() {
+            assert!((item.left() - cards[0].left()).abs() < 1.5, "列表左缘应与卡片栏对齐");
+            if index > 0 {
+                assert!((item.top() - items[index - 1].bottom() - 6.0).abs() < 0.5);
+            }
+        }
+        assert!(items.last().unwrap().bottom() < 840.0 - 60.0, "最近列表不能被底部裁切");
     }
 
     /// 验证合并差异不在 UI 线程同步构建，而是后台完成后回填缓存
