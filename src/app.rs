@@ -1221,6 +1221,8 @@ struct UpstreamPullPrompt {
     selected_remote: String,
     remote_branch: String,
     remote_branches: Vec<String>,
+    /// 各远程 HEAD 对应的默认远程分支短名
+    remote_heads: Vec<(String, String)>,
     mode: UpstreamPullMode,
     rebase: bool,
     error: String,
@@ -4345,12 +4347,29 @@ impl Workspace {
             .collect();
         let selected_remote = recovery::default_remote_name(&remotes);
         self.modal = None;
+        let remote_branches = creds::list_remote_branches(&root);
+        let remote_heads: Vec<(String, String)> = remotes
+            .iter()
+            .map(|name| (name.clone(), creds::remote_head_branch(&root, name)))
+            .collect();
+        let head = remote_heads
+            .iter()
+            .find(|(name, _)| name == &selected_remote)
+            .map(|(_, h)| h.as_str())
+            .unwrap_or("");
+        let remote_branch = recovery::default_remote_branch_for(
+            &remote_branches,
+            &selected_remote,
+            &branch,
+            head,
+        );
         self.upstream_pull = Some(UpstreamPullPrompt {
-            branch: branch.clone(),
+            branch,
             remotes,
             selected_remote,
-            remote_branch: branch,
-            remote_branches: creds::list_remote_branches(&root),
+            remote_branch,
+            remote_branches,
+            remote_heads,
             mode: UpstreamPullMode::BindAndPull,
             rebase,
             error: String::new(),
@@ -9894,6 +9913,18 @@ fn draw_upstream_target_pickers(ui: &mut Ui, prompt: &mut UpstreamPullPrompt) {
                 for remote in &remote_names {
                     if ui.selectable_label(prompt.selected_remote == *remote, remote).clicked() {
                         prompt.selected_remote = remote.clone();
+                        let head = prompt
+                            .remote_heads
+                            .iter()
+                            .find(|(name, _)| name == remote)
+                            .map(|(_, h)| h.as_str())
+                            .unwrap_or("");
+                        prompt.remote_branch = recovery::default_remote_branch_for(
+                            &prompt.remote_branches,
+                            remote,
+                            &prompt.branch,
+                            head,
+                        );
                         ui.close();
                     }
                 }
@@ -9921,6 +9952,17 @@ fn draw_upstream_target_pickers(ui: &mut Ui, prompt: &mut UpstreamPullPrompt) {
                 }
             });
     });
+    if !prompt.remote_branch.is_empty() && prompt.remote_branch != prompt.branch {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!(
+                "本地分支「{}」与所选远程分支名称不同，将关联到「{}/{}」",
+                prompt.branch, prompt.selected_remote, prompt.remote_branch
+            ))
+            .size(11.5)
+            .color(theme::fg_secondary()),
+        );
+    }
 }
 
 /// 绘制无上游拉取弹窗的两种处理方式单选

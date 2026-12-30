@@ -927,6 +927,25 @@ pub fn list_remote_branches(root: &Path) -> Vec<String> {
     branches
 }
 
+/// 读取指定远程 `HEAD` 符号引用指向的默认远程分支短名（如 `main`）
+///
+/// # 参数
+/// - `root`：仓库目录
+/// - `remote`：远程名
+///
+/// # 返回值
+/// 远程默认分支短名，未记录 `refs/remotes/<remote>/HEAD` 时返回空字符串
+pub fn remote_head_branch(root: &Path, remote: &str) -> String {
+    if remote.trim().is_empty() {
+        return String::new();
+    }
+    let target = crate::repo::git(root, &["symbolic-ref", &format!("refs/remotes/{remote}/HEAD")])
+        .unwrap_or_default();
+    let full = target.trim();
+    let prefix = format!("refs/remotes/{remote}/");
+    full.strip_prefix(&prefix).unwrap_or("").to_string()
+}
+
 /// 校验传给 `set_branch_upstream` 的远程分支名
 ///
 /// # 参数

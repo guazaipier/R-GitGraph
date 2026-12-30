@@ -242,6 +242,47 @@ pub fn default_remote_name(remotes: &[String]) -> String {
     remotes.first().cloned().unwrap_or_default()
 }
 
+/// 为指定远程挑选默认远程分支名：本地同名已存在优先，其次远程默认分支与 main/master
+///
+/// # 参数
+/// - `remote_branches`：形如 `origin/main` 的已获取远程跟踪分支短名列表
+/// - `remote`：选中的远程名
+/// - `local_branch`：本地分支名
+/// - `head_branch`：该远程 `HEAD` 指向的默认分支短名，未知时传空串
+///
+/// # 返回值
+/// 建议默认选中的远程分支短名
+pub fn default_remote_branch_for(
+    remote_branches: &[String],
+    remote: &str,
+    local_branch: &str,
+    head_branch: &str,
+) -> String {
+    if remote.is_empty() {
+        return local_branch.to_string();
+    }
+    let prefix = format!("{remote}/");
+    let candidates: Vec<&str> = remote_branches
+        .iter()
+        .filter_map(|name| name.strip_prefix(&prefix))
+        .collect();
+    if !local_branch.is_empty() && candidates.contains(&local_branch) {
+        return local_branch.to_string();
+    }
+    if !head_branch.is_empty() {
+        return head_branch.to_string();
+    }
+    for fallback in ["main", "master"] {
+        if candidates.contains(&fallback) {
+            return fallback.to_string();
+        }
+    }
+    candidates
+        .first()
+        .map(|name| (*name).to_string())
+        .unwrap_or_else(|| local_branch.to_string())
+}
+
 /// 判断本地已获取的远程跟踪引用中是否存在指定远程分支
 ///
 /// # 参数
@@ -300,6 +341,22 @@ mod tests {
         assert!(is_pull_upstream_error("fatal: Please specify which branch you want to merge with."));
         assert!(!is_pull_upstream_error("fatal: unable to access 'https://example.com': timed out"));
         assert_eq!(tracking_branch_from_error("error: nothing"), None);
+    }
+
+    /// 验证默认远程分支优先本地同名，缺失时回退到远程默认分支
+    #[test]
+    fn default_remote_branch_prefers_local_then_remote_default() {
+        let branches = vec![
+            "origin/main".to_string(),
+            "origin/dev".to_string(),
+            "web/main".to_string(),
+        ];
+        assert_eq!(default_remote_branch_for(&branches, "origin", "main", "main"), "main");
+        assert_eq!(default_remote_branch_for(&branches, "web", "web", "main"), "main");
+        assert_eq!(default_remote_branch_for(&branches, "web", "dev", ""), "main");
+        assert_eq!(default_remote_branch_for(&branches, "origin", "topic", "master"), "master");
+        assert_eq!(default_remote_branch_for(&[], "web", "topic", ""), "topic");
+        assert_eq!(default_remote_branch_for(&branches, "", "topic", "main"), "topic");
     }
 
     /// 验证默认远程优先 origin 且回退第一个远程
