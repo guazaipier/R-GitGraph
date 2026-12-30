@@ -602,12 +602,17 @@ mod tests {
     /// 新记录排在最前，失败筛选与清空生效
     #[test]
     fn record_orders_newest_first_and_filters_failures() {
-        clear();
+        let marker = std::env::temp_dir().join("ggs_cmd_log_order_test_repo");
+        clear_repo(&marker);
         let args_ok: Vec<String> = vec!["status".into()];
         let args_bad: Vec<String> = vec!["merge".into(), "nope".into()];
-        record(None, &args_ok, true, Some(0), 12, "clean\n", "");
-        record(None, &args_bad, false, Some(1), 30, "", "conflict\n");
-        let all = snapshot();
+        record(Some(&marker), &args_ok, true, Some(0), 12, "clean\n", "");
+        record(Some(&marker), &args_bad, false, Some(1), 30, "", "conflict\n");
+        // 其它并行测试写入的全局记录不算入本用例，避免共享缓冲偶发串入
+        let all: Vec<_> = snapshot()
+            .into_iter()
+            .filter(|rec| rec.cwd.as_deref() == Some(marker.as_path()))
+            .collect();
         assert_eq!(all.len(), 2);
         assert!(!all[0].ok);
         assert_eq!(all[0].code, Some(1));
@@ -617,8 +622,8 @@ mod tests {
         assert!(!all[1].matches("", false, true));
         assert!(!all[1].matches("不存在的关键字xyz", false, false));
         assert_eq!(all[0].combined_output(), "conflict\n");
-        clear();
-        assert!(snapshot().is_empty());
+        clear_repo(&marker);
+        assert!(snapshot().iter().all(|rec| rec.cwd.as_deref() != Some(marker.as_path())));
     }
 
     /// 构造指定类别的本地测试记录
