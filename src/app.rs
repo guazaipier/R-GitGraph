@@ -403,6 +403,43 @@ fn pull_command_args<'a>(remote: &'a str, branch: &'a str, rebase: bool) -> Vec<
     args
 }
 
+/// 远程分支检出请求的本地落点分类
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteCheckoutTarget {
+    AlreadyCurrent(String),
+    SwitchLocal(String),
+    CreateAndTrack { remote_branch: String, local: String },
+}
+
+/// 根据远程分支名和现有本地分支判断应切换还是新建本地跟踪分支
+///
+/// # 参数
+/// - `remote_branch`：完整远程分支名（如 `origin/feature/x`）
+/// - `remotes`：仓库配置的远程名列表
+/// - `local_branches`：现有本地分支名列表
+/// - `head`：当前检出的本地分支名
+///
+/// # 返回值
+/// 已在本分支、切换已有本地分支或新建本地跟踪分支之一
+fn remote_checkout_target(
+    remote_branch: &str,
+    remotes: &[String],
+    local_branches: &[String],
+    head: Option<&str>,
+) -> RemoteCheckoutTarget {
+    let local = repo::local_name_of_remote(remote_branch, remotes);
+    if local_branches.iter().any(|name| name == &local) {
+        if head == Some(local.as_str()) {
+            return RemoteCheckoutTarget::AlreadyCurrent(local);
+        }
+        return RemoteCheckoutTarget::SwitchLocal(local);
+    }
+    RemoteCheckoutTarget::CreateAndTrack {
+        remote_branch: remote_branch.to_string(),
+        local,
+    }
+}
+
 /// 读取上游跟踪配置，计算显式推送所用的远程名与 refspec
 ///
 /// # 参数
@@ -1055,6 +1092,8 @@ enum BarAction {
     InitDialog,
     Refresh,
     Checkout(String),
+    /// 检出指定远程分支为本地分支，本地已有同名分支时直接切换
+    CheckoutRemoteOrSwitch(String),
     Fetch,
     /// 只获取指定远程的分支更新
     FetchRemote(String),
@@ -1085,6 +1124,12 @@ enum SideAction {
     Select(String),
     CheckoutBranch(String),
     CheckoutRemote(String),
+    /// 在预填窗口中确认把指定远程分支拉取到当前分支
+    PullRemoteIntoCurrent(String),
+    PullUpstream,
+    PushCurrent,
+    UpstreamSettings,
+    CompareRemoteWithCurrent(String),
     DeleteBranch(String),
     DeleteTag(String),
     DeleteRemoteBranch(String),
@@ -2994,6 +3039,9 @@ impl Workspace {
             BarAction::Checkout(name) => {
                 self.start_op(Op::CheckoutBranch(name), "检出分支", ctx)
             }
+            BarAction::CheckoutRemoteOrSwitch(name) => {
+                self.checkout_remote_or_switch(&name, ctx);
+            }
             BarAction::Fetch => self.start_op(Op::Fetch, "获取全部远程分支", ctx),
             BarAction::FetchRemote(name) => {
                 self.start_op(Op::FetchRemote(name.clone()), &format!("获取远程 {name}"), ctx);
@@ -3169,6 +3217,24 @@ impl Workspace {
                     ctx,
                 );
             }
+            SideAction::PullRemoteIntoCurrent(full_name) => {
+                let remotes = self.session.as_ref().map(|s| s.remotes.clone()).unwrap_or_default();
+                let (remote, branch) = split_remote_branch(&full_name, &remotes);
+                self.open_pull_from_prompt(Some((remote.as_str(), branch.as_str())), false);
+            }
+            SideAction::PullUpstream => self.start_op(Op::Pull { rebase: false }, "拉取", ctx),
+            SideAction::PushCurrent => self.apply_bar_action(BarAction::Push, ctx),
+            SideAction::UpstreamSettings => {
+                self.open_credentials();
+                if let Some(state) = &mut self.cred_ui {
+                    state.section = CredSection::Branches;
+                }
+            }
+            SideAction::CompareRemoteWithCurrent(remote_hash) => {
+                if let Some(head) = self.session.as_ref().and_then(|s| s.head_commit.clone()) {
+                    self.start_compare(remote_hash, head);
+                }
+            }
             SideAction::DeleteBranch(name) => {
                 self.modal = Some(Modal::Confirm {
                     title: "删除分支".to_string(),
@@ -3302,6 +3368,26 @@ impl Workspace {
             },
             label: "合并".to_string(),
         });
+    }
+
+    /// 检出远程分支为本地分支并切换，本地已有同名分支时直接切换过去
+    ///
+    /// # 参数
+    /// - `remote_branch`：完整的远程跟踪分支名（如 `origin/main`）
+    /// - `ctx`：egui 上下文
+    fn checkout_remote_or_switch(&mut self, remote_branch: &str, ctx: &egui::Context) {
+        let Some(session) = &self.session else { return };
+        match remote_checkout_target(remote_branch, &session.remotes, &session.branches, session.branch_head.as_deref()) {
+            RemoteCheckoutTarget::AlreadyCurrent(local) => {
+                self.set_toast(format!("当前已在本地分支 {local}"), false);
+            }
+            RemoteCheckoutTarget::SwitchLocal(local) => {
+                self.start_op(Op::CheckoutBranch(local), "切换分支", ctx);
+            }
+            RemoteCheckoutTarget::CreateAndTrack { remote_branch, local } => {
+                self.start_op(Op::CheckoutRemote { remote_branch, local }, "检出远程分支", ctx);
+            }
+        }
     }
 
     /// 应用提交图区的上下文动作
@@ -5471,7 +5557,8 @@ impl Workspace {
             .selected_text(RichText::new(head_text).color(theme::accent()))
             .width(160.0)
             .show_ui(ui, |ui| {
-                ui.set_min_width(180.0);
+                ui.set_min_width(210.0);
+                ui.label(RichText::new("本地分支（点击切换）").size(11.0).color(theme::fg_muted()));
                 if session.branch_refs.is_empty() {
                     ui.label(RichText::new("没有本地分支").color(theme::fg_muted()));
                 }
@@ -5482,6 +5569,16 @@ impl Workspace {
                             *action = Some(BarAction::Checkout(name.clone()));
                         }
                         ui.close();
+                    }
+                }
+                if !session.remote_branches.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("远程分支（选择后检出或切换）").size(11.0).color(theme::fg_muted()));
+                    for (name, _) in &session.remote_branches {
+                        if ui.selectable_label(false, name).clicked() {
+                            *action = Some(BarAction::CheckoutRemoteOrSwitch(name.clone()));
+                            ui.close();
+                        }
                     }
                 }
                 ui.separator();
@@ -5754,59 +5851,21 @@ impl Workspace {
                     if resp.clicked() {
                         action = Some(SideAction::Select(hash.clone()));
                     }
-                    let resp = resp.on_hover_text(name);
+                    let hover_text = if is_head {
+                        format!(
+                            "当前分支「{name}」\n上游：{}\n单击定位提交，右键可拉取、推送或设置上游",
+                            session.upstream.as_deref().unwrap_or("未设置")
+                        )
+                    } else {
+                        format!("本地分支「{name}」\n单击定位提交，双击切换到此分支")
+                    };
+                    let resp = resp.on_hover_text(hover_text);
                     if resp.double_clicked() && !is_head {
                         action = Some(SideAction::CheckoutBranch(name.clone()));
                     }
-                    let name_owned = name.clone();
-                    let hash_owned = hash.clone();
+                    let has_upstream = session.upstream.is_some();
                     resp.context_menu(|ui| {
-                        ui.set_min_width(220.0);
-                        if ui
-                            .add_enabled(!is_head, egui::Button::new("检出分支"))
-                            .clicked()
-                        {
-                            action = Some(SideAction::CheckoutBranch(name_owned.clone()));
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(!is_head, egui::Button::new("合并到当前分支"))
-                            .clicked()
-                        {
-                            action = Some(SideAction::Merge(name_owned.clone()));
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(!is_head, egui::Button::new("合并并创建合并提交"))
-                            .clicked()
-                        {
-                            action = Some(SideAction::MergeNoFf(name_owned.clone()));
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(!is_head, egui::Button::new("压缩合并（Squash）…"))
-                            .clicked()
-                        {
-                            action = Some(SideAction::MergeSquash(name_owned.clone()));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("重命名分支…").clicked() {
-                            action = Some(SideAction::RenameBranch(name_owned.clone()));
-                            ui.close();
-                        }
-                        if ui.button("在此新建标签…").clicked() {
-                            action = Some(SideAction::NewTagAt(hash_owned.clone()));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(!is_head, egui::Button::new("删除分支"))
-                            .clicked()
-                        {
-                            action = Some(SideAction::DeleteBranch(name_owned.clone()));
-                            ui.close();
-                        }
+                        draw_local_branch_menu(ui, name, hash, is_head, has_upstream, &mut action);
                     });
                 }
 
@@ -5819,18 +5878,9 @@ impl Workspace {
                         if resp.clicked() {
                             action = Some(SideAction::Select(hash.clone()));
                         }
-                        let name_owned = name.clone();
-                        resp.context_menu(|ui| {
-                            ui.set_min_width(170.0);
-                            if ui.button("检出为本地分支").clicked() {
-                                action = Some(SideAction::CheckoutRemote(name_owned.clone()));
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("删除远程分支…").clicked() {
-                                action = Some(SideAction::DeleteRemoteBranch(name_owned.clone()));
-                                ui.close();
-                            }
+                        resp.on_hover_text(remote_branch_hover(name, &session.remotes))
+                        .context_menu(|ui| {
+                            draw_remote_branch_menu(ui, name, hash, session, &mut action);
                         });
                     }
                 }
@@ -10674,6 +10724,150 @@ fn upstream_prompt_buttons(
     });
 }
 
+/// 生成远程分支列表行的悬停说明
+///
+/// # 参数
+/// - `name`：完整远程分支名（如 `web/main`）
+/// - `remotes`：仓库远程名列表
+///
+/// # 返回值
+/// 包含完整引用、所属远程与分支名的多行说明
+fn remote_branch_hover(name: &str, remotes: &[String]) -> String {
+    let (remote_name, branch_short) = split_remote_branch(name, remotes);
+    format!(
+        "远程分支 {name}\n远程：{remote_name} ｜ 分支：{branch_short}\n单击定位提交，右键检出或管理"
+    )
+}
+
+/// 绘制本地分支右键菜单
+///
+/// # 参数
+/// - `ui`：菜单界面
+/// - `name`：本地分支名
+/// - `hash`：分支顶端提交哈希
+/// - `is_head`：是否当前分支
+/// - `has_upstream`：是否已设置上游跟踪
+/// - `action`：收集侧栏动作
+fn draw_local_branch_menu(
+    ui: &mut Ui,
+    name: &str,
+    hash: &str,
+    is_head: bool,
+    has_upstream: bool,
+    action: &mut Option<SideAction>,
+) {
+    ui.set_min_width(230.0);
+    if is_head {
+        if ui
+            .add_enabled(has_upstream, egui::Button::new("拉取上游更新"))
+            .on_hover_text("只拉取当前分支的上游，不会拉取其他分支")
+            .clicked()
+        {
+            *action = Some(SideAction::PullUpstream);
+            ui.close();
+        }
+        if ui.button("推送当前分支").clicked() {
+            *action = Some(SideAction::PushCurrent);
+            ui.close();
+        }
+        ui.separator();
+    }
+    if ui
+        .add_enabled(!is_head, egui::Button::new("检出分支"))
+        .clicked()
+    {
+        *action = Some(SideAction::CheckoutBranch(name.to_string()));
+        ui.close();
+    }
+    if ui
+        .add_enabled(!is_head, egui::Button::new("合并到当前分支"))
+        .clicked()
+    {
+        *action = Some(SideAction::Merge(name.to_string()));
+        ui.close();
+    }
+    if ui
+        .add_enabled(!is_head, egui::Button::new("合并并创建合并提交"))
+        .clicked()
+    {
+        *action = Some(SideAction::MergeNoFf(name.to_string()));
+        ui.close();
+    }
+    if ui
+        .add_enabled(!is_head, egui::Button::new("压缩合并（Squash）…"))
+        .clicked()
+    {
+        *action = Some(SideAction::MergeSquash(name.to_string()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("上游跟踪设置…").clicked() { *action = Some(SideAction::UpstreamSettings); ui.close(); }
+    if ui.button("重命名分支…").clicked() { *action = Some(SideAction::RenameBranch(name.to_string())); ui.close(); }
+    if ui.button("在此新建标签…").clicked() { *action = Some(SideAction::NewTagAt(hash.to_string())); ui.close(); }
+    ui.separator();
+    if ui.add_enabled(!is_head, egui::Button::new("删除分支")).clicked() {
+        *action = Some(SideAction::DeleteBranch(name.to_string())); ui.close();
+    }
+}
+
+/// 绘制远程分支右键菜单
+///
+/// # 参数
+/// - `ui`：菜单界面
+/// - `name`：完整远程分支名
+/// - `hash`：远程分支顶端提交哈希
+/// - `session`：当前仓库会话
+/// - `action`：收集侧栏动作
+fn draw_remote_branch_menu(
+    ui: &mut Ui,
+    name: &str,
+    hash: &str,
+    session: &RepoSession,
+    action: &mut Option<SideAction>,
+) {
+    ui.set_min_width(240.0);
+    let local_name = repo::local_name_of_remote(name, &session.remotes);
+    let has_local = session.branches.iter().any(|b| b == &local_name);
+    let is_local_head = session.branch_head.as_deref() == Some(local_name.as_str());
+    if has_local {
+        if ui
+            .add_enabled(!is_local_head, egui::Button::new(format!("切换到本地分支 {local_name}")))
+            .clicked()
+        {
+            *action = Some(SideAction::CheckoutBranch(local_name.clone()));
+            ui.close();
+        }
+    } else if ui.button("检出为本地分支").clicked() {
+        *action = Some(SideAction::CheckoutRemote(name.to_string()));
+        ui.close();
+    }
+    if let Some(current) = session.branch_head.as_deref() {
+        if ui
+            .button(format!("拉取到当前分支（{current}）…"))
+            .on_hover_text("先弹出确认窗口核对方向；不会修改上游绑定")
+            .clicked()
+        {
+            *action = Some(SideAction::PullRemoteIntoCurrent(name.to_string()));
+            ui.close();
+        }
+    }
+    if ui.button("基于它新建分支…").clicked() {
+        *action = Some(SideAction::NewBranchAt(hash.to_string()));
+        ui.close();
+    }
+    if session.head_commit.as_deref().map_or(true, |h| h != hash)
+        && ui.button("与当前分支比较").clicked()
+    {
+        *action = Some(SideAction::CompareRemoteWithCurrent(hash.to_string()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("删除远程分支…").clicked() {
+        *action = Some(SideAction::DeleteRemoteBranch(name.to_string()));
+        ui.close();
+    }
+}
+
 /// 绘制本地分支上游跟踪页
 ///
 /// # 参数
@@ -15293,6 +15487,32 @@ mod tests {
 
         workspace.apply_bar_action(BarAction::ToggleCmdLog, &ctx);
         assert!(!workspace.show_cmd_log);
+    }
+
+    /// 验证远程分支检出按本地同名分支存在与否区分切换、新建与已在当前分支
+    #[test]
+    fn remote_checkout_target_distinguishes_switch_and_create() {
+        let remotes = vec!["origin".to_string(), "web".to_string()];
+        let locals = vec!["main".to_string(), "feature/x".to_string()];
+        assert_eq!(
+            remote_checkout_target("origin/main", &remotes, &locals, Some("web")),
+            RemoteCheckoutTarget::SwitchLocal("main".to_string())
+        );
+        assert_eq!(
+            remote_checkout_target("origin/main", &remotes, &locals, Some("main")),
+            RemoteCheckoutTarget::AlreadyCurrent("main".to_string())
+        );
+        assert_eq!(
+            remote_checkout_target("origin/feature/y", &remotes, &locals, Some("main")),
+            RemoteCheckoutTarget::CreateAndTrack {
+                remote_branch: "origin/feature/y".to_string(),
+                local: "feature/y".to_string(),
+            }
+        );
+        assert_eq!(
+            remote_checkout_target("origin/feature/x", &remotes, &locals, Some("main")),
+            RemoteCheckoutTarget::SwitchLocal("feature/x".to_string())
+        );
     }
 
     /// 验证显式推送参数组装与上游目标分支解析
