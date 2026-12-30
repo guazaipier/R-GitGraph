@@ -60,6 +60,8 @@ enum Op {
     StashPop(String),
     StashDrop(String),
     Fetch,
+    /// 只获取指定远程的分支快照（git fetch <remote> --prune）
+    FetchRemote(String),
     /// 拉取当前分支，`rebase` 为真时使用 git pull --rebase
     Pull { rebase: bool },
     /// 只拉取一次指定远程分支而不改上游配置（git pull <remote> <branch>）
@@ -95,6 +97,7 @@ enum Op {
 #[derive(Clone)]
 enum RetryableOp {
     Fetch,
+    FetchRemote(String),
     Pull { rebase: bool },
     PullFrom { remote: String, branch: String, rebase: bool },
     Push { branch: String, has_upstream: bool, remote: String, force: bool },
@@ -112,6 +115,7 @@ impl RetryableOp {
     fn from_op(op: &Op) -> Option<Self> {
         match op {
             Op::Fetch => Some(Self::Fetch),
+            Op::FetchRemote(name) => Some(Self::FetchRemote(name.clone())),
             Op::Pull { rebase } => Some(Self::Pull { rebase: *rebase }),
             Op::PullFrom { remote, branch, rebase } => Some(Self::PullFrom {
                 remote: remote.clone(), branch: branch.clone(), rebase: *rebase,
@@ -134,6 +138,7 @@ impl RetryableOp {
     fn to_op(&self) -> Op {
         match self {
             Self::Fetch => Op::Fetch,
+            Self::FetchRemote(name) => Op::FetchRemote(name.clone()),
             Self::Pull { rebase } => Op::Pull { rebase: *rebase },
             Self::PullFrom { remote, branch, rebase } => Op::PullFrom {
                 remote: remote.clone(), branch: branch.clone(), rebase: *rebase,
@@ -154,7 +159,7 @@ impl RetryableOp {
     /// 用于识别错误场景的 `FailureOp`
     fn failure_op(&self) -> recovery::FailureOp {
         match self {
-            Self::Fetch => recovery::FailureOp::Fetch,
+            Self::Fetch | Self::FetchRemote(_) => recovery::FailureOp::Fetch,
             Self::Pull { .. } | Self::PullFrom { .. } => recovery::FailureOp::Pull,
             Self::Push { .. } => recovery::FailureOp::Push,
             Self::Commit { .. } => recovery::FailureOp::Commit,
@@ -398,6 +403,105 @@ fn pull_command_args<'a>(remote: &'a str, branch: &'a str, rebase: bool) -> Vec<
     args
 }
 
+/// 读取上游跟踪配置，计算显式推送所用的远程名与 refspec
+///
+/// # 参数
+/// - `root`：仓库根目录
+/// - `branch`：要推送的本地分支名
+/// - `has_upstream`：当前分支是否已绑定上游
+/// - `fallback_remote`：上游配置缺失时使用的候选远程名
+///
+/// # 返回值
+/// 成功返回（远程名, refspec, 是否追加 `-u`），无法确定远程时返回错误
+fn push_target_spec(
+    root: &Path,
+    branch: &str,
+    has_upstream: bool,
+    fallback_remote: &str,
+) -> Result<(String, String, bool), String> {
+    if !has_upstream {
+        if fallback_remote.is_empty() {
+            return Err("这个仓库没有配置远程（remote），无法推送".to_string());
+        }
+        return Ok((
+            fallback_remote.to_string(),
+            format!("{branch}:refs/heads/{branch}"),
+            true,
+        ));
+    }
+    let up_remote = creds::get_identity(root, &format!("branch.{branch}.remote"));
+    let effective_remote = if !up_remote.is_empty() && up_remote != "." {
+        up_remote
+    } else if !fallback_remote.is_empty() {
+        fallback_remote.to_string()
+    } else {
+        return Err("无法确定上游分支所属的远程仓库，请先在仓库设置的分支跟踪中检查上游配置".to_string());
+    };
+    let merge_ref = creds::get_identity(root, &format!("branch.{branch}.merge"));
+    let target_ref = if merge_ref.starts_with("refs/heads/") {
+        merge_ref
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    Ok((
+        effective_remote,
+        format!("{branch}:{target_ref}"),
+        false,
+    ))
+}
+
+/// 组装只推单个目标分支的 `git push` 参数
+///
+/// # 参数
+/// - `remote`：远程名
+/// - `refspec`：显式的 `本地源:远程目标` 引用映射
+/// - `set_upstream`：是否追加 `-u` 绑定上游
+/// - `force`：是否追加 `--force-with-lease`
+///
+/// # 返回值
+/// 传给 git 的参数序列
+fn explicit_push_args(remote: &str, refspec: &str, set_upstream: bool, force: bool) -> Vec<String> {
+    let mut args = vec!["push".to_string()];
+    if force {
+        args.push("--force-with-lease".to_string());
+    }
+    if set_upstream {
+        args.push("-u".to_string());
+    }
+    args.push(remote.to_string());
+    args.push(refspec.to_string());
+    args
+}
+
+/// 检查指定远程分支与当前 HEAD 是否因无共同祖先而需要拦截拉取合并
+///
+/// # 参数
+/// - `root`：仓库根目录
+/// - `remote`：远程名
+/// - `branch`：远程分支名（不含远程前缀）
+///
+/// # 返回值
+/// 需要拦截时返回给用户看的中文原因，允许拉取或本地尚无跟踪引用时返回 None
+fn pull_from_unrelated_block(root: &Path, remote: &str, branch: &str) -> Option<String> {
+    if remote.is_empty() || branch.is_empty() {
+        return None;
+    }
+    let ref_name = format!("refs/remotes/{remote}/{branch}");
+    let Ok(sha) = repo::git(root, &["rev-parse", "--verify", "--quiet", ref_name.as_str()]) else {
+        return None;
+    };
+    let sha = sha.trim();
+    if sha.is_empty() {
+        return None;
+    }
+    if repo::git(root, &["merge-base", "HEAD", sha]).is_ok() {
+        return None;
+    }
+    Some(format!(
+        "远程分支 {remote}/{branch} 与当前分支没有共同祖先历史，已取消拉取合并以保护当前分支；如需查看其内容，请先「检出为本地分支」"
+    ))
+}
+
 /// 在指定环境变量下执行写入或网络操作并返回结果消息
 ///
 /// # 参数
@@ -541,7 +645,11 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
         }
         Op::Fetch => {
             git(root, &["fetch", "--all", "--prune"])?;
-            Ok("已获取远程更新".to_string())
+            Ok("已获取全部远程分支更新".to_string())
+        }
+        Op::FetchRemote(ref fetch_remote) => {
+            git(root, &["fetch", fetch_remote.as_str(), "--prune"])?;
+            Ok(format!("已获取远程 {fetch_remote} 的分支更新"))
         }
         Op::Pull { rebase } => {
             let args = pull_command_args("", "", rebase);
@@ -552,39 +660,39 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
                 "拉取完成".to_string()
             })
         }
-        Op::PullFrom { remote, branch, rebase } => {
-            let args = pull_command_args(&remote, &branch, rebase);
+        Op::PullFrom {
+            ref remote,
+            ref branch,
+            rebase,
+        } => {
+            if let Some(reason) = pull_from_unrelated_block(root, remote, branch) {
+                return Err(reason);
+            }
+            let args = pull_command_args(remote, branch, rebase);
             git(root, &args)?;
             Ok(format!("已拉取 {remote}/{branch}"))
         }
         Op::Push {
-            branch,
+            ref branch,
             has_upstream,
-            remote,
+            ref remote,
             force,
         } => {
+            let (push_remote, refspec, set_upstream) =
+                push_target_spec(root, branch, has_upstream, remote)?;
+            let args = explicit_push_args(&push_remote, &refspec, set_upstream, force);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             if has_upstream {
-                let mut args = vec!["push"];
-                if force {
-                    args.push("--force-with-lease");
-                }
-                git(root, &args)?;
-            } else if remote.is_empty() {
-                return Err("这个仓库没有配置远程（remote），无法推送".to_string());
+                git(root, &arg_refs)?;
             } else {
-                let mut args = vec!["push"];
-                if force {
-                    args.push("--force-with-lease");
-                }
-                args.push("-u");
-                args.push(remote.as_str());
-                args.push(branch.as_str());
-                git(root, &args).map_err(|e| format!("已尝试推送并设置 {remote}/{branch}：{e}"))?;
+                git(root, &arg_refs).map_err(|e| {
+                    format!("已尝试推送并设置 {push_remote}/{branch}（refspec {refspec}）\n{e}")
+                })?;
             }
             Ok(if force {
-                "已强制推送，远程分支已更新为本地历史".to_string()
+                format!("已强制推送，目标分支 {branch} 的远程分支已更新为本地历史")
             } else {
-                "推送完成".to_string()
+                format!("推送完成（分支 {branch}）")
             })
         }
         Op::Rebase(base) => {
@@ -948,6 +1056,10 @@ enum BarAction {
     Refresh,
     Checkout(String),
     Fetch,
+    /// 只获取指定远程的分支更新
+    FetchRemote(String),
+    /// 打开从指定远程分支拉取到当前分支的选择窗口
+    PullFromBranchPrompt,
     Pull,
     PullRebase,
     Push,
@@ -1226,6 +1338,27 @@ struct UpstreamPullPrompt {
     mode: UpstreamPullMode,
     rebase: bool,
     error: String,
+}
+
+/// 从指定远程分支拉取到当前分支的选择窗口状态
+struct PullFromPrompt {
+    /// 当前本地分支名，拉取结果只会进入该分支
+    branch: String,
+    remotes: Vec<String>,
+    selected_remote: String,
+    remote_branch: String,
+    remote_branches: Vec<String>,
+    rebase: bool,
+    /// 上次完成无共同祖先检查的目标，避免每帧重复调用 git
+    checked_target: (String, String),
+    unrelated_reason: Option<String>,
+}
+
+/// 拉取指定远程分支窗口中的动作
+enum PullFromAction {
+    Run,
+    FetchOnly,
+    AddRemote,
 }
 
 /// 无上游拉取处理窗口中触发的动作
@@ -1614,6 +1747,7 @@ struct Workspace {
     cred_recovery: Option<CredRecovery>,
     remote_prompt: Option<RemotePrompt>,
     upstream_pull: Option<UpstreamPullPrompt>,
+    pull_from: Option<PullFromPrompt>,
     reload_counter: u64,
     commit_message: String,
     amend: bool,
@@ -1853,6 +1987,7 @@ impl Workspace {
             cred_recovery: None,
             remote_prompt: None,
             upstream_pull: None,
+            pull_from: None,
             reload_counter: 0,
             commit_message: String::new(),
             amend: false,
@@ -2434,6 +2569,7 @@ impl Workspace {
         let network_op = matches!(
             &op,
             Op::Fetch
+                | Op::FetchRemote(_)
                 | Op::Pull { .. }
                 | Op::PullFrom { .. }
                 | Op::Push { .. }
@@ -2858,7 +2994,11 @@ impl Workspace {
             BarAction::Checkout(name) => {
                 self.start_op(Op::CheckoutBranch(name), "检出分支", ctx)
             }
-            BarAction::Fetch => self.start_op(Op::Fetch, "获取远程更新", ctx),
+            BarAction::Fetch => self.start_op(Op::Fetch, "获取全部远程分支", ctx),
+            BarAction::FetchRemote(name) => {
+                self.start_op(Op::FetchRemote(name.clone()), &format!("获取远程 {name}"), ctx);
+            }
+            BarAction::PullFromBranchPrompt => self.open_pull_from_prompt(None, false),
             BarAction::Pull => self.start_op(Op::Pull { rebase: false }, "拉取", ctx),
             BarAction::PullRebase => {
                 self.start_op(Op::Pull { rebase: true }, "拉取（rebase）", ctx)
@@ -4366,6 +4506,139 @@ impl Workspace {
         });
     }
 
+    /// 打开从指定远程分支拉取到当前分支的选择窗口
+    ///
+    /// # 参数
+    /// - `preset`：可选的预选（远程名, 远程分支短名）
+    /// - `rebase`：是否默认勾选变基方式
+    fn open_pull_from_prompt(&mut self, preset: Option<(&str, &str)>, rebase: bool) {
+        let Some(session) = &self.session else { return };
+        let Some(branch) = session.branch_head.clone() else {
+            self.set_toast("当前处于分离 HEAD 状态，请先切换到一个本地分支再拉取".to_string(), true);
+            return;
+        };
+        let root = session.root.clone();
+        let remotes: Vec<String> = creds::list_remotes(&root)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let selected_remote = preset
+            .map(|(name, _)| name.to_string())
+            .filter(|name| remotes.contains(name))
+            .unwrap_or_else(|| recovery::default_remote_name(&remotes));
+        let remote_branches = creds::list_remote_branches(&root);
+        let remote_branch = match preset {
+            Some((_, name)) if !name.is_empty() => name.to_string(),
+            _ => {
+                let head = creds::remote_head_branch(&root, &selected_remote);
+                recovery::default_remote_branch_for(
+                    &remote_branches,
+                    &selected_remote,
+                    &branch,
+                    &head,
+                )
+            }
+        };
+        let unrelated_reason = pull_from_unrelated_block(&root, &selected_remote, &remote_branch);
+        let checked_target = (selected_remote.clone(), remote_branch.clone());
+        self.modal = None;
+        self.upstream_pull = None;
+        self.pull_from = Some(PullFromPrompt {
+            branch,
+            remotes,
+            selected_remote,
+            remote_branch,
+            remote_branches,
+            rebase,
+            checked_target,
+            unrelated_reason,
+        });
+    }
+
+    /// 绘制从指定远程分支拉取的窗口并分发用户动作
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_pull_from_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.pull_from.take() else { return };
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        let mut action: Option<PullFromAction> = None;
+        let mut close = false;
+        let resp = egui::Modal::new(Id::new("ggs_pull_from_branch")).show(ctx, |ui| {
+            ui.set_min_width(600.0);
+            ui.set_max_width(660.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("拉取指定远程分支")
+                        .size(16.0)
+                        .strong()
+                        .color(theme::fg_bright()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "只拉取所选远程分支到当前分支「{}」，不修改上游绑定，不影响其他分支",
+                    prompt.branch
+                ))
+                .size(12.5)
+                .color(theme::fg_secondary()),
+            );
+            ui.add_space(10.0);
+            draw_pull_from_body(ui, &root, &mut prompt, &mut action, &mut close);
+        });
+        if close || resp.should_close() {
+            return;
+        }
+        if let Some(action) = action {
+            self.apply_pull_from_action(prompt, action, ctx);
+        } else {
+            self.pull_from = Some(prompt);
+        }
+    }
+
+    /// 执行拉取指定远程分支窗口确认后的动作
+    ///
+    /// # 参数
+    /// - `prompt`：窗口当前选择
+    /// - `action`：用户点击的动作
+    /// - `ctx`：egui 上下文
+    fn apply_pull_from_action(&mut self, prompt: PullFromPrompt, action: PullFromAction, ctx: &egui::Context) {
+        match action {
+            PullFromAction::AddRemote => {
+                self.open_credentials();
+                if let Some(state) = &mut self.cred_ui {
+                    state.section = CredSection::Remotes;
+                }
+            }
+            PullFromAction::FetchOnly => {
+                let remote = prompt.selected_remote;
+                self.start_op(Op::FetchRemote(remote.clone()), &format!("获取远程 {remote}"), ctx);
+            }
+            PullFromAction::Run => {
+                if prompt.unrelated_reason.is_some() {
+                    self.pull_from = Some(prompt);
+                    return;
+                }
+                let label = format!("拉取 {}/{}", prompt.selected_remote, prompt.remote_branch);
+                self.start_op(
+                    Op::PullFrom {
+                        remote: prompt.selected_remote,
+                        branch: prompt.remote_branch,
+                        rebase: prompt.rebase,
+                    },
+                    &label,
+                    ctx,
+                );
+            }
+        }
+    }
+
     /// 绘制无上游拉取的处理弹窗并分发用户动作
     ///
     /// # 参数
@@ -5225,9 +5498,35 @@ impl Workspace {
         ui.separator();
         let idle = self.busy.is_none();
         push_toolbar_button(ui, "获取", idle, BarAction::Fetch, action);
+        ui.add_enabled_ui(idle, |ui| {
+            ui.menu_button("▾", |ui| {
+                ui.set_min_width(210.0);
+                if ui.button("获取全部远程分支").on_hover_text("git fetch --all --prune（只下载快照，不改本地分支）").clicked() {
+                    *action = Some(BarAction::Fetch);
+                    ui.close();
+                }
+                if !session.remotes.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("只获取指定远程").size(11.0).color(theme::fg_muted()));
+                    for remote in &session.remotes {
+                        if ui.button(format!("只获取远程 {remote}"))
+                            .on_hover_text(format!("git fetch {remote} --prune"))
+                            .clicked()
+                        {
+                            *action = Some(BarAction::FetchRemote(remote.clone()));
+                            ui.close();
+                        }
+                    }
+                }
+            })
+            .response
+            .on_hover_text("选择获取范围：获取全部远程分支或单个远程分支");
+        });
         push_toolbar_button(ui, "拉取", idle, BarAction::Pull, action);
         ui.add_enabled_ui(idle, |ui| {
             ui.menu_button("方式", |ui| {
+                ui.set_min_width(280.0);
+                ui.label(RichText::new("拉取当前分支的上游").size(11.0).color(theme::fg_muted()));
                 if ui.button("拉取（merge）").clicked() {
                     *action = Some(BarAction::Pull);
                     ui.close();
@@ -5236,6 +5535,12 @@ impl Workspace {
                     *action = Some(BarAction::PullRebase);
                     ui.close();
                 }
+                ui.separator();
+                if ui.button("从指定远程分支拉取到当前分支…").clicked() {
+                    *action = Some(BarAction::PullFromBranchPrompt);
+                    ui.close();
+                }
+                ui.label(RichText::new("只更新当前分支，不会合并其他分支").size(11.0).color(theme::fg_muted()));
             });
         });
         push_toolbar_button(ui, "推送", idle, BarAction::Push, action);
@@ -7605,6 +7910,7 @@ impl Workspace {
         self.show_credentials(&ctx);
         self.show_remote_prompt(&ctx);
         self.show_upstream_pull_prompt(&ctx);
+        self.show_pull_from_prompt(&ctx);
         self.show_toast(&ctx);
     }
 
@@ -10053,6 +10359,204 @@ fn draw_upstream_target_pickers(ui: &mut Ui, prompt: &mut UpstreamPullPrompt) {
             .color(theme::fg_secondary()),
         );
     }
+}
+
+/// 绘制拉取指定远程分支窗口的内容区
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `root`：仓库根目录
+/// - `prompt`：窗口可编辑状态
+/// - `action`：收集用户动作
+/// - `close`：收集关闭标记
+fn draw_pull_from_body(
+    ui: &mut Ui,
+    root: &Path,
+    prompt: &mut PullFromPrompt,
+    action: &mut Option<PullFromAction>,
+    close: &mut bool,
+) {
+    if prompt.remotes.is_empty() {
+        ui.label(
+            RichText::new("当前仓库还没有配置远程仓库，无法拉取远程分支")
+                .size(12.5)
+                .color(theme::yellow()),
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui.add(primary_dialog_button("去添加远程地址")).clicked() {
+                *action = Some(PullFromAction::AddRemote);
+            }
+            if ui.add(secondary_dialog_button("取消")).clicked() {
+                *close = true;
+            }
+        });
+        return;
+    }
+    draw_pull_from_pickers(ui, root, prompt);
+    ui.add_space(10.0);
+    ui.checkbox(
+        &mut prompt.rebase,
+        RichText::new("使用变基方式拉取（git pull --rebase，不改上游绑定）").size(12.0),
+    );
+    ui.add_space(10.0);
+    draw_pull_from_preview(ui, prompt);
+    ui.add_space(14.0);
+    draw_pull_from_buttons(ui, prompt, action, close);
+}
+
+/// 绘制拉取指定远程分支窗口的远程与分支选择行
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `root`：仓库根目录
+/// - `prompt`：窗口可编辑状态
+fn draw_pull_from_pickers(ui: &mut Ui, root: &Path, prompt: &mut PullFromPrompt) {
+    let remote_names = prompt.remotes.clone();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("远程").size(12.0).color(theme::fg_secondary()));
+        egui::ComboBox::from_id_salt("pull_from_remote")
+            .selected_text(if prompt.selected_remote.is_empty() {
+                "未选择".to_string()
+            } else {
+                prompt.selected_remote.clone()
+            })
+            .width(130.0)
+            .show_ui(ui, |ui| {
+                for remote in &remote_names {
+                    if ui.selectable_label(prompt.selected_remote == *remote, remote).clicked() {
+                        prompt.selected_remote = remote.clone();
+                        let head = creds::remote_head_branch(root, remote);
+                        prompt.remote_branch = recovery::default_remote_branch_for(
+                            &prompt.remote_branches,
+                            remote,
+                            &prompt.branch,
+                            &head,
+                        );
+                        ui.close();
+                    }
+                }
+            });
+        ui.label(RichText::new("远程分支").size(12.0).color(theme::fg_secondary()));
+        let candidates = upstream_branch_candidates(
+            &prompt.remote_branches,
+            &prompt.selected_remote,
+            &prompt.branch,
+            &prompt.remote_branch,
+        );
+        egui::ComboBox::from_id_salt("pull_from_branch")
+            .selected_text(if prompt.remote_branch.is_empty() {
+                "输入或选择分支".to_string()
+            } else {
+                prompt.remote_branch.clone()
+            })
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                ui.set_min_width(210.0);
+                ui.add(form_text_edit(
+                    egui::TextEdit::singleline(&mut prompt.remote_branch).hint_text("分支名，可手动输入"),
+                ));
+                ui.separator();
+                for candidate in &candidates {
+                    if ui.selectable_label(prompt.remote_branch == *candidate, candidate).clicked() {
+                        prompt.remote_branch = candidate.clone();
+                        ui.close();
+                    }
+                }
+            });
+    });
+    let current_target = (prompt.selected_remote.clone(), prompt.remote_branch.clone());
+    if prompt.checked_target != current_target {
+        prompt.unrelated_reason =
+            pull_from_unrelated_block(root, &prompt.selected_remote, &prompt.remote_branch);
+        prompt.checked_target = current_target;
+    }
+}
+
+/// 绘制拉取指定远程分支窗口的方向与命令预览
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：窗口当前选择
+fn draw_pull_from_preview(ui: &mut Ui, prompt: &PullFromPrompt) {
+    egui::Frame::NONE
+        .fill(theme::bg_card())
+        .stroke(Stroke::new(1.0, theme::border_soft()))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!(
+                    "拉取方向：{}/{}  →  合并进当前分支 {}",
+                    prompt.selected_remote, prompt.remote_branch, prompt.branch
+                ))
+                .size(12.5)
+                .strong()
+                .color(theme::fg_bright()),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "等价命令：{}",
+                    recovery::pull_once_command(
+                        &prompt.selected_remote,
+                        &prompt.remote_branch,
+                        prompt.rebase
+                    )
+                ))
+                .size(12.0)
+                .color(theme::fg_secondary()),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("不会修改当前分支的上游配置，也不会改动或推送到其他分支")
+                    .size(11.5)
+                    .color(theme::fg_muted()),
+            );
+            if let Some(reason) = &prompt.unrelated_reason {
+                ui.add_space(6.0);
+                ui.label(RichText::new(reason).size(12.0).color(theme::yellow()));
+            }
+        });
+}
+
+/// 绘制拉取指定远程分支窗口底部按钮
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：窗口当前选择
+/// - `action`：收集用户动作
+/// - `close`：收集关闭标记
+fn draw_pull_from_buttons(
+    ui: &mut Ui,
+    prompt: &PullFromPrompt,
+    action: &mut Option<PullFromAction>,
+    close: &mut bool,
+) {
+    let ready = !prompt.selected_remote.is_empty()
+        && !prompt.remote_branch.trim().is_empty()
+        && prompt.unrelated_reason.is_none();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        if ui.add_enabled(ready, primary_dialog_button("拉取到当前分支")).clicked() {
+            *action = Some(PullFromAction::Run);
+        }
+        if ui
+            .add_enabled(
+                !prompt.selected_remote.is_empty(),
+                egui::Button::new("仅获取该远程更新").min_size(Vec2::new(116.0, 30.0)),
+            )
+            .on_hover_text("只执行 git fetch <远程> --prune 更新快照，不合并代码")
+            .clicked()
+        {
+            *action = Some(PullFromAction::FetchOnly);
+        }
+        if ui.add(secondary_dialog_button("取消")).clicked() {
+            *close = true;
+        }
+    });
 }
 
 /// 绘制无上游拉取弹窗的两种处理方式单选
@@ -14789,6 +15293,125 @@ mod tests {
 
         workspace.apply_bar_action(BarAction::ToggleCmdLog, &ctx);
         assert!(!workspace.show_cmd_log);
+    }
+
+    /// 验证显式推送参数组装与上游目标分支解析
+    #[test]
+    fn push_target_spec_and_args_are_explicit() {
+        assert_eq!(
+            explicit_push_args("origin", "web:refs/heads/web", true, false),
+            vec!["push", "-u", "origin", "web:refs/heads/web"]
+        );
+        assert_eq!(
+            explicit_push_args("origin", "main:refs/heads/main", false, true),
+            vec!["push", "--force-with-lease", "origin", "main:refs/heads/main"]
+        );
+        let dir = test_repo("push_target_spec");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.join("bare_remote");
+        repo::git(&dir, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+        creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        creds::set_branch_upstream(&dir, "main", "origin", "custom-release").unwrap();
+        let (remote, refspec, set_up) = push_target_spec(&dir, "main", true, "other").unwrap();
+        assert_eq!((remote.as_str(), refspec.as_str(), set_up), ("origin", "main:refs/heads/custom-release", false));
+        let (remote2, refspec2, set_up2) = push_target_spec(&dir, "main", false, "origin").unwrap();
+        assert_eq!((remote2.as_str(), refspec2.as_str(), set_up2), ("origin", "main:refs/heads/main", true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证配置 push.default=matching 时推送当前分支也不会改动远程 main
+    #[test]
+    fn push_op_only_updates_target_branch_even_with_matching_default() {
+        let dir = test_repo("push_isolate");
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "base.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.join("bare.git");
+        repo::git(&dir, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+        creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        execute_op(&dir, Op::Push {
+            branch: "main".into(), has_upstream: false, remote: "origin".into(), force: false,
+        })
+        .unwrap();
+        let base_sha = repo::git(&dir, &["rev-parse", "main"]).unwrap().trim().to_string();
+        std::fs::write(dir.join("main_only.txt"), "local\n").unwrap();
+        repo::git(&dir, &["add", "main_only.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "local main extra"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "-b", "work"]).unwrap();
+        std::fs::write(dir.join("work.txt"), "work\n").unwrap();
+        repo::git(&dir, &["add", "work.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "work commit"]).unwrap();
+        repo::git(&dir, &["config", "push.default", "matching"]).unwrap();
+        execute_op(&dir, Op::Push {
+            branch: "work".into(), has_upstream: false, remote: "origin".into(), force: false,
+        })
+        .unwrap();
+        let bare_work = repo::git(&dir, &["ls-remote", "--heads", bare.to_str().unwrap(), "work"]).unwrap();
+        let bare_main = repo::git(&dir, &["ls-remote", "--heads", bare.to_str().unwrap(), "main"]).unwrap();
+        let work_sha = repo::git(&dir, &["rev-parse", "work"]).unwrap().trim().to_string();
+        assert!(bare_work.starts_with(&work_sha), "远程 work 应为本地 work 提交：{bare_work}");
+        assert!(bare_main.starts_with(&base_sha), "远程 main 不应被 matching 顺带推送：{bare_main}");
+        assert_eq!(creds::get_identity(&dir, "branch.work.merge"), "refs/heads/work");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证只获取指定远程时不抓取其他远程的新分支，获取全部时才补齐
+    #[test]
+    fn fetch_remote_op_fetches_only_selected_remote() {
+        let dir = test_repo("fetch_one_remote");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare_a = dir.join("bare_a.git");
+        let bare_b = dir.join("bare_b.git");
+        for bare in [&bare_a, &bare_b] {
+            repo::git(&dir, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+            repo::git(&dir, &["push", "-q", bare.to_str().unwrap(), "main"]).unwrap();
+        }
+        repo::git(&bare_b, &["branch", "extra", "main"]).unwrap();
+        creds::add_remote(&dir, "alpha", bare_a.to_str().unwrap()).unwrap();
+        creds::add_remote(&dir, "beta", bare_b.to_str().unwrap()).unwrap();
+        execute_op(&dir, Op::FetchRemote("alpha".into())).unwrap();
+        assert!(repo::git(&dir, &["rev-parse", "--verify", "refs/remotes/alpha/main"]).is_ok());
+        assert!(repo::git(&dir, &["rev-parse", "--verify", "refs/remotes/beta/extra"]).is_err());
+        let roundtrip = RetryableOp::from_op(&Op::FetchRemote("alpha".into())).unwrap().to_op();
+        assert!(matches!(roundtrip, Op::FetchRemote(name) if name == "alpha"));
+        execute_op(&dir, Op::Fetch).unwrap();
+        assert!(repo::git(&dir, &["rev-parse", "--verify", "refs/remotes/beta/extra"]).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证拉取无共同祖先的远程分支被拦截且当前分支与上游配置不变
+    #[test]
+    fn pull_from_blocks_unrelated_root_and_preserves_branch() {
+        let dir = test_repo("pull_unrelated_guard");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.join("bare.git");
+        repo::git(&dir, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+        creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        execute_op(&dir, Op::Push {
+            branch: "main".into(), has_upstream: false, remote: "origin".into(), force: false,
+        })
+        .unwrap();
+        repo::git(&dir, &["fetch", "-q", "origin"]).unwrap();
+        let tree = repo::git(&dir, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let orphan_sha = repo::git(&dir, &["commit-tree", tree.trim(), "-m", "independent root"]).unwrap();
+        let orphan_sha = orphan_sha.trim().to_string();
+        repo::git(&dir, &["update-ref", "refs/remotes/origin/unrelated", &orphan_sha]).unwrap();
+        let head_before = repo::git(&dir, &["rev-parse", "HEAD"]).unwrap();
+        let err = execute_op(&dir, Op::PullFrom {
+            remote: "origin".into(), branch: "unrelated".into(), rebase: false,
+        })
+        .unwrap_err();
+        assert!(err.contains("没有共同祖先"), "{err}");
+        assert_eq!(repo::git(&dir, &["rev-parse", "HEAD"]).unwrap(), head_before);
+        assert_eq!(creds::get_identity(&dir, "branch.main.merge"), "refs/heads/main");
+        assert!(pull_from_unrelated_block(&dir, "origin", "main").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 验证仅本次拉取参数组装与上游拉取参数组装互不混淆
