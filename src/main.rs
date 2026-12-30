@@ -9,6 +9,7 @@ mod diff;
 mod dock;
 mod file_tree;
 mod format;
+mod git_msg;
 mod graph_layout;
 mod graph_view;
 mod rebase;

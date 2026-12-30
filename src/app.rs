@@ -109,61 +109,6 @@ fn execute_op(root: &Path, op: Op) -> Result<String, String> {
     execute_op_env(root, op, &[])
 }
 
-/// 根据 git 报错补充可操作的中文提示
-///
-/// # 参数
-/// - `stderr`：git 的错误输出
-///
-/// # 返回值
-/// 命中网络或认证错误时返回提示片段，否则返回空串
-fn git_error_hint(stderr: &str) -> &'static str {
-    let lower = stderr.to_ascii_lowercase();
-    const NETWORK: &[&str] = &[
-        "connection was reset",
-        "recv failure",
-        "send failure",
-        "failed to connect",
-        "connection timed out",
-        "operation timed out",
-        "could not resolve host",
-        "failed to receive handshake",
-        "empty reply from server",
-        "network is unreachable",
-        "connection refused",
-        "proxy connect",
-        "ssl_connect",
-        "ssl_error",
-        "gnutls",
-        "openssl",
-        "tls",
-    ];
-    if NETWORK.iter().any(|needle| lower.contains(needle)) {
-        return "。看起来是网络连不上远程主机：可打开「设置 → 身份、远程、分支跟踪与凭据…」在「Git 网络代理」填写本机代理（如 http://127.0.0.1:7890），或把该远程转为 SSH 后重试";
-    }
-    const AUTH: &[&str] = &[
-        "authentication failed",
-        "could not read username",
-        "permission denied",
-        "returned error: 401",
-        "returned error: 403",
-        "returned error: 407",
-        "support for password authentication was removed",
-        "terminal prompts disabled",
-    ];
-    if AUTH.iter().any(|needle| lower.contains(needle)) {
-        return "。认证失败：HTTPS 推送需用访问令牌（或 credential.helper），也可在「设置 → 身份、远程、分支跟踪与凭据…」选择 SSH 密钥并把远程转为 SSH";
-    }
-    if lower.contains("non-fast-forward")
-        || lower.contains("fetch first")
-        || (lower.contains("rejected") && lower.contains("fast-forward"))
-    {
-        return "。远程分支有本地没有的提交：若分叉来自本地改写提交（更改提交信息或交互式 rebase），再次点击推送可按提示强制推送覆盖远程；否则请先拉取合并";
-    }
-    if lower.contains("stale info") {
-        return "。远程分支在本地获取之后又有更新，强制推送被拒绝：请先获取或拉取远程更新后再决定是否覆盖";
-    }
-    ""
-}
 
 /// 统计本地 HEAD 相对上游分支的落后与领先提交数
 ///
@@ -421,8 +366,7 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             Ok(format!("已把分支 {old} 重命名为 {new}"))
         }
         Op::DeleteRemoteBranch { remote, branch } => {
-            git(root, &["push", remote.as_str(), "--delete", branch.as_str()])
-                .map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
+            git(root, &["push", remote.as_str(), "--delete", branch.as_str()])?;
             Ok(format!("已删除远程分支 {remote}/{branch}"))
         }
         Op::Merge { target, no_ff, squash } => {
@@ -488,8 +432,7 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             Ok(format!("已删除暂存 {selector}"))
         }
         Op::Fetch => {
-            git(root, &["fetch", "--all", "--prune"])
-                .map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
+            git(root, &["fetch", "--all", "--prune"])?;
             Ok("已获取远程更新".to_string())
         }
         Op::Pull { rebase } => {
@@ -497,7 +440,7 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             if rebase {
                 args.push("--rebase");
             }
-            git(root, &args).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
+            git(root, &args)?;
             Ok(if rebase {
                 "拉取并变基完成".to_string()
             } else {
@@ -515,7 +458,7 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
                 if force {
                     args.push("--force-with-lease");
                 }
-                git(root, &args).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
+                git(root, &args)?;
             } else if remote.is_empty() {
                 return Err("这个仓库没有配置远程（remote），无法推送".to_string());
             } else {
@@ -526,12 +469,7 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
                 args.push("-u");
                 args.push(remote.as_str());
                 args.push(branch.as_str());
-                git(root, &args).map_err(|e| {
-                    format!(
-                        "已尝试推送并设置 {remote}/{branch}：{e}{}",
-                        git_error_hint(&e)
-                    )
-                })?;
+                git(root, &args).map_err(|e| format!("已尝试推送并设置 {remote}/{branch}：{e}"))?;
             }
             Ok(if force {
                 "已强制推送，远程分支已更新为本地历史".to_string()
@@ -1482,6 +1420,8 @@ struct Workspace {
     cmd_log_only_failed: bool,
     /// 命令历史是否显示 diff、status 等只读查询命令，默认只显示仓库操作
     cmd_log_show_queries: bool,
+    /// 命令历史详情输出区是否优先显示中文说明
+    cmd_log_show_zh: bool,
     /// 命令历史当前选中的记录编号
     cmd_log_selected: Option<u64>,
     /// 工作区文件树模型与展开筛选状态
@@ -1728,6 +1668,7 @@ impl Workspace {
             cmd_log_filter: String::new(),
             cmd_log_only_failed: false,
             cmd_log_show_queries: false,
+            cmd_log_show_zh: true,
             cmd_log_selected: None,
             file_tree: FileTree::default(),
             file_selected: None,
@@ -1767,7 +1708,10 @@ impl Workspace {
     /// # 参数
     /// - `text`：提示文本
     /// - `error`：是否作为错误提示
-    fn set_toast(&mut self, text: String, error: bool) {
+    fn set_toast(&mut self, mut text: String, error: bool) {
+        if error {
+            text = crate::git_msg::summarize_error(&text);
+        }
         self.toast = Some(Toast {
             text,
             error,
@@ -4237,7 +4181,7 @@ impl Workspace {
         let Some(rx) = state.test_rx.as_ref() else { return };
         match rx.try_recv() {
             Ok(output) => {
-                state.test_output = Some(output);
+                state.test_output = Some(crate::git_msg::translate_output(&output));
                 state.testing = false;
                 state.test_rx = None;
                 ctx.request_repaint();
@@ -7651,6 +7595,7 @@ impl Workspace {
                 Stroke::new(1.0, theme::border_soft()),
             );
             let right_w = ui.available_width().max(60.0);
+            let mut show_zh = self.cmd_log_show_zh;
             ui.allocate_ui_with_layout(
                 Vec2::new(right_w, body_h),
                 Layout::top_down(Align::Min),
@@ -7660,9 +7605,10 @@ impl Workspace {
                         .find(|rec| Some(rec.id) == selected)
                         .or_else(|| filtered.first())
                         .map(|rec| rec.as_ref());
-                    cmd_log_detail(ui, current, self.ui_key);
+                    cmd_log_detail(ui, current, self.ui_key, &mut show_zh);
                 },
             );
+            self.cmd_log_show_zh = show_zh;
         });
         if let Some(id) = picked {
             self.cmd_log_selected = Some(id);
@@ -10534,7 +10480,8 @@ fn cmd_log_row(ui: &mut Ui, rec: &cmd_log::CmdRecord, selected: bool) -> bool {
 /// - `ui`：详情所在界面
 /// - `rec`：当前选中的命令记录，未选中时为 None
 /// - `ui_key`：工作区编号，用于隔离滚动与输入状态标识
-fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64) {
+/// - `show_zh`：是否显示中文说明文本并在复制输出时复制当前文本
+fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64, show_zh: &mut bool) {
     let Some(rec) = rec else {
         ui.add_space(10.0);
         ui.label(
@@ -10543,6 +10490,11 @@ fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64) {
                 .color(theme::fg_muted()),
         );
         return;
+    };
+    let output_text = if *show_zh {
+        crate::git_msg::translate_output(&rec.combined_output())
+    } else {
+        rec.combined_output()
     };
     egui::Frame::NONE
         .fill(theme::bg_panel_alt())
@@ -10574,19 +10526,17 @@ fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64) {
                         ui.ctx().copy_text(rec.command_text.clone());
                     }
                     if ui
-                        .add_enabled(
-                            !rec.stdout.is_empty() || !rec.stderr.is_empty(),
-                            egui::Button::new("复制输出"),
-                        )
+                        .add_enabled(!output_text.is_empty(), egui::Button::new("复制输出"))
                         .clicked()
                     {
-                        ui.ctx().copy_text(rec.combined_output());
+                        ui.ctx().copy_text(output_text.clone());
                     }
+                    ui.checkbox(show_zh, "中文说明");
                 });
             });
         });
     cmd_log_meta_grid(ui, rec, ui_key);
-    cmd_log_output_box(ui, rec, ui_key);
+    cmd_log_output_box(ui, &output_text, ui_key);
 }
 
 /// 绘制命令详情中的命令行与工作目录元信息网格
@@ -10638,12 +10588,12 @@ fn cmd_log_meta_grid(ui: &mut Ui, rec: &cmd_log::CmdRecord, ui_key: u64) {
 ///
 /// # 参数
 /// - `ui`：输出区所在界面
-/// - `rec`：命令记录
+/// - `output`：要显示的命令输出文本（原文或中文说明）
 /// - `ui_key`：工作区编号
-fn cmd_log_output_box(ui: &mut Ui, rec: &cmd_log::CmdRecord, ui_key: u64) {
+fn cmd_log_output_box(ui: &mut Ui, output: &str, ui_key: u64) {
     let box_h = (ui.available_height() - 6.0).max(40.0);
     let text_w = (ui.available_width() - 28.0).max(40.0);
-    let mut text = rec.combined_output();
+    let mut text = output.to_string();
     if text.is_empty() {
         ui.label(
             RichText::new("（该命令没有文本输出）")
@@ -10653,7 +10603,7 @@ fn cmd_log_output_box(ui: &mut Ui, rec: &cmd_log::CmdRecord, ui_key: u64) {
         return;
     }
     ScrollArea::vertical()
-        .id_salt(("cmd_log_output_scroll", ui_key, rec.id))
+        .id_salt(("cmd_log_output_scroll", ui_key, output.len()))
         .auto_shrink([false, false])
         .max_height(box_h)
         .show(ui, |ui| {
@@ -13107,7 +13057,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.contains("远程分支有本地没有的提交"), "{err}");
+        assert!(crate::git_msg::translate_output(&err).contains("推送被拒绝"), "{err}");
         execute_op(
             &dir,
             Op::Push {
@@ -13147,12 +13097,12 @@ mod tests {
         .unwrap_err();
         assert!(!err.contains("没有配置远程"), "{err}");
         assert!(err.contains("已尝试推送并设置 origin/main"), "{err}");
-        // 网络失败附带可操作的提示，而不只是原始 fatal 信息
+        // 网络失败附带可操作的中文提示，而不只是原始 fatal 信息
         let reset = "fatal: unable to access 'https://github.com/x/y.git/': Recv failure: Connection was reset";
-        assert!(git_error_hint(reset).contains("Git 网络代理"));
+        assert!(crate::git_msg::advice_for(reset).unwrap().contains("网络代理"));
         let auth = "fatal: Authentication failed for 'https://github.com/x/y.git/'";
-        assert!(git_error_hint(auth).contains("访问令牌"));
-        assert!(git_error_hint("fatal: something unrelated").is_empty());
+        assert!(crate::git_msg::advice_for(auth).unwrap().contains("访问令牌"));
+        assert!(crate::git_msg::advice_for("fatal: something unrelated").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

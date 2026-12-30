@@ -1107,6 +1107,8 @@ pub fn git_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Stri
     for (key, value) in envs {
         command.env(key, value);
     }
+    // 内部解析与提示匹配统一使用英文输出，中文展示由界面层负责
+    command.env("LC_ALL", "C");
     run_git(&mut command, args.first().unwrap_or(&""))
 }
 
@@ -1134,6 +1136,7 @@ pub fn git_clone(url: &str, dir: &Path, envs: &[(&str, &str)]) -> Result<String,
     for (key, value) in envs {
         command.env(key, value);
     }
+    command.env("LC_ALL", "C");
     run_git(&mut command, "clone")
 }
 
