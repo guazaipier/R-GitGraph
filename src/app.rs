@@ -743,6 +743,7 @@ struct Job {
 /// 后台打开仓库任务的接收端与目标信息
 struct OpeningRepo {
     label: String,
+    open_path: PathBuf,
     target_key: PathBuf,
     announce: bool,
     rx: Receiver<Result<OpenedRepo, String>>,
@@ -1323,6 +1324,12 @@ struct Config {
     /// 是否显示 Git 命令历史面板
     #[serde(default)]
     show_cmd_log: bool,
+    /// 上次退出或操作结束时打开的仓库根路径列表
+    #[serde(default)]
+    open_repos: Vec<String>,
+    /// 当前激活的仓库标签根路径
+    #[serde(default)]
+    active_repo: Option<String>,
 }
 
 /// serde 默认值辅助函数
@@ -1362,6 +1369,68 @@ fn config_path() -> Option<PathBuf> {
         }
         None
     }
+}
+
+/// 从配置文件读取已保存的配置
+///
+/// # 返回值
+/// 读取并解析成功时返回配置，文件不存在或格式损坏时为 None
+fn read_config() -> Option<Config> {
+    config_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| serde_json::from_str::<Config>(&text).ok())
+}
+
+/// 把配置写入配置文件，必要时先创建父目录
+///
+/// # 参数
+/// - `config`：待写入的配置
+fn write_config(config: &Config) {
+    let Some(path) = config_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(config) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// 从命令行参数中提取显式传入的仓库路径，忽略 --cmd 等选项及其取值
+///
+/// # 参数
+/// - `args`：不含程序名的命令行参数列表
+///
+/// # 返回值
+/// 首个非选项的路径参数，未传入时为 None
+fn cli_repo_arg(args: &[String]) -> Option<PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--cmd" {
+            iter.next();
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        if !arg.trim().is_empty() {
+            return Some(PathBuf::from(arg));
+        }
+    }
+    None
+}
+
+/// 取工作区当前对应的仓库路径，已打开会话用根目录，加载中用请求路径
+///
+/// # 参数
+/// - `ws`：工作区
+///
+/// # 返回值
+/// 仓库路径，纯空白欢迎工作区为 None
+fn workspace_tab_root(ws: &Workspace) -> Option<PathBuf> {
+    ws.session
+        .as_ref()
+        .map(|s| s.root.clone())
+        .or_else(|| ws.opening.as_ref().map(|o| o.open_path.clone()))
 }
 
 /* ============================================================================================
@@ -1706,13 +1775,10 @@ impl Workspace {
         });
     }
 
-    /// 把最近仓库与界面偏好写入配置文件
+    /// 把最近仓库与界面偏好写入配置文件，保留磁盘上的打开标签列表
     fn save_config(&self) {
-        let Some(path) = config_path() else { return };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let config = Config {
+        let existing = read_config();
+        write_config(&Config {
             recent: self.recent.clone(),
             show_details: self.show_details,
             show_files: self.show_files,
@@ -1722,10 +1788,9 @@ impl Workspace {
             dock_layout: self.dock_layout.clone(),
             light_theme: self.light_theme,
             show_cmd_log: self.show_cmd_log,
-        };
-        if let Ok(text) = serde_json::to_string_pretty(&config) {
-            let _ = std::fs::write(path, text);
-        }
+            open_repos: existing.as_ref().map(|c| c.open_repos.clone()).unwrap_or_default(),
+            active_repo: existing.and_then(|c| c.active_repo),
+        });
     }
 
     /// 按当前仓库根路径载入该仓库单独保存的 SSH 私钥设置
@@ -1827,6 +1892,7 @@ impl Workspace {
             .unwrap_or_else(|| path.display().to_string());
         let (tx, rx) = channel::<Result<OpenedRepo, String>>();
         let repaint_ctx = ctx.clone();
+        let path_for_task = path.clone();
         std::thread::spawn(move || {
             let result = load_repo_for_open(path, known_dirs, announce);
             let _ = tx.send(result);
@@ -1834,6 +1900,7 @@ impl Workspace {
         });
         self.opening = Some(OpeningRepo {
             label,
+            open_path: path_for_task,
             target_key,
             announce,
             rx,
@@ -7860,18 +7927,13 @@ impl GitGraphApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         command::bind_context(&cc.egui_ctx);
         theme::install_fonts(&cc.egui_ctx);
-        let config = config_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|text| serde_json::from_str::<Config>(&text).ok());
+        let config = read_config();
         theme::apply_theme(&cc.egui_ctx, config.as_ref().map(|c| c.light_theme).unwrap_or(false));
         let mut app = Self::from_config(config);
-        // 命令行参数优先于当前目录
-        let start = std::env::args()
-            .skip(1)
-            .find(|a| !a.starts_with('-'))
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok());
-        if let Some(path) = start {
+        // 无参数时恢复上次会话标签，不再拿进程工作目录兜底打开；显式路径参数最后打开并置顶激活
+        app.restore_saved_session(&cc.egui_ctx);
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(path) = cli_repo_arg(&args) {
             app.open_repo_tab(&path, &cc.egui_ctx, false);
         }
         app
@@ -8062,6 +8124,7 @@ impl GitGraphApp {
             return;
         }
         self.active = index;
+        self.save_session_config();
         self.update_window_title(ctx);
         ctx.request_repaint();
     }
@@ -8092,6 +8155,7 @@ impl GitGraphApp {
         } else if self.active >= self.workspaces.len() {
             self.active = self.workspaces.len() - 1;
         }
+        self.save_session_config();
         self.update_window_title(ctx);
         ctx.request_repaint();
     }
@@ -8155,6 +8219,7 @@ impl GitGraphApp {
                 };
                 self.workspaces[index].set_toast(message.to_string(), false);
             }
+            self.save_session_config();
             ctx.request_repaint();
             return;
         }
@@ -8166,6 +8231,7 @@ impl GitGraphApp {
             .unwrap_or(false);
         if active_is_empty {
             self.workspaces[self.active].open_repo(path, ctx, announce);
+            self.save_session_config();
             self.update_window_title(ctx);
             ctx.request_repaint();
             return;
@@ -8175,9 +8241,93 @@ impl GitGraphApp {
         if workspace.opening.is_some() {
             self.workspaces.push(workspace);
             self.active = self.workspaces.len() - 1;
+            self.save_session_config();
             self.update_window_title(ctx);
             ctx.request_repaint();
         }
+    }
+
+    /// 按当前工作区保存打开的仓库标签与激活标签，同时同步顶层界面偏好
+    fn save_session_config(&mut self) {
+        if self.active < self.workspaces.len() {
+            self.collect_shared(self.active);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut open_repos = Vec::new();
+        for ws in &self.workspaces {
+            if let Some(root) = workspace_tab_root(ws) {
+                if seen.insert(repo_config_key(&root)) {
+                    open_repos.push(root.to_string_lossy().to_string());
+                }
+            }
+        }
+        let active_repo = self
+            .workspaces
+            .get(self.active)
+            .and_then(workspace_tab_root)
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| open_repos.first().cloned());
+        write_config(&Config {
+            recent: self.recent.clone(),
+            show_details: self.show_details,
+            show_files: self.show_files,
+            side_by_side: self.side_by_side,
+            ssh_key: self.ssh_key.clone(),
+            repo_ssh_keys: self.repo_ssh_keys.clone(),
+            dock_layout: self.dock_layout.clone(),
+            light_theme: self.light_theme,
+            show_cmd_log: self.show_cmd_log,
+            open_repos,
+            active_repo,
+        });
+    }
+
+    /// 从磁盘配置读取上次会话并恢复打开的仓库标签
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn restore_saved_session(&mut self, ctx: &egui::Context) {
+        let config = read_config();
+        let open_repos = config.as_ref().map(|c| c.open_repos.clone()).unwrap_or_default();
+        let active_repo = config.and_then(|c| c.active_repo);
+        self.restore_open_repos(open_repos, active_repo, ctx);
+    }
+
+    /// 启动时按配置恢复上次打开的仓库标签与激活标签，空列表时保持欢迎页
+    ///
+    /// # 参数
+    /// - `open_repos`：上次保存的仓库路径列表
+    /// - `active_repo`：上次激活的仓库路径
+    /// - `ctx`：egui 上下文
+    fn restore_open_repos(
+        &mut self,
+        open_repos: Vec<String>,
+        active_repo: Option<String>,
+        ctx: &egui::Context,
+    ) {
+        for path in &open_repos {
+            if path.trim().is_empty() || !Path::new(path).is_dir() {
+                continue;
+            }
+            self.open_repo_tab(Path::new(path), ctx, false);
+        }
+        if !open_repos.iter().any(|p| Path::new(p).is_dir()) {
+            return;
+        }
+        let active_key = active_repo.map(|p| repo_config_key(Path::new(&p)));
+        let index = active_key
+            .and_then(|key| {
+                self.workspaces.iter().position(|ws| {
+                    workspace_tab_root(ws)
+                        .map(|root| repo_config_key(&root) == key)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(0);
+        if index < self.workspaces.len() {
+            self.active = index;
+        }
+        self.save_session_config();
     }
 
     /// 在自绘标题栏左侧绘制菜单入口、仓库标签与新建下拉
@@ -8498,6 +8648,14 @@ impl eframe::App for GitGraphApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show_chrome(ui);
     }
+
+    /// 窗口关闭退出前兜底保存当前打开的仓库标签与激活标签
+    ///
+    /// # 参数
+    /// - `_gl`：glow 上下文，退出保存不依赖 OpenGL 资源
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session_config();
+    }
 }
 
 impl GitGraphApp {
@@ -8529,6 +8687,7 @@ impl GitGraphApp {
             {
                 self.recent = recent;
             }
+            self.save_session_config();
             self.update_window_title(&ctx);
         }
         let pending_cmds = command::take_inbox();
@@ -12025,6 +12184,121 @@ mod tests {
         assert!(workspace.details.is_some());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 验证命令行解析忽略 --cmd 与其命令文本，只取显式路径参数
+    #[test]
+    fn cli_repo_arg_ignores_cmd_payload_and_flags() {
+        let to_args = |items: &[&str]| {
+            items.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        };
+        assert!(cli_repo_arg(&to_args(&[])).is_none());
+        assert!(cli_repo_arg(&to_args(&["--stdio"])).is_none());
+        assert!(cli_repo_arg(&to_args(&["--cmd", "repo.open --path D:/x"])).is_none());
+        assert_eq!(
+            cli_repo_arg(&to_args(&["--cmd", "tab.list", "D:/repo"])),
+            Some(PathBuf::from("D:/repo"))
+        );
+        assert_eq!(
+            cli_repo_arg(&to_args(&["--stdio", "--other", "D:/work"])),
+            Some(PathBuf::from("D:/work"))
+        );
+    }
+
+    /// 验证打开标签列表持久化与缺字段读取，且工作区偏好保存不覆盖标签列表
+    #[test]
+    fn config_open_repos_roundtrip_and_workspace_save_preserves() {
+        let _cfg = TestConfigDirGuard::new("open_repos_cfg");
+        write_config(&Config {
+            light_theme: false,
+            open_repos: vec!["D:/repo_a".to_string(), "D:/repo_b".to_string()],
+            active_repo: Some("D:/repo_b".to_string()),
+            ..Default::default()
+        });
+        let loaded = read_config().expect("配置应能读取");
+        assert_eq!(loaded.open_repos, vec!["D:/repo_a", "D:/repo_b"]);
+        assert_eq!(loaded.active_repo.as_deref(), Some("D:/repo_b"));
+
+        let plain: Config = serde_json::from_str(r#"{"recent":["D:/x"]}"#).unwrap();
+        assert!(plain.open_repos.is_empty());
+        assert!(plain.active_repo.is_none());
+
+        let mut app = GitGraphApp::from_config(read_config());
+        app.workspaces[0].light_theme = true;
+        app.workspaces[0].save_config();
+        let after = read_config().expect("工作区保存后配置仍可读");
+        assert!(after.light_theme);
+        assert_eq!(after.open_repos, vec!["D:/repo_a", "D:/repo_b"]);
+        assert_eq!(after.active_repo.as_deref(), Some("D:/repo_b"));
+    }
+
+    /// 验证启动恢复上次打开的标签与激活项，切换、关闭与退出均同步写盘
+    #[test]
+    fn restore_session_recovers_tabs_active_and_persists_changes() {
+        let _cfg = TestConfigDirGuard::new("restore_tabs_cfg");
+        let repo_a = test_repo("sess_tab_a");
+        let repo_b = test_repo("sess_tab_b");
+        for dir in [&repo_a, &repo_b] {
+            repo::git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        }
+        let a_text = repo_a.to_string_lossy().replace('\\', "/");
+        let b_text = repo_b.to_string_lossy().replace('\\', "/");
+        write_config(&Config {
+            open_repos: vec![
+                a_text.clone(),
+                b_text.clone(),
+                "Z:/ggs_missing_repo".to_string(),
+            ],
+            active_repo: Some(b_text.clone()),
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        let mut app = GitGraphApp::from_config(read_config());
+        app.restore_saved_session(&ctx);
+        app.wait_for_openings(&ctx);
+        app.save_session_config();
+
+        assert_eq!(app.workspaces.len(), 2);
+        assert!(app.workspaces.iter().all(|ws| ws.session.is_some()));
+        let active_root = workspace_tab_root(&app.workspaces[app.active]).unwrap();
+        assert_eq!(repo_config_key(&active_root), repo_config_key(&repo_b));
+
+        app.switch_to(0, &ctx);
+        let after_switch = read_config().unwrap();
+        assert_eq!(after_switch.open_repos.len(), 2);
+        assert_eq!(
+            after_switch.active_repo.map(|p| repo_config_key(Path::new(&p))),
+            Some(repo_config_key(&repo_a))
+        );
+
+        app.close_tab(0, &ctx);
+        let after_close = read_config().unwrap();
+        assert_eq!(after_close.open_repos.len(), 1);
+        assert_eq!(
+            after_close.active_repo.map(|p| repo_config_key(Path::new(&p))),
+            Some(repo_config_key(&repo_b))
+        );
+
+        <GitGraphApp as eframe::App>::on_exit(&mut app, None);
+        let after_exit = read_config().unwrap();
+        assert_eq!(after_exit.open_repos.len(), 1);
+
+        std::fs::remove_dir_all(&repo_a).ok();
+        std::fs::remove_dir_all(&repo_b).ok();
+    }
+
+    /// 验证上次无打开标签时启动保持欢迎页，不再回退打开进程当前目录
+    #[test]
+    fn restore_session_empty_keeps_welcome_without_opening_cwd() {
+        let _cfg = TestConfigDirGuard::new("restore_empty_cfg");
+        write_config(&Config::default());
+        let ctx = egui::Context::default();
+        let mut app = GitGraphApp::from_config(read_config());
+        app.restore_saved_session(&ctx);
+        assert_eq!(app.workspaces.len(), 1);
+        assert!(app.workspaces[0].session.is_none());
+        assert!(app.workspaces[0].opening.is_none());
     }
 
     /// 验证合并差异不在 UI 线程同步构建，而是后台完成后回填缓存

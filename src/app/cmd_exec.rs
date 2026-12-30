@@ -718,6 +718,7 @@ impl super::GitGraphApp {
                 let ws = self.new_empty_workspace();
                 self.workspaces.push(ws);
                 self.active = self.workspaces.len() - 1;
+                self.save_session_config();
                 ctx.request_repaint();
                 Ok(format!("已新建空白标签（序号 {}）", self.active))
             }
