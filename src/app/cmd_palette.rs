@@ -20,14 +20,14 @@ impl Workspace {
     /// - `ui`：工具栏所在界面
     /// - `ctx`：egui 上下文
     pub(super) fn toolbar_search(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        // 右侧开关组与仓库设置菜单预留固定宽度，搜索框占中间剩余空间
-        let right_reserve = 476.0;
-        let search_w = (ui.available_width() - right_reserve).clamp(110.0, 400.0);
-        let search = ui.add(
+        // 右侧开关组与仓库设置按钮预留固定宽度，搜索框占中间剩余空间
+        let right_reserve = 536.0;
+        let search_w = (ui.available_width() - right_reserve).clamp(110.0, 420.0);
+        let search = ui.add(super::form_text_edit(
             TextEdit::singleline(&mut self.filter)
                 .hint_text("搜索提交，或输入 > 命令（如 >浅色、>检出 main）")
                 .desired_width(search_w),
-        );
+        ));
         if self.focus_search {
             search.request_focus();
             self.focus_search = false;

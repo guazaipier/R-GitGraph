@@ -3491,11 +3491,7 @@ impl Workspace {
                                 .size(11.5)
                                 .color(theme::fg_primary()),
                         );
-                        if ui
-                            .small_button("解决冲突…")
-                            .on_hover_text("打开交互式冲突解决编辑器")
-                            .clicked()
-                        {
+                        if ui.button("解决冲突…").clicked() {
                             open_editor = true;
                         }
                     } else {
@@ -4060,41 +4056,44 @@ impl Workspace {
                     .size(12.0)
                     .color(theme::fg_secondary()),
                 );
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label("远程名称");
-                    ui.add(
+                    ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut prompt.name)
                             .hint_text("origin")
                             .desired_width(110.0),
-                    );
+                    ));
                     ui.label("远程地址");
-                    ui.add(
+                    let url_w = (ui.available_width() - 4.0).max(180.0);
+                    ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut prompt.url)
                             .hint_text("https://github.com/owner/repo.git 或 git@github.com:owner/repo.git")
-                            .desired_width(390.0),
-                    );
+                            .desired_width(url_w),
+                    ));
                 });
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 if !prompt.error.is_empty() {
                     ui.label(RichText::new(&prompt.error).size(12.0).color(theme::red()));
                 }
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
                     let ready = !prompt.url.trim().is_empty();
                     if ui
-                        .add_enabled(ready, egui::Button::new("保存并推送"))
+                        .add_enabled(ready, primary_dialog_button("保存并推送"))
                         .clicked()
                     {
                         chosen = Some(true);
                     }
                     if ui
-                        .add_enabled(ready, egui::Button::new("仅保存远程"))
+                        .add_enabled(ready, egui::Button::new("仅保存远程").min_size(Vec2::new(72.0, 30.0)))
                         .clicked()
                     {
                         chosen = Some(false);
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.add(secondary_dialog_button("取消")).clicked() {
                         close = true;
                     }
                 });
@@ -4271,37 +4270,40 @@ impl Workspace {
         let mut close = false;
         let state = self.cred_ui.as_mut().unwrap();
         let resp = egui::Modal::new(Id::new("ggs_credentials")).show(ctx, |ui| {
-            ui.set_width(900.0);
-            ui.set_max_width(900.0);
+            ui.set_width(880.0);
+            ui.set_max_width(880.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("仓库设置")
-                        .size(16.0)
+                        .size(16.5)
                         .strong()
                         .color(theme::fg_bright()),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(root.display().to_string())
-                        .size(11.5)
+                        .size(12.0)
                         .color(theme::fg_muted()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("关闭").clicked() {
+                    if ui
+                        .add(egui::Button::new("关闭").min_size(Vec2::new(68.0, 28.0)))
+                        .clicked()
+                    {
                         close = true;
                     }
                 });
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.separator();
-            ui.add_space(8.0);
-            const BODY_H: f32 = 520.0;
+            ui.add_space(10.0);
+            const BODY_H: f32 = 540.0;
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
                     Vec2::new(156.0, BODY_H),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         let entries = [
                             (CredSection::Identity, "身份"),
                             (CredSection::Remotes, "远程地址"),
@@ -4327,7 +4329,7 @@ impl Workspace {
                     Stroke::new(1.0, theme::border_soft()),
                 );
                 ui.allocate_ui_with_layout(
-                    Vec2::new(702.0, BODY_H),
+                    Vec2::new(706.0, BODY_H),
                     Layout::top_down(Align::Min),
                     |ui| {
                         ScrollArea::vertical()
@@ -4335,7 +4337,7 @@ impl Workspace {
                             .max_height(BODY_H)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.set_width(686.0);
+                                ui.set_width(688.0);
                                 match state.section {
                                     CredSection::Identity => {
                                         cred_identity_page(ui, state, &mut actions)
@@ -4635,14 +4637,14 @@ impl Workspace {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("清除基准").clicked() {
+                        if ui.button("清除基准").clicked() {
                             clear = true;
                         }
                         if active.is_some() {
-                            if ui.small_button("退出比较").clicked() {
+                            if ui.button("退出比较").clicked() {
                                 exit = true;
                             }
-                            if ui.small_button("交换 A ↔ B").clicked() {
+                            if ui.button("交换 A ↔ B").clicked() {
                                 swap = true;
                             }
                         }
@@ -5301,6 +5303,7 @@ impl Workspace {
                         ui.add_space(5.0);
                         ui.add(
                             egui::TextEdit::multiline(&mut self.commit_message)
+                                .margin(Margin::symmetric(8, 6))
                                 .hint_text("提交信息（第一行为标题，空一行后可写正文）")
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
@@ -6311,7 +6314,8 @@ impl Workspace {
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
@@ -6323,7 +6327,8 @@ impl Workspace {
                         if ui
                             .add(
                                 egui::Button::new(RichText::new(confirm_text).color(Color32::WHITE))
-                                    .fill(fill),
+                                    .fill(fill)
+                                    .min_size(Vec2::new(88.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -6369,7 +6374,8 @@ impl Workspace {
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
@@ -6378,7 +6384,8 @@ impl Workspace {
                                 egui::Button::new(
                                     RichText::new("放弃修改并关闭").color(Color32::WHITE),
                                 )
-                                .fill(theme::red().gamma_multiply(0.8)),
+                                .fill(theme::red().gamma_multiply(0.8))
+                                .min_size(Vec2::new(88.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -6429,6 +6436,7 @@ impl Workspace {
                     ui.add_space(8.0);
                     ui.add(
                         egui::TextEdit::multiline(&mut message)
+                            .margin(Margin::symmetric(8, 6))
                             .desired_rows(8)
                             .desired_width(f32::INFINITY)
                             .font(FontId::new(12.5, FontFamily::Monospace)),
@@ -6437,19 +6445,14 @@ impl Workspace {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("保存").color(Color32::WHITE))
-                                    .fill(theme::accent_soft()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_dialog_button("保存")).clicked() {
                             confirmed = true;
                             ui.close();
                         }
@@ -6491,34 +6494,38 @@ impl Workspace {
                 let hint_text = hint.clone();
                 let error_text = error.clone();
                 let resp = egui::Modal::new(Id::new("ggs_input")).show(ctx, |ui| {
-                    ui.set_min_width(380.0);
+                    ui.set_min_width(440.0);
+                    ui.set_max_width(560.0);
                     ui.label(
                         RichText::new(title_text)
-                            .size(15.0)
+                            .size(15.5)
                             .strong()
                             .color(theme::fg_bright()),
                     );
-                    ui.add_space(6.0);
-                    let edit = ui.add(
+                    ui.add_space(8.0);
+                    let edit = ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut value)
                             .hint_text(hint_text)
                             .desired_width(f32::INFINITY),
-                    );
+                    ));
                     if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         confirmed = true;
                     }
                     if matches!(kind, InputKind::Branch) {
+                        ui.add_space(4.0);
                         ui.checkbox(&mut checkout, "创建后立即检出");
                     }
                     if matches!(kind, InputKind::Tag) {
-                        ui.add_space(6.0);
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new("标签说明（可选；填写后创建附注标签）")
                                 .size(12.0)
                                 .color(theme::fg_secondary()),
                         );
+                        ui.add_space(3.0);
                         ui.add(
                             egui::TextEdit::multiline(&mut message)
+                                .margin(Margin::symmetric(8, 6))
                                 .hint_text("例如：发布 0.3.0，包含新功能与问题修复")
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
@@ -6528,19 +6535,14 @@ impl Workspace {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&error_text).color(theme::red()).size(12.0));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("确定").color(Color32::WHITE))
-                                    .fill(theme::accent_soft()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_dialog_button("确定")).clicked() {
                             confirmed = true;
                             ui.close();
                         }
@@ -6612,32 +6614,42 @@ impl Workspace {
                 let mut cancelled = false;
                 let error_text = error.clone();
                 let resp = egui::Modal::new(Id::new("ggs_clone")).show(ctx, |ui| {
-                    ui.set_min_width(480.0);
-                    ui.set_max_width(600.0);
+                    ui.set_min_width(520.0);
+                    ui.set_max_width(640.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
                         RichText::new("克隆仓库")
-                            .size(15.0)
+                            .size(16.0)
                             .strong()
                             .color(theme::fg_bright()),
                     );
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("仓库地址").size(12.0).color(theme::fg_secondary()));
-                    ui.add(
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("仓库地址").size(12.5).color(theme::fg_secondary()));
+                    ui.add_space(5.0);
+                    ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut url)
                             .hint_text("https://github.com/user/repo.git 或 git@github.com:user/repo.git")
                             .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("克隆到目录").size(12.0).color(theme::fg_secondary()));
+                    ));
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("克隆到目录").size(12.5).color(theme::fg_secondary()));
+                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        let button_w = 86.0;
-                        let edit_w = (ui.available_width() - button_w - 6.0).max(120.0);
-                        ui.add(
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let button_w = 108.0;
+                        let edit_w = (ui.available_width() - button_w - 8.0).max(120.0);
+                        ui.add(form_text_edit(
                             egui::TextEdit::singleline(&mut dir)
                                 .hint_text("留空则使用用户目录/仓库名")
                                 .desired_width(edit_w),
-                        );
-                        if ui.button("选择位置…").clicked() {
+                        ));
+                        if ui
+                            .add(
+                                egui::Button::new("选择位置…")
+                                    .min_size(Vec2::new(button_w, 28.0)),
+                            )
+                            .clicked()
+                        {
                             if let Some(folder) = rfd::FileDialog::new()
                                 .set_title("选择克隆位置")
                                 .pick_folder()
@@ -6649,8 +6661,8 @@ impl Workspace {
                             }
                         }
                     });
-                    if let Some(preview) = prepare_clone_target(&url, &dir).ok() {
-                        ui.add_space(4.0);
+                    if let Ok(preview) = prepare_clone_target(&url, &dir) {
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!("目标：{}", preview.1.display()))
                                 .size(11.5)
@@ -6658,24 +6670,17 @@ impl Workspace {
                         );
                     }
                     if !error_text.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("克隆").color(Color32::WHITE),
-                                )
-                                .fill(theme::accent_soft()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_dialog_button("克隆")).clicked() {
                             confirmed = true;
                             ui.close();
                         }
@@ -6711,25 +6716,34 @@ impl Workspace {
                 let mut cancelled = false;
                 let error_text = error.clone();
                 let resp = egui::Modal::new(Id::new("ggs_init")).show(ctx, |ui| {
-                    ui.set_min_width(460.0);
-                    ui.set_max_width(580.0);
+                    ui.set_min_width(520.0);
+                    ui.set_max_width(620.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
                         RichText::new("初始化新仓库")
-                            .size(15.0)
+                            .size(16.0)
                             .strong()
                             .color(theme::fg_bright()),
                     );
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("仓库目录").size(12.0).color(theme::fg_secondary()));
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("仓库目录").size(12.5).color(theme::fg_secondary()));
+                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        let button_w = 86.0;
-                        let edit_w = (ui.available_width() - button_w - 6.0).max(120.0);
-                        ui.add(
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let button_w = 108.0;
+                        let edit_w = (ui.available_width() - button_w - 8.0).max(120.0);
+                        ui.add(form_text_edit(
                             egui::TextEdit::singleline(&mut dir)
                                 .hint_text("例如 C:\\code\\my-project")
                                 .desired_width(edit_w),
-                        );
-                        if ui.button("选择目录…").clicked() {
+                        ));
+                        if ui
+                            .add(
+                                egui::Button::new("选择目录…")
+                                    .min_size(Vec2::new(button_w, 28.0)),
+                            )
+                            .clicked()
+                        {
                             if let Some(folder) = rfd::FileDialog::new()
                                 .set_title("选择新仓库所在目录")
                                 .pick_folder()
@@ -6739,24 +6753,17 @@ impl Workspace {
                         }
                     });
                     if !error_text.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("初始化").color(Color32::WHITE),
-                                )
-                                .fill(theme::accent_soft()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_dialog_button("初始化")).clicked() {
                             confirmed = true;
                             ui.close();
                         }
@@ -6793,45 +6800,41 @@ impl Workspace {
                 let error_text = error.clone();
                 let old_text = old.clone();
                 let resp = egui::Modal::new(Id::new("ggs_rename_branch")).show(ctx, |ui| {
-                    ui.set_min_width(400.0);
+                    ui.set_min_width(460.0);
+                    ui.set_max_width(560.0);
                     ui.label(
                         RichText::new("重命名分支")
-                            .size(15.0)
+                            .size(15.5)
                             .strong()
                             .color(theme::fg_bright()),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new(format!("把本地分支 {old_text} 重命名为："))
                             .size(12.5)
                             .color(theme::fg_secondary()),
                     );
-                    ui.add_space(4.0);
-                    let edit = ui.add(
+                    ui.add_space(6.0);
+                    let edit = ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut value)
                             .hint_text("新的分支名称，例如 feature/login")
                             .desired_width(f32::INFINITY),
-                    );
+                    ));
                     if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         confirmed = true;
                     }
                     if !error_text.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("重命名").color(Color32::WHITE))
-                                    .fill(theme::accent_soft()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_dialog_button("重命名")).clicked() {
                             confirmed = true;
                             ui.close();
                         }
@@ -6912,14 +6915,20 @@ impl Workspace {
                                                     .color(theme::fg_muted()),
                                             );
                                             if ui
-                                                .add_enabled(index > 0, egui::Button::new("↑").small())
+                                                .add_enabled(
+                                                    index > 0,
+                                                    egui::Button::new("↑").min_size(Vec2::new(26.0, 28.0)),
+                                                )
                                                 .on_hover_text("上移（更早执行）")
                                                 .clicked()
                                             {
                                                 move_row = Some((index, index - 1));
                                             }
                                             if ui
-                                                .add_enabled(index + 1 < count, egui::Button::new("↓").small())
+                                                .add_enabled(
+                                                    index + 1 < count,
+                                                    egui::Button::new("↓").min_size(Vec2::new(26.0, 28.0)),
+                                                )
                                                 .on_hover_text("下移（更晚执行）")
                                                 .clicked()
                                             {
@@ -6988,14 +6997,15 @@ impl Workspace {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&error).size(12.0).color(theme::red()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
                         if ui
-                            .button("全部重置为保留")
+                            .add(egui::Button::new("全部重置为保留").min_size(Vec2::new(0.0, 30.0)))
                             .clicked()
                         {
                             for item in items.iter_mut() {
@@ -7006,12 +7016,7 @@ impl Workspace {
                             if ui
                                 .add_enabled(
                                     idle,
-                                    egui::Button::new(
-                                        RichText::new("开始 rebase")
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(theme::accent_soft()),
+                                    primary_dialog_button("开始 rebase"),
                                 )
                                 .clicked()
                             {
@@ -7116,7 +7121,7 @@ impl Workspace {
                 .frame(
                     egui::Frame::NONE
                         .fill(theme::bg_panel_alt())
-                        .inner_margin(Margin::symmetric(8, 5))
+                        .inner_margin(Margin::symmetric(10, 8))
                         .stroke(Stroke::new(1.0, theme::border_soft())),
                 )
                 .show(ui, |ui| self.toolbar(ui, &ctx));
@@ -7347,20 +7352,20 @@ impl Workspace {
     fn files_panel_header(&mut self, ui: &mut Ui, actions: &mut Vec<TreeAction>) {
         let mut filter = self.file_tree.filter().to_string();
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let width = (ui.available_width() - 86.0).max(60.0);
-            let response = ui.add(
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let width = (ui.available_width() - 120.0).max(60.0);
+            let response = ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut filter)
                     .hint_text("筛选文件路径…")
                     .desired_width(width),
-            );
+            ));
             if response.changed() {
                 self.file_tree.set_filter(&filter);
             }
-            if ui.small_button("展开").clicked() {
+            if ui.button("展开").clicked() {
                 actions.push(TreeAction::ExpandAll);
             }
-            if ui.small_button("收起").clicked() {
+            if ui.button("收起").clicked() {
                 actions.push(TreeAction::CollapseAll);
             }
         });
@@ -7690,14 +7695,14 @@ impl Workspace {
                         format!("{shown} / {total} 条")
                     };
                     ui.label(RichText::new(count).size(11.0).color(theme::fg_muted()));
-                    ui.add(
+                    ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut self.cmd_log_filter)
                             .hint_text("筛选")
                             .desired_width(140.0),
-                    );
+                    ));
                     ui.checkbox(&mut self.cmd_log_show_queries, "显示查询");
                     ui.checkbox(&mut self.cmd_log_only_failed, "仅看失败");
-                    if ui.small_button("清空").clicked() {
+                    if ui.button("清空").clicked() {
                         if let Some(root) = root {
                             cmd_log::clear_repo(root);
                         } else {
@@ -7705,10 +7710,7 @@ impl Workspace {
                         }
                         self.cmd_log_selected = None;
                     }
-                    if ui
-                        .small_button("×")
-                        .clicked()
-                    {
+                    if ui.button("×").clicked() {
                         self.show_cmd_log = false;
                         self.save_config();
                     }
@@ -8588,6 +8590,42 @@ fn paint_welcome_action_card(
     response.clicked()
 }
 
+/// 统一表单与搜索用单行输入框的内边距与最小高度，使其与 28px 按钮等高
+///
+/// # 参数
+/// - `edit`：原始单行输入框构造器
+///
+/// # 返回值
+/// 应用统一内边距与最小高度后的输入框构造器
+pub(crate) fn form_text_edit<'a>(edit: egui::TextEdit<'a>) -> egui::TextEdit<'a> {
+    edit.margin(Margin::symmetric(8, 5))
+        .min_size(Vec2::new(0.0, 28.0))
+}
+
+/// 创建弹窗底部的主操作按钮（强调色填充、最小 88×30）
+///
+/// # 参数
+/// - `text`：按钮文字
+///
+/// # 返回值
+/// 统一尺寸的强调色按钮构造器
+fn primary_dialog_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(Color32::WHITE))
+        .fill(theme::accent_soft())
+        .min_size(Vec2::new(88.0, 30.0))
+}
+
+/// 创建弹窗底部的次操作按钮（常规底色、最小 72×30）
+///
+/// # 参数
+/// - `text`：按钮文字
+///
+/// # 返回值
+/// 统一尺寸的次操作按钮构造器
+fn secondary_dialog_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(text).min_size(Vec2::new(72.0, 30.0))
+}
+
 /// 在指定矩形内左对齐垂直居中绘制单行截断文字，不推进父界面光标
 ///
 /// # 参数
@@ -8782,7 +8820,7 @@ fn paint_repo_tab(
     show_close: bool,
     show_dot: bool,
 ) -> (bool, bool) {
-    const TAB_H: f32 = 24.0;
+    const TAB_H: f32 = 26.0;
     const PAD_X: f32 = 8.0;
     const DOT_AREA: f32 = 10.0;
     const CLOSE_W: f32 = 18.0;
@@ -9093,7 +9131,7 @@ fn cred_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         .fill(theme::bg_root())
         .stroke(Stroke::new(1.0, theme::border_soft()))
         .corner_radius(7)
-        .inner_margin(Margin::symmetric(12, 9))
+        .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
@@ -9109,10 +9147,10 @@ fn cred_page_title(ui: &mut Ui, title: &str) {
     ui.label(
         RichText::new(title)
             .strong()
-            .size(14.5)
+            .size(15.5)
             .color(theme::fg_bright()),
     );
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 }
 
 /// 绘制设置窗口左侧的单行导航项
@@ -9126,7 +9164,7 @@ fn cred_page_title(ui: &mut Ui, title: &str) {
 /// 本项被点击时为 true
 fn cred_nav_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
     let bg = if selected {
         theme::bg_selected()
     } else if response.hovered() {
@@ -9137,8 +9175,8 @@ fn cred_nav_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
     ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     if selected {
         let bar = Rect::from_min_max(
-            Pos2::new(rect.left() + 3.0, rect.top() + 8.0),
-            Pos2::new(rect.left() + 5.0, rect.bottom() - 8.0),
+            Pos2::new(rect.left() + 3.0, rect.top() + 10.0),
+            Pos2::new(rect.left() + 5.0, rect.bottom() - 10.0),
         );
         ui.painter().rect_filled(bar, CornerRadius::same(2), theme::accent());
     }
@@ -9151,7 +9189,7 @@ fn cred_nav_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
         Pos2::new(rect.left() + 12.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(12.5, FontFamily::Proportional),
+        FontId::new(13.0, FontFamily::Proportional),
         color,
     );
     response.clicked()
@@ -9183,25 +9221,26 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
     cred_card(ui, |ui| {
         ui.columns(2, |cols| {
             let name_width = (cols[0].available_width() - 6.0).max(80.0);
-            cols[0].label(RichText::new("用户名").size(11.5).color(theme::fg_secondary()));
-            cols[0].add_space(2.0);
-            cols[0].add(
+            cols[0].label(RichText::new("用户名").size(12.0).color(theme::fg_secondary()));
+            cols[0].add_space(4.0);
+            cols[0].add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.local_name)
                     .hint_text("Zhang San")
                     .desired_width(name_width),
-            );
+            ));
             let email_width = (cols[1].available_width() - 6.0).max(80.0);
-            cols[1].label(RichText::new("邮箱").size(11.5).color(theme::fg_secondary()));
-            cols[1].add_space(2.0);
-            cols[1].add(
+            cols[1].label(RichText::new("邮箱").size(12.0).color(theme::fg_secondary()));
+            cols[1].add_space(4.0);
+            cols[1].add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.local_email)
                     .hint_text("name@example.com")
                     .desired_width(email_width),
-            );
+            ));
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.button("保存").clicked() {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if ui.add(primary_dialog_button("保存")).clicked() {
                 actions.push(CredAction::SaveLocalIdentity {
                     name: state.local_name.clone(),
                     email: state.local_email.clone(),
@@ -9258,19 +9297,20 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                     cred_badge(ui, "未保存", theme::yellow());
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             let url_width = (ui.available_width() - 6.0).max(120.0);
-            ui.add(
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut remote.url)
-                    .font(FontId::new(11.0, FontFamily::Monospace))
+                    .font(FontId::new(12.0, FontFamily::Monospace))
                     .hint_text("https://… 或 git@…")
                     .desired_width(url_width),
-            );
-            ui.add_space(6.0);
+            ));
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let can_save = dirty && !remote.url.trim().is_empty();
                 if ui
-                    .add_enabled(can_save, egui::Button::new("保存"))
+                    .add_enabled(can_save, egui::Button::new("保存").min_size(Vec2::new(64.0, 28.0)))
                     .clicked()
                 {
                     actions.push(CredAction::SetRemoteUrl {
@@ -9284,7 +9324,7 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                     } else {
                         "转为 SSH"
                     };
-                    if ui.small_button(label).clicked() {
+                    if ui.button(label).clicked() {
                         actions.push(CredAction::SetRemoteUrl {
                             remote: name.clone(),
                             url: new_url,
@@ -9292,8 +9332,9 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if remote.confirm_remove {
-                        if ui.small_button("取消").clicked() {
+                        if ui.button("取消").clicked() {
                             remote.confirm_remove = false;
                         }
                         if ui
@@ -9302,13 +9343,13 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                         {
                             actions.push(CredAction::RemoveRemote { name: name.clone() });
                         }
-                    } else if ui.small_button("删除").clicked() {
+                    } else if ui.button("删除").clicked() {
                         remote.confirm_remove = true;
                     }
                 });
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     }
 
     cred_card(ui, |ui| {
@@ -9318,28 +9359,28 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                 .size(12.5)
                 .color(theme::fg_primary()),
         );
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("名称").size(11.5).color(theme::fg_secondary()));
-            ui.add(
+            ui.label(RichText::new("名称").size(12.0).color(theme::fg_secondary()));
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.new_remote_name)
                     .hint_text("origin")
-                    .desired_width(150.0),
-            );
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("地址").size(11.5).color(theme::fg_secondary()));
-            let add_width = (ui.available_width() - 12.0).max(140.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.new_remote_url)
-                    .font(FontId::new(11.0, FontFamily::Monospace))
-                    .hint_text("https://… 或 git@…")
-                    .desired_width(add_width),
-            );
+                    .desired_width(180.0),
+            ));
         });
         ui.add_space(8.0);
-        if ui.button("添加").clicked() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("地址").size(12.0).color(theme::fg_secondary()));
+            let add_width = (ui.available_width() - 10.0).max(140.0);
+            ui.add(form_text_edit(
+                egui::TextEdit::singleline(&mut state.new_remote_url)
+                    .font(FontId::new(12.0, FontFamily::Monospace))
+                    .hint_text("https://… 或 git@…")
+                    .desired_width(add_width),
+            ));
+        });
+        ui.add_space(10.0);
+        if ui.add(primary_dialog_button("添加")).clicked() {
             actions.push(CredAction::AddRemote {
                 name: state.new_remote_name.clone(),
                 url: state.new_remote_url.clone(),
@@ -9364,7 +9405,7 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                     .size(11.5)
                     .color(theme::fg_muted()),
             );
-            if ui.small_button("去添加").clicked() {
+            if ui.button("去添加").clicked() {
                 state.section = CredSection::Remotes;
             }
         });
@@ -9503,7 +9544,7 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                         remote_branch: branch.selected_branch.clone(),
                     });
                 }
-                if branch.has_upstream && ui.small_button("取消跟踪").clicked() {
+                if branch.has_upstream && ui.button("取消跟踪").clicked() {
                     actions.push(CredAction::UnsetUpstream {
                         branch: branch_name.clone(),
                     });
@@ -9595,7 +9636,7 @@ fn cred_ssh_page(
                         .color(theme::fg_primary()),
                 );
                 cred_badge(ui, &key.kind, theme::fg_secondary());
-                if ui.small_button("复制公钥").clicked() {
+                if ui.button("复制公钥").clicked() {
                     ctx.copy_text(key.public_key.clone());
                 }
                 ui.add(
@@ -9617,20 +9658,20 @@ fn cred_ssh_page(
                 .size(12.5)
                 .color(theme::fg_primary()),
         );
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("文件名").size(11.5).color(theme::fg_secondary()));
-            ui.add(
+            ui.label(RichText::new("文件名").size(12.0).color(theme::fg_secondary()));
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.new_key_name)
                     .hint_text("id_ed25519_work")
                     .desired_width(170.0),
-            );
-            ui.label(RichText::new("备注").size(11.5).color(theme::fg_secondary()));
-            ui.add(
+            ));
+            ui.label(RichText::new("备注").size(12.0).color(theme::fg_secondary()));
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.new_key_comment)
                     .hint_text("邮箱")
-                    .desired_width(160.0),
-            );
+                    .desired_width(150.0),
+            ));
             if ui.button("生成密钥").clicked() {
                 actions.push(CredAction::GenerateKey {
                     name: state.new_key_name.clone(),
@@ -9639,7 +9680,7 @@ fn cred_ssh_page(
             }
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     cred_card(ui, |ui| {
         ui.label(
             RichText::new("测试连接")
@@ -9647,14 +9688,14 @@ fn cred_ssh_page(
                 .size(12.5)
                 .color(theme::fg_primary()),
         );
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("主机").size(11.5).color(theme::fg_secondary()));
-            ui.add(
+            ui.label(RichText::new("主机").size(12.0).color(theme::fg_secondary()));
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.host)
                     .hint_text("github.com")
-                    .desired_width(180.0),
-            );
+                    .desired_width(200.0),
+            ));
             if ui
                 .add_enabled(
                     !state.testing,
@@ -9744,24 +9785,24 @@ fn cred_https_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
                 );
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("常用").size(11.5).color(theme::fg_secondary()));
+            ui.label(RichText::new("常用").size(12.0).color(theme::fg_secondary()));
             for preset in ["manager", "manager-core", "store", "cache"] {
-                if ui.small_button(preset).clicked() {
+                if ui.button(preset).clicked() {
                     state.helper_input = preset.to_string();
                 }
             }
         });
-        ui.add_space(6.0);
-        let input_width = (ui.available_width() - 90.0).max(180.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.add(
+            let input_width = (ui.available_width() - 100.0).max(180.0);
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.helper_input)
                     .hint_text("例如 manager（留空则清除）")
                     .desired_width(input_width),
-            );
-            if ui.button("保存").clicked() {
+            ));
+            if ui.add(primary_dialog_button("保存")).clicked() {
                 actions.push(CredAction::SaveHelper(state.helper_input.clone()));
             }
         });
@@ -9822,23 +9863,23 @@ fn cred_proxy_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
                     .color(theme::fg_muted()),
             );
         }
-        ui.add_space(8.0);
-        let input_width = (ui.available_width() - 90.0).max(180.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.add(
+            let input_width = (ui.available_width() - 100.0).max(180.0);
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.proxy_input)
                     .hint_text("例如 http://127.0.0.1:7890（留空则清除）")
                     .desired_width(input_width),
-            );
-            if ui.button("保存").clicked() {
+            ));
+            if ui.add(primary_dialog_button("保存")).clicked() {
                 actions.push(CredAction::SaveProxy(state.proxy_input.clone()));
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("常用").size(11.5).color(theme::fg_secondary()));
+            ui.label(RichText::new("常用").size(12.0).color(theme::fg_secondary()));
             for preset in ["http://127.0.0.1:7890", "http://127.0.0.1:7897", "socks5://127.0.0.1:7890"] {
-                if ui.small_button(preset).clicked() {
+                if ui.button(preset).clicked() {
                     state.proxy_input = preset.to_string();
                 }
             }
@@ -12570,6 +12611,105 @@ mod tests {
             }
         }
         assert!(items.last().unwrap().bottom() < 840.0 - 60.0, "最近列表不能被底部裁切");
+    }
+
+    /// 实测统一按钮与输入框的渲染高度处于同一区间
+    #[test]
+    fn form_inputs_and_buttons_have_matching_heights() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, false);
+        let mut value = String::new();
+        let mut heights: Vec<f32> = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let b1 = ui.add(secondary_dialog_button("取消"));
+            let b2 = ui.add(primary_dialog_button("克隆"));
+            let b3 = ui.button("保存");
+            let b4 = ui.add(egui::Button::new("选择位置…").min_size(Vec2::new(108.0, 28.0)));
+            let e1 = ui.add(form_text_edit(
+                egui::TextEdit::singleline(&mut value).desired_width(360.0),
+            ));
+            heights.extend([b1.rect.height(), b2.rect.height(), b3.rect.height(), b4.rect.height(), e1.rect.height()]);
+        });
+        output.textures_delta.clear();
+        assert_eq!(heights.len(), 5);
+        for h in &heights {
+            assert!(*h >= 27.5 && *h <= 30.5, "控件高度应为约 28px，实际 {h}");
+        }
+        assert!((heights[4] - heights[2]).abs() <= 1.5, "输入框高度应与普通按钮一致：{:?}", heights);
+    }
+
+    /// 无头渲染身份设置页，验证输入框加高且两列不超出设置页宽度
+    #[test]
+    fn identity_settings_inputs_are_taller_and_within_page_width() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, false);
+        let mut state = CredUi {
+            section: CredSection::Identity,
+            local_name: String::new(),
+            local_email: String::new(),
+            local_override: false,
+            effective_name: String::new(),
+            effective_email: String::new(),
+            keys: Vec::new(),
+            new_key_name: String::new(),
+            new_key_comment: String::new(),
+            host: String::new(),
+            testing: false,
+            test_rx: None,
+            test_output: None,
+            helper_current: String::new(),
+            helper_global: String::new(),
+            helper_input: String::new(),
+            proxy_current: String::new(),
+            proxy_global: String::new(),
+            proxy_input: String::new(),
+            remotes: Vec::new(),
+            new_remote_name: String::new(),
+            new_remote_url: String::new(),
+            branches: Vec::new(),
+            remote_branches: Vec::new(),
+            error: String::new(),
+            note: String::new(),
+        };
+        let mut actions = Vec::new();
+        let area = Rect::from_min_size(Pos2::new(40.0, 40.0), Vec2::new(688.0, 400.0));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(area)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    cred_identity_page(ui, &mut state, &mut actions);
+                },
+            );
+        });
+        output.textures_delta.clear();
+        let input_rects: Vec<Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(rs)
+                    if rs.rect.height() >= 27.0
+                        && rs.rect.height() <= 30.5
+                        && rs.rect.width() > 200.0 =>
+                {
+                    Some(rs.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(input_rects.len(), 2, "身份页应有用户名与邮箱两个加高输入框");
+        for r in &input_rects {
+            assert!(r.left() >= area.left() && r.right() <= area.right() + 1.0);
+        }
     }
 
     /// 验证合并差异不在 UI 线程同步构建，而是后台完成后回填缓存
