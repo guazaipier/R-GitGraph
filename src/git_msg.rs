@@ -396,6 +396,15 @@ fn match_remote(core: &str) -> Option<String> {
 /// 命中规则时返回中文文本
 fn match_flow(core: &str) -> Option<String> {
     let c = core.strip_suffix('.').unwrap_or(core);
+    if c == "Author identity unknown" || c == "Committer identity unknown" {
+        return Some("提交作者身份未配置（缺少 user.name 或 user.email）".to_string());
+    }
+    if c.trim_start_matches('*').trim() == "Please tell me who you are" {
+        return Some("尚未配置提交者姓名与邮箱，请先填写身份信息".to_string());
+    }
+    if c.starts_with("unable to auto-detect email address") {
+        return Some("无法自动识别提交邮箱地址，请手动配置 user.email".to_string());
+    }
     if c.starts_with("! [rejected]") {
         if c.contains("non-fast-forward") {
             return Some("推送被拒绝：目标分支不能快进更新（远程有新提交）".to_string());
@@ -724,6 +733,21 @@ mod tests {
         let summary = summarize_error(raw);
         assert!(summary.contains("本地修改会被合并覆盖"), "{summary}");
         assert!(summary.len() < 260, "{summary}");
+    }
+
+    /// 验证身份缺失多行输出翻译为中文且短摘要不含英文配置命令
+    #[test]
+    fn identity_missing_output_translates_and_summarizes_cleanly() {
+        let raw = "Author identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n\
+                   \x20 git config --global user.email \"you@example.com\"\n\n\
+                   fatal: unable to auto-detect email address (got 'pc@(none)')\n";
+        let full = translate_output(raw);
+        assert!(full.contains("提交作者身份未配置"), "{full}");
+        assert!(full.contains("尚未配置提交者姓名与邮箱"), "{full}");
+        assert!(full.contains("无法自动识别提交邮箱地址"), "{full}");
+        let summary = summarize_error(raw);
+        assert!(summary.contains("user.name"), "{summary}");
+        assert!(!summary.contains("Please tell me"), "{summary}");
     }
 
     /// 验证推送非快进整段模板替换所有 hint 行且不保留 hint 英文

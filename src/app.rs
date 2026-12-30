@@ -91,6 +91,88 @@ enum Op {
     AmendCommitMessage(String),
 }
 
+/// 失败恢复横幅中可重试执行的原操作快照
+#[derive(Clone)]
+enum RetryableOp {
+    Fetch,
+    Pull { rebase: bool },
+    PullFrom { remote: String, branch: String, rebase: bool },
+    Push { branch: String, has_upstream: bool, remote: String, force: bool },
+    Commit { message: String, amend: bool },
+}
+
+impl RetryableOp {
+    /// 从后台任务操作提取可安全重试的子集
+    ///
+    /// # 参数
+    /// - `op`：即将执行的后台操作
+    ///
+    /// # 返回值
+    /// 支持重试的返回快照，其余操作返回 None
+    fn from_op(op: &Op) -> Option<Self> {
+        match op {
+            Op::Fetch => Some(Self::Fetch),
+            Op::Pull { rebase } => Some(Self::Pull { rebase: *rebase }),
+            Op::PullFrom { remote, branch, rebase } => Some(Self::PullFrom {
+                remote: remote.clone(), branch: branch.clone(), rebase: *rebase,
+            }),
+            Op::Push { branch, has_upstream, remote, force } => Some(Self::Push {
+                branch: branch.clone(), has_upstream: *has_upstream,
+                remote: remote.clone(), force: *force,
+            }),
+            Op::Commit { message, amend } => Some(Self::Commit {
+                message: message.clone(), amend: *amend,
+            }),
+            _ => None,
+        }
+    }
+
+    /// 还原为后台任务可执行的 `Op`
+    ///
+    /// # 返回值
+    /// 与快照参数一致的 `Op`
+    fn to_op(&self) -> Op {
+        match self {
+            Self::Fetch => Op::Fetch,
+            Self::Pull { rebase } => Op::Pull { rebase: *rebase },
+            Self::PullFrom { remote, branch, rebase } => Op::PullFrom {
+                remote: remote.clone(), branch: branch.clone(), rebase: *rebase,
+            },
+            Self::Push { branch, has_upstream, remote, force } => Op::Push {
+                branch: branch.clone(), has_upstream: *has_upstream,
+                remote: remote.clone(), force: *force,
+            },
+            Self::Commit { message, amend } => Op::Commit {
+                message: message.clone(), amend: *amend,
+            },
+        }
+    }
+
+    /// 映射为恢复分类器使用的操作类别
+    ///
+    /// # 返回值
+    /// 用于识别错误场景的 `FailureOp`
+    fn failure_op(&self) -> recovery::FailureOp {
+        match self {
+            Self::Fetch => recovery::FailureOp::Fetch,
+            Self::Pull { .. } | Self::PullFrom { .. } => recovery::FailureOp::Pull,
+            Self::Push { .. } => recovery::FailureOp::Push,
+            Self::Commit { .. } => recovery::FailureOp::Commit,
+        }
+    }
+
+    /// 取普通拉取任务的 rebase 模式，非普通拉取返回 None
+    ///
+    /// # 返回值
+    /// 普通拉取的 rebase 标志
+    fn pull_rebase(&self) -> Option<bool> {
+        match self {
+            Self::Pull { rebase } => Some(*rebase),
+            _ => None,
+        }
+    }
+}
+
 /// 取当前可执行文件路径，供 git 反向调用时作为编辑器命令
 ///
 /// # 返回值
@@ -704,8 +786,32 @@ struct Job {
     clear_message: bool,
     /// 克隆完成后要打开的仓库目录
     open_path: Option<PathBuf>,
-    /// 拉取任务的 merge/rebase 模式，非拉取任务为 None
-    pull_rebase: Option<bool>,
+    /// 后台任务对应的可重试操作快照，不支持重试时为 None
+    retry_op: Option<RetryableOp>,
+}
+
+/// 仓库设置弹窗顶部展示的失败恢复指导与重试信息
+struct CredRecovery {
+    kind: recovery::SettingsRecoveryKind,
+    tips: Vec<String>,
+    retry: RetryableOp,
+    retry_label: String,
+}
+
+/// 恢复类别对应的仓库设置左侧页签
+///
+/// # 参数
+/// - `kind`：失败恢复类别
+///
+/// # 返回值
+/// 应直接打开的 `CredSection` 页签
+fn cred_section_for_recovery(kind: recovery::SettingsRecoveryKind) -> CredSection {
+    match kind {
+        recovery::SettingsRecoveryKind::Identity => CredSection::Identity,
+        recovery::SettingsRecoveryKind::Proxy => CredSection::Proxy,
+        recovery::SettingsRecoveryKind::HttpsAuth => CredSection::Https,
+        recovery::SettingsRecoveryKind::SshAuth => CredSection::Ssh,
+    }
 }
 
 /// 后台打开仓库任务的接收端与目标信息
@@ -1020,7 +1126,7 @@ struct ConflictUi {
 }
 
 /// 仓库设置弹窗左侧导航的页面
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CredSection {
     Identity,
     Remotes,
@@ -1503,6 +1609,7 @@ struct Workspace {
     /// 各仓库独立的 SSH 密钥选择表，键为规范化仓库根路径
     repo_ssh_keys: std::collections::HashMap<String, String>,
     cred_ui: Option<CredUi>,
+    cred_recovery: Option<CredRecovery>,
     remote_prompt: Option<RemotePrompt>,
     upstream_pull: Option<UpstreamPullPrompt>,
     reload_counter: u64,
@@ -1741,6 +1848,7 @@ impl Workspace {
             ssh_key,
             repo_ssh_keys: std::collections::HashMap::new(),
             cred_ui: None,
+            cred_recovery: None,
             remote_prompt: None,
             upstream_pull: None,
             reload_counter: 0,
@@ -2329,10 +2437,7 @@ impl Workspace {
                 | Op::Push { .. }
                 | Op::DeleteRemoteBranch { .. }
         );
-        let pull_rebase = match &op {
-            Op::Pull { rebase } | Op::PullFrom { rebase, .. } => Some(*rebase),
-            _ => None,
-        };
+        let retry_op = RetryableOp::from_op(&op);
         let op_env = if network_op {
             self.network_envs(&root)
         } else {
@@ -2353,7 +2458,7 @@ impl Workspace {
             select_head,
             clear_message,
             open_path: None,
-            pull_rebase,
+            retry_op,
         });
     }
 
@@ -2429,8 +2534,72 @@ impl Workspace {
             select_head: false,
             clear_message: false,
             open_path: Some(dir),
-            pull_rebase: None,
+            retry_op: None,
         });
+    }
+
+    /// 处理后台任务失败：刷新仓库后按场景打开上游弹窗或设置恢复页
+    ///
+    /// # 参数
+    /// - `label`：失败任务的中文标签
+    /// - `err`：git 原始英文错误文本
+    /// - `retry_op`：失败任务的原始操作快照，不可重试时为 None
+    fn handle_job_failure(&mut self, label: &str, err: &str, retry_op: Option<RetryableOp>) {
+        // 仍然重新加载：冲突中的合并或 cherry-pick 会留下半完成状态
+        self.reload_repo();
+        self.sync_conflict_editor_after_reload();
+        let pull_rebase = retry_op.as_ref().and_then(RetryableOp::pull_rebase);
+        let branch = self
+            .session
+            .as_ref()
+            .and_then(|s| s.branch_head.clone())
+            .or_else(|| recovery::tracking_branch_from_error(err));
+        if let Some((name, rebase)) = pull_rebase
+            .filter(|_| recovery::is_pull_upstream_error(err))
+            .and_then(|rebase| branch.map(|name| (name, rebase)))
+        {
+            self.set_toast(format!("{label}失败：当前分支「{name}」未设置上游跟踪分支"), true);
+            self.open_upstream_pull_prompt(name, rebase);
+            return;
+        }
+        if let Some(retry) = retry_op {
+            let remote_url = self.remote_url_for_recovery(&retry);
+            if let Some(kind) = recovery::classify_settings_recovery(retry.failure_op(), err, &remote_url) {
+                self.set_toast(format!("{label}失败：{err}"), true);
+                let host = recovery::ssh_host_from_url(&remote_url);
+                self.open_credentials_recovery(kind, recovery::settings_recovery_tips(kind), host, retry, label.to_string());
+                return;
+            }
+        }
+        self.set_toast(format!("{label}失败：{err}"), true);
+    }
+
+    /// 取恢复操作关联的远程地址，用于区分 HTTPS 与 SSH
+    ///
+    /// # 参数
+    /// - `retry`：待重试的操作快照
+    ///
+    /// # 返回值
+    /// 匹配远程的 URL，无远程时为空串
+    fn remote_url_for_recovery(&self, retry: &RetryableOp) -> String {
+        let Some(session) = self.session.as_ref() else { return String::new() };
+        let remotes = creds::list_remotes(&session.root);
+        let preferred = match retry {
+            RetryableOp::Push { remote, .. } if !remote.is_empty() => remote.as_str(),
+            _ => session
+                .upstream
+                .as_deref()
+                .and_then(|up| up.split_once('/'))
+                .map(|(name, _)| name)
+                .unwrap_or(""),
+        };
+        remotes
+            .iter()
+            .find(|(name, _)| name == preferred)
+            .or_else(|| remotes.iter().find(|(name, _)| name == "origin"))
+            .or_else(|| remotes.first())
+            .map(|(_, url)| url.clone())
+            .unwrap_or_default()
     }
 
     /// 把选中提交切到当前 HEAD 并滚动到该行
@@ -2456,7 +2625,7 @@ impl Workspace {
                 let select_head = job.select_head;
                 let clear_message = job.clear_message;
                 let open_path = job.open_path.clone();
-                let pull_rebase = job.pull_rebase;
+                let retry_op = job.retry_op.clone();
                 self.busy = None;
                 match result {
                     Ok(message) => {
@@ -2476,30 +2645,7 @@ impl Workspace {
                             }
                         }
                     }
-                    Err(err) => {
-                        // 仍然重新加载：冲突中的合并或 cherry-pick 会留下半完成状态
-                        // 用户需要在工作区列表中看到它
-                        self.reload_repo();
-                        self.sync_conflict_editor_after_reload();
-                        let branch = self
-                            .session
-                            .as_ref()
-                            .and_then(|s| s.branch_head.clone())
-                            .or_else(|| recovery::tracking_branch_from_error(&err));
-                        match pull_rebase
-                            .filter(|_| recovery::is_pull_upstream_error(&err))
-                            .and_then(|rebase| branch.map(|name| (name, rebase)))
-                        {
-                            Some((name, rebase)) => {
-                                self.set_toast(
-                                    format!("{label}失败：当前分支「{name}」未设置上游跟踪分支"),
-                                    true,
-                                );
-                                self.open_upstream_pull_prompt(name, rebase);
-                            }
-                            None => self.set_toast(format!("{label}失败：{err}"), true),
-                        }
-                    }
+                    Err(err) => self.handle_job_failure(&label, &err, retry_op),
                 }
                 ctx.request_repaint();
             }
@@ -4339,8 +4485,44 @@ impl Workspace {
 
     /* ---------- SSH 密钥与凭据 ---------- */
 
+    /// 打开仓库设置并跳到失败对应的设置页，附带指导横幅和手动重试
+    ///
+    /// # 参数
+    /// - `kind`：失败恢复类别
+    /// - `tips`：横幅展示的指导要点
+    /// - `ssh_host`：SSH 测试主机，仅 SSH 认证恢复时预填
+    /// - `retry`：用户点击重试时执行的原始操作快照
+    /// - `retry_label`：原操作中文名称
+    fn open_credentials_recovery(
+        &mut self,
+        kind: recovery::SettingsRecoveryKind,
+        tips: Vec<String>,
+        ssh_host: Option<String>,
+        retry: RetryableOp,
+        retry_label: String,
+    ) {
+        self.modal = None;
+        self.upstream_pull = None;
+        self.remote_prompt = None;
+        if self.cred_ui.is_none() {
+            self.open_credentials();
+        }
+        if let Some(state) = &mut self.cred_ui {
+            state.section = cred_section_for_recovery(kind);
+            if kind == recovery::SettingsRecoveryKind::SshAuth {
+                if let Some(host) = ssh_host.filter(|h| !h.is_empty()) {
+                    state.host = host;
+                }
+            }
+            state.error.clear();
+            state.note.clear();
+        }
+        self.cred_recovery = Some(CredRecovery { kind, tips, retry, retry_label });
+    }
+
     /// 加载配置并打开仓库设置弹窗
     fn open_credentials(&mut self) {
+        self.cred_recovery = None;
         let Some(session) = &self.session else { return };
         let root = session.root.clone();
         let local_name = creds::get_identity_scoped(&root, "user.name", false);
@@ -4447,12 +4629,20 @@ impl Workspace {
         }
         let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
             self.cred_ui = None;
+            self.cred_recovery = None;
             return;
         };
         let active_key = self.ssh_key.clone();
         let mut actions: Vec<CredAction> = Vec::new();
         let mut close = false;
+        let mut retry_job: Option<(RetryableOp, String)> = None;
+        let mut cred_recovery = self.cred_recovery.take();
         let state = self.cred_ui.as_mut().unwrap();
+        let banner_visible = cred_recovery
+            .as_ref()
+            .map(|r| cred_section_for_recovery(r.kind) == state.section)
+            .unwrap_or(false);
+        let body_h = if banner_visible { 420.0 } else { 540.0 };
         let resp = egui::Modal::new(Id::new("ggs_credentials")).show(ctx, |ui| {
             ui.set_width(880.0);
             ui.set_max_width(880.0);
@@ -4481,10 +4671,22 @@ impl Workspace {
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(10.0);
-            const BODY_H: f32 = 540.0;
+            if let Some(recovery) = cred_recovery
+                .as_ref()
+                .filter(|r| cred_section_for_recovery(r.kind) == state.section)
+            {
+                let (retry, dismiss) = draw_cred_recovery_banner(ui, recovery);
+                if retry {
+                    retry_job = Some((recovery.retry.clone(), recovery.retry_label.clone()));
+                }
+                if dismiss {
+                    cred_recovery = None;
+                }
+                ui.add_space(8.0);
+            }
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
-                    Vec2::new(156.0, BODY_H),
+                    Vec2::new(156.0, body_h),
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
@@ -4506,19 +4708,19 @@ impl Workspace {
                 // 导航与页面之间用固定高度的分隔线，若换成 `ui.separator()`
                 // 会取走弹窗 Area 的 `ui.available_height()`，导致每帧
                 // 向下扩张直到超出屏幕
-                let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, BODY_H), Sense::hover());
+                let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, body_h), Sense::hover());
                 ui.painter().vline(
                     rule_rect.center().x,
                     rule_rect.y_range(),
                     Stroke::new(1.0, theme::border_soft()),
                 );
                 ui.allocate_ui_with_layout(
-                    Vec2::new(706.0, BODY_H),
+                    Vec2::new(706.0, body_h),
                     Layout::top_down(Align::Min),
                     |ui| {
                         ScrollArea::vertical()
                             .id_salt("cred_scroll")
-                            .max_height(BODY_H)
+                            .max_height(body_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.set_width(688.0);
@@ -4557,8 +4759,16 @@ impl Workspace {
         });
         if close || resp.should_close() {
             self.cred_ui = None;
+            self.cred_recovery = None;
             return;
         }
+        if let Some((op, label)) = retry_job {
+            self.cred_ui = None;
+            self.cred_recovery = None;
+            self.start_op(op.to_op(), &label, ctx);
+            return;
+        }
+        self.cred_recovery = cred_recovery;
         let mut message_error: Option<String> = None;
         let mut note: Option<String> = None;
         for action in actions {
@@ -9395,6 +9605,63 @@ fn show_or_unset(value: &str) -> String {
     } else {
         value.trim().to_string()
     }
+}
+
+/// 绘制仓库设置顶部的失败恢复指导横幅
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `recovery`：恢复类别、要点与原操作重试信息
+///
+/// # 返回值
+/// `(是否点击重试, 是否关闭横幅)`
+fn draw_cred_recovery_banner(ui: &mut Ui, recovery: &CredRecovery) -> (bool, bool) {
+    let mut retry = false;
+    let mut dismiss = false;
+    egui::Frame::NONE
+        .fill(theme::bg_card())
+        .stroke(Stroke::new(1.0, theme::yellow().gamma_multiply(0.75)))
+        .corner_radius(7)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = match recovery.kind {
+                recovery::SettingsRecoveryKind::Identity => "提交身份未配置",
+                recovery::SettingsRecoveryKind::Proxy => "网络连接或代理异常",
+                recovery::SettingsRecoveryKind::HttpsAuth => "HTTPS 凭据认证失败",
+                recovery::SettingsRecoveryKind::SshAuth => "SSH 密钥认证失败",
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(13.5).strong().color(theme::fg_bright()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new("关闭提示").min_size(Vec2::new(80.0, 28.0))).clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("刚才的「{}」失败，已打开对应设置页。处理步骤：", recovery.retry_label))
+                    .size(12.0)
+                    .color(theme::fg_secondary()),
+            );
+            for tip in &recovery.tips {
+                ui.label(RichText::new(format!("• {tip}")).size(12.0).color(theme::fg_secondary()));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let text = format!("重试：{}", recovery.retry_label);
+                if ui.add(primary_dialog_button(&text).min_size(Vec2::new(152.0, 30.0))).clicked() {
+                    retry = true;
+                }
+                ui.label(
+                    RichText::new("手动确认后执行；点击会关闭设置窗口并重新运行原操作")
+                        .size(11.5)
+                        .color(theme::fg_muted()),
+                );
+            });
+        });
+    (retry, dismiss)
 }
 
 /// 绘制身份配置页
@@ -14440,6 +14707,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bare);
     }
 
+    /// 验证可重试操作快照在还原后保留全部参数
+    #[test]
+    fn retryable_op_roundtrip_preserves_fields() {
+        let source = Op::Push { branch: "main".into(), has_upstream: false, remote: "upstream".into(), force: true };
+        let snap = RetryableOp::from_op(&source).expect("推送应支持重试");
+        match snap.to_op() {
+            Op::Push { branch, has_upstream, remote, force } => {
+                assert_eq!(branch, "main");
+                assert!(!has_upstream);
+                assert_eq!(remote, "upstream");
+                assert!(force);
+            }
+            _ => panic!("还原后应仍为推送操作"),
+        }
+        assert!(RetryableOp::from_op(&Op::CheckoutBranch("x".into())).is_none());
+    }
+
+    /// 验证身份、网络与 SSH 认证失败跳到对应设置页且不自动发起网络重试
+    #[test]
+    fn job_failure_routes_identity_network_and_ssh_to_settings() {
+        let dir = test_repo("recovery_settings_route");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let session = RepoSession::open(&dir).unwrap();
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("Author identity unknown\n*** Please tell me who you are.".to_string())).unwrap();
+        workspace.busy = Some(Job {
+            label: "提交".to_string(),
+            rx,
+            select_head: false,
+            clear_message: true,
+            open_path: None,
+            retry_op: Some(RetryableOp::Commit { message: "feat: x".into(), amend: false }),
+        });
+        workspace.poll_job(&egui::Context::default());
+        assert_eq!(workspace.cred_ui.as_ref().map(|s| s.section), Some(CredSection::Identity));
+        assert!(workspace.cred_recovery.as_ref().map(|r| r.kind) == Some(recovery::SettingsRecoveryKind::Identity));
+        assert!(workspace.busy.is_none(), "弹出身份页后不应自动执行提交");
+        assert_eq!(repo::git(&dir, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "1");
+
+        workspace.handle_job_failure(
+            "拉取",
+            "fatal: Recv failure: Connection was reset",
+            Some(RetryableOp::Pull { rebase: false }),
+        );
+        assert_eq!(workspace.cred_ui.as_ref().map(|s| s.section), Some(CredSection::Proxy));
+        assert!(workspace.busy.is_none());
+
+        repo::git(&dir, &["remote", "add", "origin", "ssh://git@ssh.example.com:2222/team/repo.git"]).unwrap();
+        workspace.handle_job_failure(
+            "推送",
+            "git@ssh.example.com: Permission denied (publickey).",
+            Some(RetryableOp::Push {
+                branch: "main".into(), has_upstream: false, remote: "origin".into(), force: false,
+            }),
+        );
+        let state = workspace.cred_ui.as_ref().unwrap();
+        assert_eq!(state.section, CredSection::Ssh);
+        assert_eq!(state.host, "ssh.example.com");
+        assert!(workspace.busy.is_none());
+        assert_eq!(workspace.session.as_ref().and_then(|s| s.branch_head.as_deref()), Some("main"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 验证拉取缺上游的后台失败会弹出上游处理窗且仅保存绑定不启动网络任务
     #[test]
     fn poll_job_upstream_failure_opens_prompt_and_saves_binding() {
@@ -14469,7 +14805,7 @@ mod tests {
             select_head: false,
             clear_message: false,
             open_path: None,
-            pull_rebase: Some(true),
+            retry_op: Some(RetryableOp::Pull { rebase: true }),
         });
         let ctx = egui::Context::default();
         workspace.poll_job(&ctx);
@@ -14519,7 +14855,7 @@ mod tests {
             select_head: true,
             clear_message: false,
             open_path: None,
-            pull_rebase: None,
+            retry_op: None,
         });
         workspace.poll_job(&egui::Context::default());
 
