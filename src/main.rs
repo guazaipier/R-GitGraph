@@ -12,6 +12,7 @@ mod format;
 mod git_msg;
 mod graph_layout;
 mod graph_view;
+mod recovery;
 mod rebase;
 mod repo;
 mod theme;

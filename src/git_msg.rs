@@ -624,9 +624,9 @@ pub fn summarize_error(text: &str) -> String {
     if body.contains("There is no tracking information for the current branch") {
         let branch = extract_tracking_branch(body).unwrap_or("");
         let msg = if branch.is_empty() {
-            "当前分支未设置上游跟踪分支，无法拉取。可在下方「命令」面板选中该记录查看绑定命令".to_string()
+            "当前分支未设置上游跟踪分支，可在上游分支弹窗中直接处理".to_string()
         } else {
-            format!("当前分支「{branch}」未设置上游跟踪分支。可在下方「命令」面板选中该记录，复制给该分支绑定上游的命令")
+            format!("当前分支「{branch}」未设置上游跟踪分支，可在上游分支弹窗中直接绑定")
         };
         return match prefix {
             Some(p) => format!("{p}：{msg}"),

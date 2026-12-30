@@ -24,6 +24,7 @@ use crate::graph_view::{self, fit_text, GraphAction, ResetKind};
 use crate::dock;
 use crate::file_tree::{FileTree, TreeRow};
 use crate::rebase::{self, RebaseAction, RebaseItem};
+use crate::recovery;
 use crate::repo::{self, CommitDetails, RepoSession, UNCOMMITTED};
 use crate::theme;
 use crate::title_bar;
@@ -61,6 +62,8 @@ enum Op {
     Fetch,
     /// 拉取当前分支，`rebase` 为真时使用 git pull --rebase
     Pull { rebase: bool },
+    /// 只拉取一次指定远程分支而不改上游配置（git pull <remote> <branch>）
+    PullFrom { remote: String, branch: String, rebase: bool },
     /// 推送当前分支，`force` 为真时使用 --force-with-lease 覆盖远程分支
     Push {
         branch: String,
@@ -290,6 +293,29 @@ fn ssh_envs(key: Option<&str>) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// 组装 git pull 命令参数，远程与分支为空时不追加位置参数
+///
+/// # 参数
+/// - `remote`：远程名，仅本次拉取时非空
+/// - `branch`：远程分支名，仅本次拉取时非空
+/// - `rebase`：是否追加 `--rebase`
+///
+/// # 返回值
+/// 传给 git 的参数序列
+fn pull_command_args<'a>(remote: &'a str, branch: &'a str, rebase: bool) -> Vec<&'a str> {
+    let mut args = vec!["pull"];
+    if rebase {
+        args.push("--rebase");
+    }
+    if !remote.is_empty() {
+        args.push(remote);
+    }
+    if !branch.is_empty() {
+        args.push(branch);
+    }
+    args
+}
+
 /// 在指定环境变量下执行写入或网络操作并返回结果消息
 ///
 /// # 参数
@@ -436,16 +462,18 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             Ok("已获取远程更新".to_string())
         }
         Op::Pull { rebase } => {
-            let mut args = vec!["pull"];
-            if rebase {
-                args.push("--rebase");
-            }
+            let args = pull_command_args("", "", rebase);
             git(root, &args)?;
             Ok(if rebase {
                 "拉取并变基完成".to_string()
             } else {
                 "拉取完成".to_string()
             })
+        }
+        Op::PullFrom { remote, branch, rebase } => {
+            let args = pull_command_args(&remote, &branch, rebase);
+            git(root, &args)?;
+            Ok(format!("已拉取 {remote}/{branch}"))
         }
         Op::Push {
             branch,
@@ -676,6 +704,8 @@ struct Job {
     clear_message: bool,
     /// 克隆完成后要打开的仓库目录
     open_path: Option<PathBuf>,
+    /// 拉取任务的 merge/rebase 模式，非拉取任务为 None
+    pull_rebase: Option<bool>,
 }
 
 /// 后台打开仓库任务的接收端与目标信息
@@ -1069,6 +1099,36 @@ struct RemotePrompt {
     error: String,
 }
 
+/// 无上游拉取失败后的拉取方式
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpstreamPullMode {
+    /// 先保存上游跟踪配置，再按上游拉取
+    BindAndPull,
+    /// 只手动指定远程分支拉取一次，不写上游配置
+    OnceOnly,
+}
+
+/// 拉取缺少上游跟踪分支时弹出的处理窗口状态
+struct UpstreamPullPrompt {
+    branch: String,
+    remotes: Vec<String>,
+    selected_remote: String,
+    remote_branch: String,
+    remote_branches: Vec<String>,
+    mode: UpstreamPullMode,
+    rebase: bool,
+    error: String,
+}
+
+/// 无上游拉取处理窗口中触发的动作
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpstreamPromptAction {
+    RunPull,
+    SaveBindingOnly,
+    PushAndBind,
+    AddRemote,
+}
+
 /// 凭据弹窗的延迟动作，在弹窗关闭后统一应用
 enum CredAction {
     SaveLocalIdentity { name: String, email: String },
@@ -1444,6 +1504,7 @@ struct Workspace {
     repo_ssh_keys: std::collections::HashMap<String, String>,
     cred_ui: Option<CredUi>,
     remote_prompt: Option<RemotePrompt>,
+    upstream_pull: Option<UpstreamPullPrompt>,
     reload_counter: u64,
     commit_message: String,
     amend: bool,
@@ -1681,6 +1742,7 @@ impl Workspace {
             repo_ssh_keys: std::collections::HashMap::new(),
             cred_ui: None,
             remote_prompt: None,
+            upstream_pull: None,
             reload_counter: 0,
             commit_message: String::new(),
             amend: false,
@@ -2263,9 +2325,14 @@ impl Workspace {
             &op,
             Op::Fetch
                 | Op::Pull { .. }
+                | Op::PullFrom { .. }
                 | Op::Push { .. }
                 | Op::DeleteRemoteBranch { .. }
         );
+        let pull_rebase = match &op {
+            Op::Pull { rebase } | Op::PullFrom { rebase, .. } => Some(*rebase),
+            _ => None,
+        };
         let op_env = if network_op {
             self.network_envs(&root)
         } else {
@@ -2286,6 +2353,7 @@ impl Workspace {
             select_head,
             clear_message,
             open_path: None,
+            pull_rebase,
         });
     }
 
@@ -2361,6 +2429,7 @@ impl Workspace {
             select_head: false,
             clear_message: false,
             open_path: Some(dir),
+            pull_rebase: None,
         });
     }
 
@@ -2387,6 +2456,7 @@ impl Workspace {
                 let select_head = job.select_head;
                 let clear_message = job.clear_message;
                 let open_path = job.open_path.clone();
+                let pull_rebase = job.pull_rebase;
                 self.busy = None;
                 match result {
                     Ok(message) => {
@@ -2407,11 +2477,28 @@ impl Workspace {
                         }
                     }
                     Err(err) => {
-                        self.set_toast(format!("{label}失败：{err}"), true);
                         // 仍然重新加载：冲突中的合并或 cherry-pick 会留下半完成状态
                         // 用户需要在工作区列表中看到它
                         self.reload_repo();
                         self.sync_conflict_editor_after_reload();
+                        let branch = self
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.branch_head.clone())
+                            .or_else(|| recovery::tracking_branch_from_error(&err));
+                        match pull_rebase
+                            .filter(|_| recovery::is_pull_upstream_error(&err))
+                            .and_then(|rebase| branch.map(|name| (name, rebase)))
+                        {
+                            Some((name, rebase)) => {
+                                self.set_toast(
+                                    format!("{label}失败：当前分支「{name}」未设置上游跟踪分支"),
+                                    true,
+                                );
+                                self.open_upstream_pull_prompt(name, rebase);
+                            }
+                            None => self.set_toast(format!("{label}失败：{err}"), true),
+                        }
                     }
                 }
                 ctx.request_repaint();
@@ -4093,6 +4180,159 @@ impl Workspace {
                 if let Some(prompt) = self.remote_prompt.as_mut() {
                     prompt.error = error;
                 }
+            }
+        }
+    }
+
+    /* ---------- 拉取缺少上游跟踪分支的处理弹窗 ---------- */
+
+    /// 打开无上游拉取的处理弹窗，默认预选 origin 与本地同名分支
+    ///
+    /// # 参数
+    /// - `branch`：当前本地分支名
+    /// - `rebase`：原拉取任务是否使用 `--rebase`
+    fn open_upstream_pull_prompt(&mut self, branch: String, rebase: bool) {
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        let remotes: Vec<String> = creds::list_remotes(&root)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let selected_remote = recovery::default_remote_name(&remotes);
+        self.modal = None;
+        self.upstream_pull = Some(UpstreamPullPrompt {
+            branch: branch.clone(),
+            remotes,
+            selected_remote,
+            remote_branch: branch,
+            remote_branches: creds::list_remote_branches(&root),
+            mode: UpstreamPullMode::BindAndPull,
+            rebase,
+            error: String::new(),
+        });
+    }
+
+    /// 绘制无上游拉取的处理弹窗并分发用户动作
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_upstream_pull_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.upstream_pull.take() else { return };
+        let mut action: Option<UpstreamPromptAction> = None;
+        let mut close = false;
+        let resp = egui::Modal::new(Id::new("ggs_upstream_pull")).show(ctx, |ui| {
+            ui.set_min_width(600.0);
+            ui.set_max_width(660.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("拉取前需要指定上游分支")
+                        .size(16.0)
+                        .strong()
+                        .color(theme::fg_bright()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "当前分支「{}」尚未设置上游跟踪分支，无法确定从哪个远程分支拉取",
+                    prompt.branch
+                ))
+                .size(12.5)
+                .color(theme::fg_secondary()),
+            );
+            ui.add_space(10.0);
+            draw_upstream_pull_body(ui, &mut prompt, &mut action);
+            if !prompt.error.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(&prompt.error).size(12.0).color(theme::red()));
+            }
+            ui.add_space(12.0);
+            upstream_prompt_buttons(ui, &prompt, &mut action, &mut close);
+        });
+        if close || resp.should_close() {
+            return;
+        }
+        if let Some(action) = action {
+            self.apply_upstream_prompt_action(prompt, action, ctx);
+        } else {
+            self.upstream_pull = Some(prompt);
+        }
+    }
+
+    /// 执行无上游拉取弹窗确认后的设置或 git 操作
+    ///
+    /// # 参数
+    /// - `prompt`：弹窗当前选择
+    /// - `action`：用户点击的动作
+    /// - `ctx`：egui 上下文
+    fn apply_upstream_prompt_action(
+        &mut self,
+        prompt: UpstreamPullPrompt,
+        action: UpstreamPromptAction,
+        ctx: &egui::Context,
+    ) {
+        if action == UpstreamPromptAction::AddRemote {
+            self.open_credentials();
+            if let Some(state) = &mut self.cred_ui {
+                state.section = CredSection::Remotes;
+            }
+            return;
+        }
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        let label = if prompt.rebase { "拉取（rebase）" } else { "拉取" };
+        if action == UpstreamPromptAction::PushAndBind {
+            self.start_op(
+                Op::Push {
+                    branch: prompt.branch,
+                    has_upstream: false,
+                    remote: prompt.selected_remote,
+                    force: false,
+                },
+                "推送",
+                ctx,
+            );
+            return;
+        }
+        if prompt.mode == UpstreamPullMode::OnceOnly && action == UpstreamPromptAction::RunPull {
+            self.start_op(
+                Op::PullFrom {
+                    remote: prompt.selected_remote,
+                    branch: prompt.remote_branch,
+                    rebase: prompt.rebase,
+                },
+                label,
+                ctx,
+            );
+            return;
+        }
+        match creds::set_branch_upstream(
+            &root,
+            &prompt.branch,
+            &prompt.selected_remote,
+            &prompt.remote_branch,
+        ) {
+            Ok(()) => {
+                self.reload_repo();
+                if action == UpstreamPromptAction::SaveBindingOnly {
+                    self.set_toast(
+                        format!(
+                            "已设置 {} 跟踪 {}/{}",
+                            prompt.branch, prompt.selected_remote, prompt.remote_branch
+                        ),
+                        false,
+                    );
+                } else {
+                    self.start_op(Op::Pull { rebase: prompt.rebase }, label, ctx);
+                }
+            }
+            Err(error) => {
+                let mut failed = prompt;
+                failed.error = error;
+                self.upstream_pull = Some(failed);
             }
         }
     }
@@ -7099,6 +7339,7 @@ impl Workspace {
         self.show_conflict_editor(&ctx);
         self.show_credentials(&ctx);
         self.show_remote_prompt(&ctx);
+        self.show_upstream_pull_prompt(&ctx);
         self.show_toast(&ctx);
     }
 
@@ -9331,6 +9572,201 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                 name: state.new_remote_name.clone(),
                 url: state.new_remote_url.clone(),
             });
+        }
+    });
+}
+
+/// 绘制无上游拉取弹窗的主体选项与预览
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：弹窗可编辑状态
+/// - `action`：收集用户动作
+fn draw_upstream_pull_body(
+    ui: &mut Ui,
+    prompt: &mut UpstreamPullPrompt,
+    action: &mut Option<UpstreamPromptAction>,
+) {
+    if prompt.remotes.is_empty() {
+        ui.label(
+            RichText::new("当前仓库还没有配置远程仓库，无法拉取远程分支")
+                .size(12.5)
+                .color(theme::yellow()),
+        );
+        ui.add_space(8.0);
+        if ui.add(primary_dialog_button("去添加远程地址")).clicked() {
+            *action = Some(UpstreamPromptAction::AddRemote);
+        }
+        return;
+    }
+    draw_upstream_target_pickers(ui, prompt);
+    ui.add_space(10.0);
+    draw_upstream_pull_modes(ui, prompt);
+    ui.add_space(10.0);
+    draw_upstream_preview(ui, prompt);
+}
+
+/// 绘制无上游拉取弹窗的远程与远程分支选择行
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：弹窗可编辑状态
+fn draw_upstream_target_pickers(ui: &mut Ui, prompt: &mut UpstreamPullPrompt) {
+    let remote_names = prompt.remotes.clone();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("远程").size(12.0).color(theme::fg_secondary()));
+        egui::ComboBox::from_id_salt(("upstream_pull_remote", &prompt.branch))
+            .selected_text(if prompt.selected_remote.is_empty() {
+                "未选择".to_string()
+            } else {
+                prompt.selected_remote.clone()
+            })
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                for remote in &remote_names {
+                    if ui.selectable_label(prompt.selected_remote == *remote, remote).clicked() {
+                        prompt.selected_remote = remote.clone();
+                        ui.close();
+                    }
+                }
+            });
+        ui.label(RichText::new("远程分支").size(12.0).color(theme::fg_secondary()));
+        let candidates = upstream_branch_candidates(
+            &prompt.remote_branches,
+            &prompt.selected_remote,
+            &prompt.branch,
+            &prompt.remote_branch,
+        );
+        egui::ComboBox::from_id_salt(("upstream_pull_branch", &prompt.branch))
+            .selected_text(if prompt.remote_branch.is_empty() {
+                "未选择".to_string()
+            } else {
+                prompt.remote_branch.clone()
+            })
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                for candidate in &candidates {
+                    if ui.selectable_label(prompt.remote_branch == *candidate, candidate).clicked() {
+                        prompt.remote_branch = candidate.clone();
+                        ui.close();
+                    }
+                }
+            });
+    });
+}
+
+/// 绘制无上游拉取弹窗的两种处理方式单选
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：弹窗可编辑状态
+fn draw_upstream_pull_modes(ui: &mut Ui, prompt: &mut UpstreamPullPrompt) {
+    ui.radio_value(
+        &mut prompt.mode,
+        UpstreamPullMode::BindAndPull,
+        RichText::new("给当前分支绑定上游分支（推荐，以后直接点「拉取」即可）")
+            .size(12.5)
+            .color(theme::fg_primary()),
+    );
+    ui.add_space(4.0);
+    ui.radio_value(
+        &mut prompt.mode,
+        UpstreamPullMode::OnceOnly,
+        RichText::new("只拉取这一次，手动指定远程分支，不修改上游配置")
+            .size(12.5)
+            .color(theme::fg_primary()),
+    );
+}
+
+/// 绘制无上游拉取弹窗的命令与影响预览卡片
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：弹窗当前选择
+fn draw_upstream_preview(ui: &mut Ui, prompt: &UpstreamPullPrompt) {
+    egui::Frame::NONE
+        .fill(theme::bg_root())
+        .stroke(Stroke::new(1.0, theme::border_soft()))
+        .corner_radius(7)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mono = FontId::new(12.0, FontFamily::Monospace);
+            if prompt.mode == UpstreamPullMode::BindAndPull {
+                ui.label(RichText::new(format!(
+                    "跟踪关系：{} → {}/{}",
+                    prompt.branch, prompt.selected_remote, prompt.remote_branch
+                )).font(mono.clone()).color(theme::fg_primary()));
+                let cmd = if prompt.rebase { "git pull --rebase" } else { "git pull" };
+                ui.label(RichText::new(format!("拉取命令：{cmd}")).font(mono).color(theme::fg_primary()));
+                ui.label(RichText::new("只写入当前仓库的跟踪配置，不修改全局 git 配置")
+                    .size(11.5).color(theme::fg_muted()));
+            } else {
+                let cmd = recovery::pull_once_command(
+                    &prompt.selected_remote, &prompt.remote_branch, prompt.rebase,
+                );
+                ui.label(RichText::new(format!("执行命令：{cmd}")).font(mono).color(theme::fg_primary()));
+                ui.label(RichText::new("本次不保存上游绑定，下次点「拉取」仍需先设置")
+                    .size(11.5).color(theme::fg_muted()));
+            }
+            if !recovery::has_fetched_remote_branch(
+                &prompt.remote_branches, &prompt.selected_remote, &prompt.remote_branch,
+            ) {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "本地暂未记录远程分支 {}/{}（可能尚未获取）；若远程没有该分支，拉取会失败",
+                        prompt.selected_remote, prompt.remote_branch
+                    ))
+                    .size(11.5)
+                    .color(theme::yellow()),
+                );
+            }
+        });
+}
+
+/// 绘制无上游拉取弹窗底部操作按钮行
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：弹窗当前选择
+/// - `action`：收集用户动作
+/// - `close`：置为 true 时关闭弹窗
+fn upstream_prompt_buttons(
+    ui: &mut Ui,
+    prompt: &UpstreamPullPrompt,
+    action: &mut Option<UpstreamPromptAction>,
+    close: &mut bool,
+) {
+    let ready = !prompt.selected_remote.is_empty() && !prompt.remote_branch.is_empty();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let primary_text = if prompt.mode == UpstreamPullMode::BindAndPull {
+            "绑定并拉取"
+        } else {
+            "仅本次拉取"
+        };
+        if ui.add_enabled(ready, primary_dialog_button(primary_text)).clicked() {
+            *action = Some(UpstreamPromptAction::RunPull);
+        }
+        if prompt.mode == UpstreamPullMode::BindAndPull
+            && ui.add_enabled(ready, egui::Button::new("仅保存绑定").min_size(Vec2::new(96.0, 30.0))).clicked()
+        {
+            *action = Some(UpstreamPromptAction::SaveBindingOnly);
+        }
+        if prompt.remote_branch == prompt.branch
+            && ui.add_enabled(ready, egui::Button::new("首次推送并绑定上游").min_size(Vec2::new(148.0, 30.0)))
+                .on_hover_text(format!(
+                    "执行 {}，适合刚新建、远程还没有的分支",
+                    recovery::push_upstream_command(&prompt.selected_remote, &prompt.branch)
+                ))
+                .clicked()
+        {
+            *action = Some(UpstreamPromptAction::PushAndBind);
+        }
+        if ui.add(secondary_dialog_button("取消")).clicked() {
+            *close = true;
         }
     });
 }
@@ -13956,6 +14392,105 @@ mod tests {
         assert!(!workspace.show_cmd_log);
     }
 
+    /// 验证仅本次拉取参数组装与上游拉取参数组装互不混淆
+    #[test]
+    fn pull_command_args_covers_upstream_and_once_modes() {
+        assert_eq!(pull_command_args("", "", false), vec!["pull"]);
+        assert_eq!(pull_command_args("", "", true), vec!["pull", "--rebase"]);
+        assert_eq!(
+            pull_command_args("upstream", "topic/x", true),
+            vec!["pull", "--rebase", "upstream", "topic/x"]
+        );
+    }
+
+    /// 验证无上游仓库可通过指定远程分支拉取到新提交且不写入跟踪配置
+    #[test]
+    fn pull_from_once_fetches_branch_without_writing_upstream() {
+        let dir = test_repo("pull_from_once");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.with_extension("git");
+        std::fs::create_dir_all(&bare).unwrap();
+        repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap().to_string();
+        repo::git(&dir, &["remote", "add", "origin", &bare_str]).unwrap();
+        repo::git(&dir, &["push", "-u", "origin", "main"]).unwrap();
+
+        let other = test_repo("pull_from_clone");
+        repo::git(&other, &["remote", "add", "origin", &bare_str]).unwrap();
+        repo::git(&other, &["fetch", "-q", "origin"]).unwrap();
+        repo::git(&other, &["reset", "-q", "--hard", "origin/main"]).unwrap();
+        std::fs::write(other.join("b.txt"), "new\n").unwrap();
+        repo::git(&other, &["add", "b.txt"]).unwrap();
+        repo::git(&other, &["commit", "-q", "-m", "add b"]).unwrap();
+        repo::git(&other, &["push", "-q", "origin", "main"]).unwrap();
+
+        repo::git(&dir, &["branch", "--unset-upstream"]).unwrap();
+        let msg = execute_op(
+            &dir,
+            Op::PullFrom { remote: "origin".into(), branch: "main".into(), rebase: false },
+        )
+        .unwrap();
+        assert!(msg.contains("origin/main"), "{msg}");
+        assert!(dir.join("b.txt").exists());
+        assert!(repo::git(&dir, &["config", "branch.main.remote"]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// 验证拉取缺上游的后台失败会弹出上游处理窗且仅保存绑定不启动网络任务
+    #[test]
+    fn poll_job_upstream_failure_opens_prompt_and_saves_binding() {
+        let dir = test_repo("pull_no_upstream_ui");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.with_extension("git");
+        std::fs::create_dir_all(&bare).unwrap();
+        repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        repo::git(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        repo::git(&dir, &["push", "-q", "origin", "main"]).unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        assert!(session.upstream.is_none());
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err(
+            "There is no tracking information for the current branch.\n\
+             \x20   git branch --set-upstream-to=origin/main main".to_string(),
+        ))
+        .unwrap();
+        workspace.busy = Some(Job {
+            label: "拉取".to_string(),
+            rx,
+            select_head: false,
+            clear_message: false,
+            open_path: None,
+            pull_rebase: Some(true),
+        });
+        let ctx = egui::Context::default();
+        workspace.poll_job(&ctx);
+
+        let prompt = workspace.upstream_pull.take().expect("应弹出上游处理窗口");
+        assert_eq!(prompt.branch, "main");
+        assert_eq!(prompt.selected_remote, "origin");
+        assert!(prompt.rebase);
+        workspace.apply_upstream_prompt_action(
+            prompt,
+            UpstreamPromptAction::SaveBindingOnly,
+            &ctx,
+        );
+        assert!(workspace.busy.is_none(), "仅保存绑定不应启动拉取任务");
+        assert!(workspace.upstream_pull.is_none());
+        assert_eq!(workspace.session.as_ref().and_then(|s| s.upstream.as_deref()), Some("origin/main"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
     /// 其它分支提交比 main 更新时，检出完成后选中 HEAD 而非列表第 0 行
     #[test]
     fn poll_job_checkout_selects_head_not_first_row() {
@@ -13984,6 +14519,7 @@ mod tests {
             select_head: true,
             clear_message: false,
             open_path: None,
+            pull_rebase: None,
         });
         workspace.poll_job(&egui::Context::default());
 
