@@ -5890,7 +5890,7 @@ impl Workspace {
         }
     }
 
-    /// 绘制工具栏左侧的分支下拉：本地分支、远程分支与管理入口
+    /// 绘制工具栏的分支下拉：自适应宽度的分支标签，点击展开分支菜单
     ///
     /// # 参数
     /// - `ui`：当前界面
@@ -5902,49 +5902,78 @@ impl Workspace {
             (None, Some(hash)) => format!("分离 @ {}", format::short_hash(hash)),
             (None, None) => "空仓库".to_string(),
         };
-        egui::ComboBox::from_id_salt("branch_picker")
-            .selected_text(RichText::new(head_text).color(theme::accent()))
-            .width(160.0)
-            .show_ui(ui, |ui| {
-                ui.set_min_width(210.0);
-                ui.label(RichText::new("本地分支（点击切换）").size(11.0).color(theme::fg_muted()));
-                if session.branch_refs.is_empty() {
-                    ui.label(RichText::new("没有本地分支").color(theme::fg_muted()));
+        let (ahead, behind) = if session.upstream.is_some() {
+            (session.ahead, session.behind)
+        } else {
+            (0, 0)
+        };
+        let painter = ui.painter().clone();
+        let font = FontId::new(BRANCH_NAME_SIZE, FontFamily::Proportional);
+        let status_w = branch_status_width(&painter, ahead, behind);
+        let status_gap = if status_w > 0.0 { 8.0 + status_w } else { 0.0 };
+        let fixed = 9.0 + 12.0 + 6.0 + status_gap + 8.0 + 8.0 + 9.0;
+        let max_name = (BRANCH_CHIP_MAX_W - fixed).max(56.0);
+        let name = fit_text(&painter, &head_text, font, theme::accent(), max_name);
+        let width = (fixed + name.size().x).clamp(96.0, BRANCH_CHIP_MAX_W);
+        let size = Vec2::new(width, BRANCH_CHIP_H);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        paint_branch_chip(&painter, rect, &name, ahead, behind, response.hovered());
+        let tip = branch_tooltip(session, &head_text, ahead, behind);
+        let response = response.on_hover_text(tip);
+        let mut picked = None;
+        egui::containers::Popup::menu(&response).show(|ui| {
+            self.draw_branch_menu(ui, session, &mut picked);
+        });
+        if picked.is_some() {
+            *action = picked;
+        }
+    }
+
+    /// 绘制分支菜单内容：本地分支、远程分支与管理入口
+    ///
+    /// # 参数
+    /// - `ui`：菜单界面
+    /// - `session`：当前仓库会话
+    /// - `action`：选中后写入的动作槽位
+    fn draw_branch_menu(&self, ui: &mut Ui, session: &RepoSession, action: &mut Option<BarAction>) {
+        ui.set_min_width(230.0);
+        ui.label(RichText::new("本地分支（点击切换）").size(11.0).color(theme::fg_muted()));
+        if session.branch_refs.is_empty() {
+            ui.label(RichText::new("没有本地分支").color(theme::fg_muted()));
+        }
+        for (name, _) in &session.branch_refs {
+            let is_head = session.branch_head.as_deref() == Some(name.as_str());
+            if ui.selectable_label(is_head, name).clicked() {
+                if !is_head {
+                    *action = Some(BarAction::Checkout(name.clone()));
                 }
-                for (name, _) in &session.branch_refs {
-                    let is_head = session.branch_head.as_deref() == Some(name.as_str());
-                    if ui.selectable_label(is_head, name).clicked() {
-                        if !is_head {
-                            *action = Some(BarAction::Checkout(name.clone()));
-                        }
-                        ui.close();
-                    }
-                }
-                if !session.remote_branches.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new("远程分支（选择后检出或切换）").size(11.0).color(theme::fg_muted()));
-                    for (name, _) in &session.remote_branches {
-                        if ui.selectable_label(false, name).clicked() {
-                            *action = Some(BarAction::CheckoutRemoteOrSwitch(name.clone()));
-                            ui.close();
-                        }
-                    }
-                }
-                ui.separator();
-                let idle = self.busy.is_none();
-                if ui.add_enabled(idle, egui::Button::new("新建分支…")).clicked() {
-                    *action = Some(BarAction::NewBranchAtHead);
+                ui.close();
+            }
+        }
+        if !session.remote_branches.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("远程分支（选择后检出或切换）").size(11.0).color(theme::fg_muted()));
+            for (name, _) in &session.remote_branches {
+                if ui.selectable_label(false, name).clicked() {
+                    *action = Some(BarAction::CheckoutRemoteOrSwitch(name.clone()));
                     ui.close();
                 }
-                if ui.add_enabled(idle, egui::Button::new("新建标签…")).clicked() {
-                    *action = Some(BarAction::NewTagAtHead);
-                    ui.close();
-                }
-                if ui.button("管理所有分支…").clicked() {
-                    *action = Some(BarAction::OpenBranchManager);
-                    ui.close();
-                }
-            });
+            }
+        }
+        ui.separator();
+        let idle = self.busy.is_none();
+        if ui.add_enabled(idle, egui::Button::new("新建分支…")).clicked() {
+            *action = Some(BarAction::NewBranchAtHead);
+            ui.close();
+        }
+        if ui.add_enabled(idle, egui::Button::new("新建标签…")).clicked() {
+            *action = Some(BarAction::NewTagAtHead);
+            ui.close();
+        }
+        if ui.button("管理所有分支…").clicked() {
+            *action = Some(BarAction::OpenBranchManager);
+            ui.close();
+        }
     }
 
     /// 工具栏左侧的分支下拉与获取、拉取、推送按钮
@@ -9718,6 +9747,190 @@ fn draw_pull_menu(ui: &mut Ui, slot: &mut Option<BarAction>) {
 
 /// 工具栏单行高度
 const TOOLBAR_ROW_H: f32 = 32.0;
+
+/// 分支下拉标签高度
+const BRANCH_CHIP_H: f32 = 28.0;
+
+/// 分支下拉标签最大宽度
+const BRANCH_CHIP_MAX_W: f32 = 220.0;
+
+/// 分支名称字号
+const BRANCH_NAME_SIZE: f32 = 12.0;
+
+/// 分支同步计数与提示文字字号
+const BRANCH_STATUS_SIZE: f32 = 10.0;
+
+/// 生成分支标签的悬停说明，展示当前分支、上游与同步状态
+///
+/// # 参数
+/// - `session`：当前仓库会话
+/// - `head_text`：标签上显示的分支名
+/// - `ahead`：领先上游的提交数
+/// - `behind`：落后上游的提交数
+///
+/// # 返回值
+/// 多行悬停说明
+fn branch_tooltip(session: &RepoSession, head_text: &str, ahead: usize, behind: usize) -> String {
+    let state = match session.upstream.as_deref() {
+        Some(up) => format!("上游：{up}（领先 {ahead}，落后 {behind}）"),
+        None => "尚未设置上游跟踪分支".to_string(),
+    };
+    format!("当前分支：{head_text}\n{state}\n点击切换或管理分支")
+}
+
+/// 估算分支标签内同步计数区域的宽度
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `ahead`：领先上游的提交数
+/// - `behind`：落后上游的提交数
+///
+/// # 返回值
+/// 非零项的三角图标、数字与项间距总宽度
+fn branch_status_width(painter: &egui::Painter, ahead: usize, behind: usize) -> f32 {
+    let font = FontId::new(BRANCH_STATUS_SIZE, FontFamily::Proportional);
+    let mut width = 0.0;
+    for count in [ahead, behind] {
+        if count == 0 {
+            continue;
+        }
+        if width > 0.0 {
+            width += 7.0;
+        }
+        let digits = painter
+            .layout_no_wrap(count.to_string(), font.clone(), theme::fg_secondary())
+            .size()
+            .x;
+        width += 7.0 + 3.0 + digits;
+    }
+    width
+}
+
+/// 绘制分支标签的底板、分支图标、分支名、同步计数与下拉箭头
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `rect`：标签矩形
+/// - `name`：截断后的分支名文本
+/// - `ahead`：领先上游的提交数
+/// - `behind`：落后上游的提交数
+/// - `hovered`：鼠标是否悬停
+fn paint_branch_chip(
+    painter: &egui::Painter,
+    rect: Rect,
+    name: &std::sync::Arc<egui::Galley>,
+    ahead: usize,
+    behind: usize,
+    hovered: bool,
+) {
+    let fill = if hovered { theme::bg_hover() } else { theme::bg_input() };
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        fill,
+        Stroke::new(1.0, theme::border_soft()),
+        egui::StrokeKind::Inside,
+    );
+    let cy = rect.center().y;
+    let icon_x = rect.left() + 9.0;
+    paint_branch_icon(painter, Pos2::new(icon_x, cy - 6.0), theme::accent());
+    let text_x = icon_x + 12.0 + 6.0;
+    painter.galley(Pos2::new(text_x, cy - name.size().y * 0.5), name.clone(), theme::accent());
+    if ahead > 0 || behind > 0 {
+        let start = Pos2::new(text_x + name.size().x + 8.0, cy);
+        paint_branch_status(painter, start, ahead, behind);
+    }
+    let chevron = Pos2::new(rect.right() - 9.0 - 4.0, cy);
+    paint_chevron_down(painter, chevron, theme::fg_muted());
+}
+
+/// 在 12x12 区域内绘制 Git 分支图标
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `top_left`：图标区域左上角
+/// - `colour`：线条颜色
+fn paint_branch_icon(painter: &egui::Painter, top_left: Pos2, colour: Color32) {
+    let stroke = Stroke::new(1.2, colour);
+    let top = Pos2::new(top_left.x + 3.0, top_left.y + 2.8);
+    let bottom = Pos2::new(top_left.x + 3.0, top_left.y + 9.2);
+    let branch = Pos2::new(top_left.x + 9.0, top_left.y + 2.8);
+    painter.line_segment(
+        [Pos2::new(top.x, top.y + 1.5), Pos2::new(bottom.x, bottom.y - 1.5)],
+        stroke,
+    );
+    painter.circle_stroke(top, 1.6, stroke);
+    painter.circle_stroke(bottom, 1.6, stroke);
+    painter.circle_stroke(branch, 1.6, stroke);
+    let join_y = top_left.y + 5.6;
+    painter.line_segment([Pos2::new(branch.x, branch.y + 1.6), Pos2::new(branch.x, join_y)], stroke);
+    painter.line_segment([Pos2::new(branch.x, join_y), Pos2::new(top.x, top_left.y + 7.2)], stroke);
+}
+
+/// 绘制领先与落后计数，上三角表示领先、下三角表示落后
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `origin`：状态区域左侧中点
+/// - `ahead`：领先上游的提交数
+/// - `behind`：落后上游的提交数
+///
+/// # 返回值
+/// 状态区域右边界横坐标
+fn paint_branch_status(painter: &egui::Painter, origin: Pos2, ahead: usize, behind: usize) -> f32 {
+    let font = FontId::new(BRANCH_STATUS_SIZE, FontFamily::Proportional);
+    let mut x = origin.x;
+    let mut first = true;
+    for (count, up) in [(ahead, true), (behind, false)] {
+        if count == 0 {
+            continue;
+        }
+        if !first {
+            x += 7.0;
+        }
+        first = false;
+        let colour = if up { theme::green() } else { theme::red() };
+        let cy = origin.y;
+        let triangle = if up {
+            vec![
+                Pos2::new(x, cy + 3.0),
+                Pos2::new(x + 7.0, cy + 3.0),
+                Pos2::new(x + 3.5, cy - 3.5),
+            ]
+        } else {
+            vec![
+                Pos2::new(x, cy - 3.0),
+                Pos2::new(x + 7.0, cy - 3.0),
+                Pos2::new(x + 3.5, cy + 3.5),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(triangle, colour, Stroke::NONE));
+        let digits = painter.layout_no_wrap(count.to_string(), font.clone(), colour);
+        let digits_x = x + 10.0;
+        painter.galley(
+            Pos2::new(digits_x, cy - digits.size().y * 0.5),
+            digits.clone(),
+            colour,
+        );
+        x = digits_x + digits.size().x;
+    }
+    x
+}
+
+/// 绘制向下的下拉箭头
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `center`：箭头中心
+/// - `colour`：线条颜色
+fn paint_chevron_down(painter: &egui::Painter, center: Pos2, colour: Color32) {
+    let stroke = Stroke::new(1.4, colour);
+    let left = Pos2::new(center.x - 4.0, center.y - 2.0);
+    let tip = Pos2::new(center.x, center.y + 2.0);
+    let right = Pos2::new(center.x + 4.0, center.y - 2.0);
+    painter.line_segment([left, tip], stroke);
+    painter.line_segment([tip, right], stroke);
+}
 
 /// 计算工具栏搜索框的居中矩形
 ///
@@ -15404,6 +15617,8 @@ mod tests {
         // 改写 HEAD 提交信息后与远程分叉：1 个提交领先且 1 个提交落后
         execute_op(&dir, Op::AmendCommitMessage("rewritten subject".into())).unwrap();
         assert_eq!(upstream_divergence(&dir, "origin/main"), Some((1, 1)));
+        let session = RepoSession::open(&dir).unwrap();
+        assert_eq!((session.ahead, session.behind), (1, 1));
         let err = execute_op(
             &dir,
             Op::Push {
