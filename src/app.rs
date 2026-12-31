@@ -5833,17 +5833,47 @@ impl Workspace {
         let mut action: Option<BarAction> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            self.toolbar_left_group(ui, &mut action);
+            let avail = ui.available_rect_before_wrap();
+            let row = Rect::from_min_size(avail.min, Vec2::new(avail.width(), TOOLBAR_ROW_H));
+            let mut left = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(row)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            self.toolbar_left_group(&mut left, &mut action);
+            let mut right = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(row)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            self.toolbar_right_cluster(&mut right, &mut action);
             if self.session.is_some() {
-                self.toolbar_search(ui, ctx);
-                self.toolbar_right_group(ui, &mut action);
+                let rect = toolbar_search_rect(
+                    row,
+                    left.min_rect().right(),
+                    right.min_rect().left(),
+                );
+                if let Some(rect) = rect {
+                    self.toolbar_search(ui, ctx, rect);
+                }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.repo_settings_button(ui);
-            });
+            ui.allocate_rect(row, Sense::hover());
         });
         if let Some(action) = action {
             self.apply_bar_action(action, ctx);
+        }
+    }
+
+    /// 工具栏右侧：仓库设置与视图开关组
+    ///
+    /// # 参数
+    /// - `ui`：从右到左排布的界面
+    /// - `action`：本帧选中的动作槽位
+    fn toolbar_right_cluster(&mut self, ui: &mut Ui, action: &mut Option<BarAction>) {
+        self.repo_settings_button(ui);
+        if self.session.is_some() {
+            ui.separator();
+            self.toolbar_right_group(ui, action);
         }
     }
 
@@ -5929,7 +5959,6 @@ impl Workspace {
             push_toolbar_button(ui, "新建仓库", self.busy.is_none(), "在本地目录初始化新的 Git 仓库", BarAction::InitDialog, action);
             return;
         };
-        ui.separator();
         self.draw_branch_picker(ui, session, action);
         ui.separator();
         let idle = self.busy.is_none();
@@ -5960,16 +5989,25 @@ impl Workspace {
             None => format!("把当前分支「{branch}」推送到远程仓库，首次推送会绑定上游"),
         };
         push_toolbar_button(ui, "推送", idle, &push_tip, BarAction::Push, action);
-        ui.separator();
     }
 
-    /// 工具栏右侧的紧凑视图开关与更多菜单
+    /// 工具栏右侧的紧凑视图开关与过滤菜单，按从右到左的排布顺序添加
     ///
     /// # 参数
-    /// - `ui`：当前界面
+    /// - `ui`：从右到左排布的界面
     /// - `action`：本帧选中的动作槽位
     fn toolbar_right_group(&mut self, ui: &mut Ui, action: &mut Option<BarAction>) {
+        if ui.selectable_label(self.show_cmd_log, "命令").clicked() {
+            *action = Some(BarAction::ToggleCmdLog);
+        }
+        if ui.selectable_label(self.show_details, "更改").clicked() {
+            *action = Some(BarAction::ToggleDetails);
+        }
+        if ui.selectable_label(self.show_files, "文件树").clicked() {
+            *action = Some(BarAction::ToggleFiles);
+        }
         if let Some(session) = &self.session {
+            ui.separator();
             ui.menu_button("过滤", |ui| {
                 ui.set_min_width(190.0);
                 let mut first_parent = session.first_parent_only;
@@ -5992,16 +6030,6 @@ impl Workspace {
                     ui.close();
                 }
             });
-            ui.separator();
-        }
-        if ui.selectable_label(self.show_files, "文件树").clicked() {
-            *action = Some(BarAction::ToggleFiles);
-        }
-        if ui.selectable_label(self.show_details, "更改").clicked() {
-            *action = Some(BarAction::ToggleDetails);
-        }
-        if ui.selectable_label(self.show_cmd_log, "命令").clicked() {
-            *action = Some(BarAction::ToggleCmdLog);
         }
     }
 
@@ -9688,29 +9716,33 @@ fn draw_pull_menu(ui: &mut Ui, slot: &mut Option<BarAction>) {
     }
 }
 
-/// 按当前字体与间距估算工具栏右侧开关组的占用宽度
+/// 工具栏单行高度
+const TOOLBAR_ROW_H: f32 = 32.0;
+
+/// 计算工具栏搜索框的居中矩形
 ///
 /// # 参数
-/// - `ui`：当前界面
+/// - `row`：工具栏整行区域
+/// - `left_end`：左侧按钮组右边界
+/// - `right_start`：右侧按钮组左边界
 ///
 /// # 返回值
-/// 右侧按钮文字与间距之和，用于给中间搜索框预留宽度
-fn toolbar_right_reserve(ui: &Ui) -> f32 {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let padding = ui.spacing().button_padding.x * 2.0 + 2.0;
-    let gap = ui.spacing().item_spacing.x;
-    ["过滤", "文件树", "更改", "命令", "仓库设置"]
-        .iter()
-        .map(|label| {
-            ui.painter()
-                .layout_no_wrap((*label).to_owned(), font.clone(), egui::Color32::WHITE)
-                .size()
-                .x
-                + padding
-                + gap
-        })
-        .sum::<f32>()
-        + 18.0
+/// 按窗口中心居中的搜索框矩形，左右两组之间放不下时返回 None
+fn toolbar_search_rect(row: Rect, left_end: f32, right_start: f32) -> Option<Rect> {
+    const GAP: f32 = 12.0;
+    let space = (right_start - left_end - GAP * 2.0).max(0.0);
+    let width = (row.width() * 0.32).clamp(220.0, 420.0).min(space);
+    if width < 96.0 {
+        return None;
+    }
+    let min_x = left_end + GAP;
+    let max_x = (right_start - GAP - width).max(min_x);
+    let x = (row.center().x - width * 0.5).clamp(min_x, max_x);
+    let height = 30.0_f32.min(row.height());
+    Some(Rect::from_min_size(
+        Pos2::new(x, row.center().y - height * 0.5),
+        Vec2::new(width, height),
+    ))
 }
 
 /// 绘制推送目标确认弹窗的正文与按钮
@@ -16810,5 +16842,26 @@ mod tests {
         );
         assert!(!saved.repo_ssh_keys.contains_key(&repo_config_key(&root_b)));
         assert!(saved.ssh_key.is_none());
+    }
+
+    /// 宽窗口下搜索框按窗口中心居中且不超过最大宽度
+    #[test]
+    fn toolbar_search_rect_centers_in_window() {
+        let row = Rect::from_min_size(Pos2::new(10.0, 0.0), Vec2::new(1180.0, 32.0));
+        let rect = toolbar_search_rect(row, 360.0, 900.0).unwrap();
+        assert!((rect.center().x - row.center().x).abs() < 0.01);
+        assert!(rect.left() > 360.0 && rect.right() < 900.0);
+        assert!(rect.width() <= 420.0);
+    }
+
+    /// 窄窗口下搜索框收缩并夹在左右按钮组之间，空间不足时隐藏
+    #[test]
+    fn toolbar_search_rect_clamps_between_groups() {
+        let row = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(900.0, 32.0));
+        let rect = toolbar_search_rect(row, 420.0, 760.0).unwrap();
+        assert!(rect.width() <= 760.0 - 420.0 - 24.0 + 0.01);
+        assert!(rect.left() >= 420.0 + 12.0 - 0.01);
+        assert!(rect.right() <= 760.0 - 12.0 + 0.01);
+        assert!(toolbar_search_rect(row, 420.0, 520.0).is_none());
     }
 }

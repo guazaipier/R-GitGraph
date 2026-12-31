@@ -4,7 +4,7 @@
 //! 支持中文别名、英文 id、上下键选择、Enter 执行与 Tab 补全参数模板
 
 use egui::{
-    Align2, CornerRadius, FontFamily, FontId, Id, Margin, Order, Pos2, Sense,
+    Align2, CornerRadius, FontFamily, FontId, Id, Margin, Order, Pos2, Rect, Sense,
     Stroke, TextEdit, Ui, Vec2,
 };
 
@@ -19,14 +19,17 @@ impl Workspace {
     /// # 参数
     /// - `ui`：工具栏所在界面
     /// - `ctx`：egui 上下文
-    pub(super) fn toolbar_search(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        // 按字体度量估算右侧开关组宽度，搜索框占中间剩余空间
-        let right_reserve = super::toolbar_right_reserve(ui);
-        let search_w = (ui.available_width() - right_reserve).clamp(110.0, 420.0);
-        let search = ui.add(super::form_text_edit(
+    /// - `rect`：搜索框所在矩形
+    pub(super) fn toolbar_search(&mut self, ui: &mut Ui, ctx: &egui::Context, rect: Rect) {
+        let mut search_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let search = search_ui.add(super::form_text_edit(
             TextEdit::singleline(&mut self.filter)
                 .hint_text("搜索提交，或输入 > 命令")
-                .desired_width(search_w),
+                .desired_width(rect.width()),
         ));
         if self.focus_search {
             search.request_focus();
