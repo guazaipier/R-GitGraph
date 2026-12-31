@@ -27,8 +27,8 @@ const EXACT_MAP: &[(&str, &str)] = &[
     ("Merge is not possible because you have unmerged files", "存在未解决的冲突文件，请先解决冲突后再合并"),
     ("Pulling is not possible because you have unmerged files", "存在未解决的冲突文件，请先解决冲突后再拉取"),
     ("You have not concluded your merge (MERGE_HEAD exists)", "上一次合并尚未完成，请先完成合并提交或中止合并"),
-    ("Not possible to fast-forward, aborting", "无法快进合并，操作已中止（本地与远程分支已分叉，可在「方式」菜单选择合并或变基）"),
-    ("Diverging branches can't be fast-forwarded, you need to either", "本地与远程分支已分叉，无法直接快进，请选择以下一种方式处理"),
+    ("Not possible to fast-forward, aborting", "无法快进合并，操作已中止（本地与远程分支已分叉，请改用合并或变基方式重新拉取）"),
+    ("Diverging branches can't be fast-forwarded, you need to either", "本地与远程分支已分叉，无法直接快进，请改用合并或变基方式重新拉取"),
     ("Updating files:", "正在更新工作区文件"),
     ("No such remote", "指定的远程仓库不存在，请到「仓库设置 → 远程地址」检查"),
     ("No configured push destination", "没有配置推送目标远程，请到「仓库设置 → 远程地址」添加远程仓库"),
@@ -195,7 +195,7 @@ fn try_block_templates(body: &str) -> Option<String> {
     {
         return Some(
             "本地分支与远程分支已产生分叉，且未指定采用合并还是变基方式拉取\n\
-             请点击工具栏上的「方式」，选择「拉取（merge）」或「拉取（rebase）」后再试"
+             请点击「拉取」旁的 ▾，选择「拉取并合并（默认）」或「拉取并变基（保持直线历史）」后再试"
                 .to_string(),
         );
     }

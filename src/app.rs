@@ -1365,6 +1365,27 @@ struct RemotePrompt {
     error: String,
 }
 
+/// 无上游且存在多个远程时，推送前确认远程与目标分支的弹窗状态
+struct PushTargetPrompt {
+    /// 待推送的本地分支
+    branch: String,
+    /// 仓库已配置的全部远程
+    remotes: Vec<String>,
+    /// 用户选择的远程
+    selected_remote: String,
+    /// 远程上的目标分支名
+    target_branch: String,
+    error: String,
+}
+
+/// 拉取因本地与上游分叉失败时的重试弹窗状态
+struct PullDivergedPrompt {
+    /// 当前本地分支
+    branch: String,
+    /// 当前上游跟踪分支，未设置时为空串
+    upstream: String,
+}
+
 /// 无上游拉取失败后的拉取方式
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpstreamPullMode {
@@ -1813,6 +1834,8 @@ struct Workspace {
     cred_ui: Option<CredUi>,
     cred_recovery: Option<CredRecovery>,
     remote_prompt: Option<RemotePrompt>,
+    push_target: Option<PushTargetPrompt>,
+    pull_diverged: Option<PullDivergedPrompt>,
     upstream_pull: Option<UpstreamPullPrompt>,
     pull_from: Option<PullFromPrompt>,
     branch_mgr: Option<BranchMgrState>,
@@ -2054,6 +2077,8 @@ impl Workspace {
             cred_ui: None,
             cred_recovery: None,
             remote_prompt: None,
+            push_target: None,
+            pull_diverged: None,
             upstream_pull: None,
             pull_from: None,
             branch_mgr: None,
@@ -2768,6 +2793,20 @@ impl Workspace {
             self.open_upstream_pull_prompt(name, rebase);
             return;
         }
+        if pull_rebase.is_some() && recovery::is_pull_diverged_error(err) {
+            let Some(branch) = self.session.as_ref().and_then(|s| s.branch_head.clone()) else {
+                self.set_toast(format!("{label}失败：{err}"), true);
+                return;
+            };
+            let upstream = self
+                .session
+                .as_ref()
+                .and_then(|s| s.upstream.clone())
+                .unwrap_or_default();
+            self.set_toast(format!("{label}失败：本地分支与上游已分叉"), true);
+            self.open_pull_diverged_prompt(branch, upstream);
+            return;
+        }
         if let Some(retry) = retry_op {
             let remote_url = self.remote_url_for_recovery(&retry);
             if let Some(kind) = recovery::classify_settings_recovery(retry.failure_op(), err, &remote_url) {
@@ -3101,6 +3140,11 @@ impl Workspace {
                 if !has_upstream && remote.is_empty() {
                     // 未配置远程：先弹出新建远程提示而不是直接推送失败
                     self.open_remote_prompt(branch);
+                    return;
+                }
+                if !has_upstream && session.remotes.len() > 1 {
+                    // 多个远程时让用户确认推送目标，避免静默推到列表第一个远程
+                    self.open_push_target_prompt(branch);
                     return;
                 }
                 if let Some(upstream) = upstream {
@@ -4583,6 +4627,167 @@ impl Workspace {
         }
     }
 
+    /* ---------- 多远程推送目标确认 ---------- */
+
+    /// 打开无上游多远程时的推送目标确认弹窗
+    ///
+    /// # 参数
+    /// - `branch`：待推送的本地分支
+    fn open_push_target_prompt(&mut self, branch: String) {
+        let Some(session) = &self.session else { return };
+        let remotes: Vec<String> = session.remotes.clone();
+        if remotes.is_empty() {
+            return;
+        }
+        let selected_remote = recovery::default_remote_name(&remotes);
+        let target_branch = branch.clone();
+        self.push_target = Some(PushTargetPrompt {
+            branch,
+            remotes,
+            selected_remote,
+            target_branch,
+            error: String::new(),
+        });
+    }
+
+    /// 绘制推送目标确认弹窗，确认后绑定上游并推送
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_push_target_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.push_target.take() else { return };
+        if self.session.is_none() {
+            return;
+        }
+        let mut confirm = false;
+        let mut cancel = false;
+        let resp = egui::Modal::new(Id::new("ggs_push_target")).show(ctx, |ui| {
+            ui.set_min_width(480.0);
+            ui.set_max_width(560.0);
+            draw_push_target_body(ui, &mut prompt, &mut confirm, &mut cancel);
+        });
+        if cancel || resp.should_close() {
+            return;
+        }
+        if confirm {
+            self.apply_push_target_prompt(prompt, ctx);
+        } else {
+            self.push_target = Some(prompt);
+        }
+    }
+
+    /// 校验推送目标后写入上游绑定并开始推送
+    ///
+    /// # 参数
+    /// - `prompt`：弹窗当前选择
+    /// - `ctx`：egui 上下文
+    fn apply_push_target_prompt(&mut self, mut prompt: PushTargetPrompt, ctx: &egui::Context) {
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        let target = prompt.target_branch.trim().to_string();
+        if let Err(error) = creds::set_branch_upstream(
+            &root,
+            &prompt.branch,
+            &prompt.selected_remote,
+            &target,
+        ) {
+            prompt.error = error;
+            self.push_target = Some(prompt);
+            return;
+        }
+        let label = format!(
+            "推送 {} → {}/{}",
+            prompt.branch, prompt.selected_remote, target
+        );
+        self.start_op(
+            Op::Push {
+                branch: prompt.branch,
+                has_upstream: true,
+                remote: prompt.selected_remote,
+                force: false,
+            },
+            &label,
+            ctx,
+        );
+    }
+
+    /* ---------- 拉取分叉失败重试 ---------- */
+
+    /// 打开拉取分叉失败后的重试弹窗
+    ///
+    /// # 参数
+    /// - `branch`：当前本地分支
+    /// - `upstream`：当前上游跟踪分支，未知时为空串
+    fn open_pull_diverged_prompt(&mut self, branch: String, upstream: String) {
+        self.upstream_pull = None;
+        self.pull_from = None;
+        self.push_target = None;
+        self.pull_diverged = Some(PullDivergedPrompt { branch, upstream });
+    }
+
+    /// 绘制拉取分叉重试弹窗，按用户选择以合并或变基重新拉取
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_pull_diverged_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.pull_diverged.take() else { return };
+        let mut retry: Option<bool> = None;
+        let mut cancel = false;
+        let resp = egui::Modal::new(Id::new("ggs_pull_diverged")).show(ctx, |ui| {
+            ui.set_min_width(440.0);
+            ui.set_max_width(520.0);
+            ui.label(
+                RichText::new("拉取失败：本地分支与上游已分叉")
+                    .size(15.5)
+                    .strong()
+                    .color(theme::fg_bright()),
+            );
+            ui.add_space(6.0);
+            let target = if prompt.upstream.is_empty() {
+                "上游分支".to_string()
+            } else {
+                prompt.upstream.clone()
+            };
+            ui.label(
+                RichText::new(format!(
+                    "当前分支「{}」与 {target} 各自都有新提交，无法直接快进。请选择一种方式把上游更新合入当前分支：",
+                    prompt.branch
+                ))
+                .size(12.5)
+                .color(theme::fg_secondary()),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("合并：保留两边提交并生成合并提交，最稳妥；变基：把本地提交接到上游之后，历史保持直线")
+                    .size(11.5)
+                    .color(theme::fg_muted()),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if ui.add(secondary_dialog_button("取消")).clicked() {
+                    cancel = true;
+                    ui.close();
+                }
+                if ui.add(secondary_dialog_button("用变基重试（rebase）")).clicked() {
+                    retry = Some(true);
+                    ui.close();
+                }
+                if ui.add(primary_dialog_button("用合并重试（merge）")).clicked() {
+                    retry = Some(false);
+                    ui.close();
+                }
+            });
+        });
+        if cancel || resp.should_close() {
+            return;
+        }
+        match retry {
+            Some(false) => self.start_op(Op::Pull { rebase: false }, "拉取（合并）", ctx),
+            Some(true) => self.start_op(Op::Pull { rebase: true }, "拉取（变基）", ctx),
+            None => self.pull_diverged = Some(prompt),
+        }
+    }
+
     /* ---------- 拉取缺少上游跟踪分支的处理弹窗 ---------- */
 
     /// 打开无上游拉取的处理弹窗，默认预选 origin 与本地同名分支
@@ -4990,6 +5195,8 @@ impl Workspace {
         self.modal = None;
         self.upstream_pull = None;
         self.remote_prompt = None;
+        self.push_target = None;
+        self.pull_diverged = None;
         if self.cred_ui.is_none() {
             self.open_credentials();
         }
@@ -5653,19 +5860,13 @@ impl Workspace {
         }
     }
 
-    /// 工具栏左侧的分支下拉与获取、拉取、推送按钮
+    /// 绘制工具栏左侧的分支下拉：本地分支、远程分支与管理入口
     ///
     /// # 参数
     /// - `ui`：当前界面
+    /// - `session`：当前仓库会话
     /// - `action`：本帧选中的动作槽位
-    fn toolbar_left_group(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
-        let Some(session) = &self.session else {
-            push_toolbar_button(ui, "打开仓库", true, BarAction::OpenDialog, action);
-            push_toolbar_button(ui, "克隆仓库", self.busy.is_none(), BarAction::CloneDialog, action);
-            push_toolbar_button(ui, "新建仓库", self.busy.is_none(), BarAction::InitDialog, action);
-            return;
-        };
-        ui.separator();
+    fn draw_branch_picker(&self, ui: &mut Ui, session: &RepoSession, action: &mut Option<BarAction>) {
         let head_text = match (&session.branch_head, &session.head_commit) {
             (Some(name), _) => name.clone(),
             (None, Some(hash)) => format!("分离 @ {}", format::short_hash(hash)),
@@ -5714,55 +5915,53 @@ impl Workspace {
                     ui.close();
                 }
             });
+    }
+
+    /// 工具栏左侧的分支下拉与获取、拉取、推送按钮
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `action`：本帧选中的动作槽位
+    fn toolbar_left_group(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
+        let Some(session) = &self.session else {
+            push_toolbar_button(ui, "打开仓库", true, "打开本地已有的 Git 仓库（Ctrl+O）", BarAction::OpenDialog, action);
+            push_toolbar_button(ui, "克隆仓库", self.busy.is_none(), "从远程地址克隆一个新仓库到本地", BarAction::CloneDialog, action);
+            push_toolbar_button(ui, "新建仓库", self.busy.is_none(), "在本地目录初始化新的 Git 仓库", BarAction::InitDialog, action);
+            return;
+        };
+        ui.separator();
+        self.draw_branch_picker(ui, session, action);
         ui.separator();
         let idle = self.busy.is_none();
-        push_toolbar_button(ui, "获取", idle, BarAction::Fetch, action);
-        ui.add_enabled_ui(idle, |ui| {
-            ui.menu_button("▾", |ui| {
-                ui.set_min_width(210.0);
-                if ui.button("获取全部远程分支").on_hover_text("git fetch --all --prune（只下载快照，不改本地分支）").clicked() {
-                    *action = Some(BarAction::Fetch);
-                    ui.close();
-                }
-                if !session.remotes.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new("只获取指定远程").size(11.0).color(theme::fg_muted()));
-                    for remote in &session.remotes {
-                        if ui.button(format!("只获取远程 {remote}"))
-                            .on_hover_text(format!("git fetch {remote} --prune"))
-                            .clicked()
-                        {
-                            *action = Some(BarAction::FetchRemote(remote.clone()));
-                            ui.close();
-                        }
-                    }
-                }
-            })
-            .response
-            .on_hover_text("选择获取范围：获取全部远程分支或单个远程分支");
-        });
-        push_toolbar_button(ui, "拉取", idle, BarAction::Pull, action);
-        ui.add_enabled_ui(idle, |ui| {
-            ui.menu_button("方式", |ui| {
-                ui.set_min_width(280.0);
-                ui.label(RichText::new("拉取当前分支的上游").size(11.0).color(theme::fg_muted()));
-                if ui.button("拉取（merge）").clicked() {
-                    *action = Some(BarAction::Pull);
-                    ui.close();
-                }
-                if ui.button("拉取（rebase）").clicked() {
-                    *action = Some(BarAction::PullRebase);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("从指定远程分支拉取到当前分支…").clicked() {
-                    *action = Some(BarAction::PullFromBranchPrompt);
-                    ui.close();
-                }
-                ui.label(RichText::new("只更新当前分支，不会合并其他分支").size(11.0).color(theme::fg_muted()));
-            });
-        });
-        push_toolbar_button(ui, "推送", idle, BarAction::Push, action);
+        let remotes = &session.remotes;
+        split_toolbar_menu(
+            ui,
+            "获取",
+            idle,
+            "下载远程仓库的最新提交和分支快照，不改动当前分支与工作区文件（获取不会合并）",
+            BarAction::Fetch,
+            action,
+            |ui, slot| draw_fetch_menu(ui, remotes, slot),
+        );
+        let branch = session.branch_head.as_deref().unwrap_or("当前分支");
+        let pull_tip = match session.upstream.as_deref() {
+            Some(up) => format!("从上游 {up} 下载更新并合并进当前分支「{branch}」，会改动工作区文件"),
+            None => format!("当前分支「{branch}」尚未设置上游，点击后会引导你选择远程分支并拉取"),
+        };
+        split_toolbar_menu(
+            ui,
+            "拉取",
+            idle,
+            &pull_tip,
+            BarAction::Pull,
+            action,
+            |ui, slot| draw_pull_menu(ui, slot),
+        );
+        let push_tip = match session.upstream.as_deref() {
+            Some(up) => format!("把当前分支「{branch}」推送到 {up}"),
+            None => format!("把当前分支「{branch}」推送到远程仓库，首次推送会绑定上游"),
+        };
+        push_toolbar_button(ui, "推送", idle, &push_tip, BarAction::Push, action);
         ui.separator();
     }
 
@@ -5773,26 +5972,29 @@ impl Workspace {
     /// - `action`：本帧选中的动作槽位
     fn toolbar_right_group(&mut self, ui: &mut Ui, action: &mut Option<BarAction>) {
         if let Some(session) = &self.session {
-            if ui
-                .selectable_label(session.first_parent_only, "第一父")
-                .on_hover_text("仅显示主线分支")
-                .clicked()
-            {
-                *action = Some(BarAction::ToggleFirstParent);
-            }
             ui.menu_button("过滤", |ui| {
-                ui.set_min_width(170.0);
+                ui.set_min_width(190.0);
+                let mut first_parent = session.first_parent_only;
+                if ui
+                    .checkbox(&mut first_parent, "只显示主线（第一父）")
+                    .on_hover_text("只沿每个合并提交的第一个父提交绘制主线")
+                    .changed()
+                {
+                    *action = Some(BarAction::ToggleFirstParent);
+                    ui.close();
+                }
                 let mut show_tags = session.show_tags;
-                if ui.checkbox(&mut show_tags, "显示标签").clicked() {
+                if ui.checkbox(&mut show_tags, "显示标签").changed() {
                     *action = Some(BarAction::ToggleTags);
                     ui.close();
                 }
                 let mut show_remotes = session.show_remote_branches;
-                if ui.checkbox(&mut show_remotes, "显示远程分支").clicked() {
+                if ui.checkbox(&mut show_remotes, "显示远程分支").changed() {
                     *action = Some(BarAction::ToggleRemotes);
                     ui.close();
                 }
             });
+            ui.separator();
         }
         if ui.selectable_label(self.show_files, "文件树").clicked() {
             *action = Some(BarAction::ToggleFiles);
@@ -8082,6 +8284,8 @@ impl Workspace {
         self.show_credentials(&ctx);
         self.show_branch_manager(&ctx);
         self.show_remote_prompt(&ctx);
+        self.show_push_target_prompt(&ctx);
+        self.show_pull_diverged_prompt(&ctx);
         self.show_upstream_pull_prompt(&ctx);
         self.show_pull_from_prompt(&ctx);
         self.show_toast(&ctx);
@@ -9364,24 +9568,264 @@ fn push_menu_action(
     }
 }
 
-/// 添加一个带启用状态的工具栏文字按钮
+/// 添加一个带启用状态与悬停说明的工具栏文字按钮
 ///
 /// # 参数
 /// - `ui`：当前界面
 /// - `label`：按钮文字
 /// - `enabled`：是否可点击
+/// - `tooltip`：悬停说明文字，为空时不显示
 /// - `act`：点击后写入的动作
 /// - `slot`：动作槽位
 fn push_toolbar_button(
     ui: &mut Ui,
     label: &str,
     enabled: bool,
+    tooltip: &str,
     act: BarAction,
     slot: &mut Option<BarAction>,
 ) {
-    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+    let response = ui.add_enabled(enabled, egui::Button::new(label));
+    let response = if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    };
+    if response.clicked() {
         *slot = Some(act);
     }
+}
+
+/// 绘制一体式分隔按钮：左侧点击执行默认动作，右侧 `▾` 展开更多选项
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `label`：主按钮文字
+/// - `enabled`：是否可点击
+/// - `tooltip`：主按钮悬停说明
+/// - `act`：主按钮点击后写入的动作
+/// - `slot`：动作槽位
+/// - `menu`：绘制下拉菜单内容的闭包，接收菜单界面与动作槽位
+fn split_toolbar_menu(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    tooltip: &str,
+    act: BarAction,
+    slot: &mut Option<BarAction>,
+    menu: impl FnOnce(&mut Ui, &mut Option<BarAction>),
+) {
+    let gap = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let main = ui.add_enabled(enabled, egui::Button::new(label));
+    if main.on_hover_text(tooltip).clicked() {
+        *slot = Some(act);
+    }
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button("▾", |ui| menu(ui, slot))
+            .response
+            .on_hover_text("展开更多选项");
+    });
+    ui.spacing_mut().item_spacing.x = gap;
+}
+
+/// 绘制「获取」按钮的下拉菜单：获取全部远程或只获取指定远程
+///
+/// # 参数
+/// - `ui`：菜单界面
+/// - `remotes`：仓库已配置的远程名列表
+/// - `slot`：动作槽位
+fn draw_fetch_menu(ui: &mut Ui, remotes: &[String], slot: &mut Option<BarAction>) {
+    ui.set_min_width(230.0);
+    if ui
+        .button("获取全部远程分支")
+        .on_hover_text("git fetch --all --prune：只下载全部远程的分支快照，不改动本地分支和文件")
+        .clicked()
+    {
+        *slot = Some(BarAction::Fetch);
+        ui.close();
+    }
+    if remotes.is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.label(RichText::new("只获取指定远程").size(11.0).color(theme::fg_muted()));
+    for remote in remotes {
+        if ui
+            .button(format!("只获取远程 {remote}"))
+            .on_hover_text(format!(
+                "git fetch {remote} --prune：只下载远程 {remote} 的分支快照，不改动本地分支和文件"
+            ))
+            .clicked()
+        {
+            *slot = Some(BarAction::FetchRemote(remote.clone()));
+            ui.close();
+        }
+    }
+}
+
+/// 绘制「拉取」按钮的下拉菜单：合并、变基与从其他分支拉取
+///
+/// # 参数
+/// - `ui`：菜单界面
+/// - `slot`：动作槽位
+fn draw_pull_menu(ui: &mut Ui, slot: &mut Option<BarAction>) {
+    ui.set_min_width(250.0);
+    ui.label(RichText::new("拉取当前分支的上游").size(11.0).color(theme::fg_muted()));
+    if ui
+        .button("拉取并合并（默认）")
+        .on_hover_text("git pull：把上游的新提交合并进当前分支，可能产生合并提交")
+        .clicked()
+    {
+        *slot = Some(BarAction::Pull);
+        ui.close();
+    }
+    if ui
+        .button("拉取并变基（保持直线历史）")
+        .on_hover_text("git pull --rebase：把本地提交接到上游最新提交之后，不产生合并提交")
+        .clicked()
+    {
+        *slot = Some(BarAction::PullRebase);
+        ui.close();
+    }
+    ui.separator();
+    if ui
+        .button("从其他分支拉取到当前分支…")
+        .on_hover_text("选择一个远程分支，只拉取一次到当前分支，不修改上游绑定")
+        .clicked()
+    {
+        *slot = Some(BarAction::PullFromBranchPrompt);
+        ui.close();
+    }
+}
+
+/// 按当前字体与间距估算工具栏右侧开关组的占用宽度
+///
+/// # 参数
+/// - `ui`：当前界面
+///
+/// # 返回值
+/// 右侧按钮文字与间距之和，用于给中间搜索框预留宽度
+fn toolbar_right_reserve(ui: &Ui) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let padding = ui.spacing().button_padding.x * 2.0 + 2.0;
+    let gap = ui.spacing().item_spacing.x;
+    ["过滤", "文件树", "更改", "命令", "仓库设置"]
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+                + padding
+                + gap
+        })
+        .sum::<f32>()
+        + 18.0
+}
+
+/// 绘制推送目标确认弹窗的正文与按钮
+///
+/// # 参数
+/// - `ui`：弹窗界面
+/// - `prompt`：弹窗可编辑状态
+/// - `confirm`：点击确认推送时置真
+/// - `cancel`：点击取消时置真
+fn draw_push_target_body(
+    ui: &mut Ui,
+    prompt: &mut PushTargetPrompt,
+    confirm: &mut bool,
+    cancel: &mut bool,
+) {
+    ui.label(
+        RichText::new("选择推送目标")
+            .size(16.0)
+            .strong()
+            .color(theme::fg_bright()),
+    );
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(format!(
+            "当前分支「{}」尚未绑定上游，且仓库配置了多个远程。请确认要推送到哪个远程、哪个分支；推送成功后会绑定为上游。",
+            prompt.branch
+        ))
+        .size(12.5)
+        .color(theme::fg_secondary()),
+    );
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("推送到远程").size(12.0).color(theme::fg_secondary()));
+        egui::ComboBox::from_id_salt("push_target_remote")
+            .selected_text(if prompt.selected_remote.is_empty() {
+                "未选择".to_string()
+            } else {
+                prompt.selected_remote.clone()
+            })
+            .width(160.0)
+            .show_ui(ui, |ui| {
+                for remote in &prompt.remotes {
+                    if ui
+                        .selectable_label(prompt.selected_remote == *remote, remote)
+                        .clicked()
+                    {
+                        prompt.selected_remote = remote.clone();
+                        prompt.error.clear();
+                    }
+                }
+            });
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("远程目标分支").size(12.0).color(theme::fg_secondary()));
+        ui.add(form_text_edit(
+            egui::TextEdit::singleline(&mut prompt.target_branch).desired_width(200.0),
+        ));
+    });
+    ui.add_space(8.0);
+    draw_push_target_footer(ui, prompt, confirm, cancel);
+}
+
+/// 绘制推送目标确认弹窗的命令预览、错误提示与按钮行
+///
+/// # 参数
+/// - `ui`：弹窗界面
+/// - `prompt`：弹窗状态
+/// - `confirm`：点击确认推送时置真
+/// - `cancel`：点击取消时置真
+fn draw_push_target_footer(
+    ui: &mut Ui,
+    prompt: &PushTargetPrompt,
+    confirm: &mut bool,
+    cancel: &mut bool,
+) {
+    ui.label(
+        RichText::new(format!(
+            "等价命令：git push -u {} {}:refs/heads/{}",
+            prompt.selected_remote,
+            prompt.branch,
+            prompt.target_branch.trim()
+        ))
+        .size(12.0)
+        .color(theme::fg_secondary()),
+    );
+    if !prompt.error.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new(&prompt.error).size(12.0).color(theme::red()));
+    }
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        if ui.add(secondary_dialog_button("取消")).clicked() {
+            *cancel = true;
+            ui.close();
+        }
+        if ui.add(primary_dialog_button("推送并绑定上游")).clicked() {
+            *confirm = true;
+            ui.close();
+        }
+    });
 }
 
 /// 添加一个标题栏 ＋ 下拉中的新建入口
@@ -16189,6 +16633,89 @@ mod tests {
         assert!(workspace.upstream_pull.is_none());
         assert_eq!(workspace.session.as_ref().and_then(|s| s.upstream.as_deref()), Some("origin/main"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// 无上游且存在多个远程时推送先弹目标确认，确认后绑定指定远程与目标分支
+    #[test]
+    fn push_without_upstream_and_multiple_remotes_confirms_target() {
+        let dir = test_repo("push_target_prompt");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let first = dir.with_extension("first.git");
+        let second = dir.with_extension("second.git");
+        for bare in [&first, &second] {
+            std::fs::create_dir_all(bare).unwrap();
+            repo::git(bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        }
+        repo::git(&dir, &["remote", "add", "origin", first.to_str().unwrap()]).unwrap();
+        repo::git(&dir, &["remote", "add", "backup", second.to_str().unwrap()]).unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        assert!(session.upstream.is_none());
+        assert_eq!(session.remotes.len(), 2);
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+        let ctx = egui::Context::default();
+        workspace.apply_bar_action(BarAction::Push, &ctx);
+        let mut prompt = workspace.push_target.take().expect("多远程推送应先弹出目标确认");
+        assert_eq!(prompt.branch, "main");
+        assert_eq!(prompt.selected_remote, "origin");
+        assert_eq!(prompt.target_branch, "main");
+
+        prompt.selected_remote = "backup".to_string();
+        prompt.target_branch = "release".to_string();
+        workspace.apply_push_target_prompt(prompt, &ctx);
+        assert!(workspace.push_target.is_none());
+        assert_eq!(creds::get_identity(&dir, "branch.main.remote"), "backup");
+        assert_eq!(creds::get_identity(&dir, "branch.main.merge"), "refs/heads/release");
+        for _ in 0..600 {
+            if workspace.busy.is_none() {
+                break;
+            }
+            workspace.poll_job(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(workspace.busy.is_none(), "推送任务应在超时前完成");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
+    /// 拉取因分叉失败时弹出合并或变基重试窗口并带上当前分支与上游
+    #[test]
+    fn pull_diverged_failure_opens_retry_prompt() {
+        let dir = test_repo("pull_diverged_prompt");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.with_extension("git");
+        std::fs::create_dir_all(&bare).unwrap();
+        repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        repo::git(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        repo::git(&dir, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        assert_eq!(session.upstream.as_deref(), Some("origin/main"));
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("fatal: Not possible to fast-forward, aborting.".to_string())).unwrap();
+        workspace.busy = Some(Job {
+            label: "拉取".to_string(),
+            rx,
+            select_head: false,
+            clear_message: false,
+            open_path: None,
+            retry_op: Some(RetryableOp::Pull { rebase: false }),
+        });
+        let ctx = egui::Context::default();
+        workspace.poll_job(&ctx);
+        let prompt = workspace.pull_diverged.take().expect("分叉失败应弹出重试窗口");
+        assert_eq!(prompt.branch, "main");
+        assert_eq!(prompt.upstream, "origin/main");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
     }

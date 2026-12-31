@@ -257,6 +257,22 @@ pub fn is_pull_upstream_error(stderr: &str) -> bool {
         || lower.contains("please specify which branch you want to merge with")
 }
 
+/// 判断拉取失败是否因为本地分支与上游分叉
+///
+/// # 参数
+/// - `stderr`：git 原始英文错误输出
+///
+/// # 返回值
+/// 命中快进失败或要求选择合并/变基的报错时为 true
+pub fn is_pull_diverged_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not possible to fast-forward")
+        || lower.contains("diverging branches can't be fast-forwarded")
+        || lower.contains("need to specify how to reconcile divergent branches")
+        || lower.contains("need to specify how to reconcile them")
+        || lower.contains("pulling without specifying how to reconcile divergent branches")
+}
+
 /// 从上游跟踪报错的示例命令中提取本地分支名
 ///
 /// # 参数
@@ -512,6 +528,22 @@ mod tests {
             Some("code.example.com")
         );
         assert_eq!(ssh_host_from_url("https://example.com/a/b.git"), None);
+    }
+
+    /// 验证拉取分叉报错识别覆盖快进失败与需选择合并变基两类提示
+    #[test]
+    fn pull_diverged_error_matches_expected_templates() {
+        assert!(is_pull_diverged_error("fatal: Not possible to fast-forward, aborting."));
+        assert!(is_pull_diverged_error(
+            "fatal: Diverging branches can't be fast-forwarded, you need to either:"
+        ));
+        assert!(is_pull_diverged_error(
+            "fatal: Need to specify how to reconcile divergent branches."
+        ));
+        assert!(!is_pull_diverged_error(
+            "fatal: There is no tracking information for the current branch."
+        ));
+        assert!(!is_pull_diverged_error("fatal: unable to access: timeout"));
     }
 
     /// 验证各恢复类别均有非空中文指导要点
