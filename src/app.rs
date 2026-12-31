@@ -24,6 +24,7 @@ use crate::graph_view::{self, fit_text, GraphAction, ResetKind};
 use crate::dock;
 use crate::file_tree::{FileTree, TreeRow};
 use crate::rebase::{self, RebaseAction, RebaseItem};
+use crate::recovery;
 use crate::repo::{self, CommitDetails, RepoSession, UNCOMMITTED};
 use crate::theme;
 use crate::title_bar;
@@ -59,8 +60,12 @@ enum Op {
     StashPop(String),
     StashDrop(String),
     Fetch,
+    /// 只获取指定远程的分支快照（git fetch <remote> --prune）
+    FetchRemote(String),
     /// 拉取当前分支，`rebase` 为真时使用 git pull --rebase
     Pull { rebase: bool },
+    /// 只拉取一次指定远程分支而不改上游配置（git pull <remote> <branch>）
+    PullFrom { remote: String, branch: String, rebase: bool },
     /// 推送当前分支，`force` 为真时使用 --force-with-lease 覆盖远程分支
     Push {
         branch: String,
@@ -88,6 +93,91 @@ enum Op {
     AmendCommitMessage(String),
 }
 
+/// 失败恢复横幅中可重试执行的原操作快照
+#[derive(Clone)]
+enum RetryableOp {
+    Fetch,
+    FetchRemote(String),
+    Pull { rebase: bool },
+    PullFrom { remote: String, branch: String, rebase: bool },
+    Push { branch: String, has_upstream: bool, remote: String, force: bool },
+    Commit { message: String, amend: bool },
+}
+
+impl RetryableOp {
+    /// 从后台任务操作提取可安全重试的子集
+    ///
+    /// # 参数
+    /// - `op`：即将执行的后台操作
+    ///
+    /// # 返回值
+    /// 支持重试的返回快照，其余操作返回 None
+    fn from_op(op: &Op) -> Option<Self> {
+        match op {
+            Op::Fetch => Some(Self::Fetch),
+            Op::FetchRemote(name) => Some(Self::FetchRemote(name.clone())),
+            Op::Pull { rebase } => Some(Self::Pull { rebase: *rebase }),
+            Op::PullFrom { remote, branch, rebase } => Some(Self::PullFrom {
+                remote: remote.clone(), branch: branch.clone(), rebase: *rebase,
+            }),
+            Op::Push { branch, has_upstream, remote, force } => Some(Self::Push {
+                branch: branch.clone(), has_upstream: *has_upstream,
+                remote: remote.clone(), force: *force,
+            }),
+            Op::Commit { message, amend } => Some(Self::Commit {
+                message: message.clone(), amend: *amend,
+            }),
+            _ => None,
+        }
+    }
+
+    /// 还原为后台任务可执行的 `Op`
+    ///
+    /// # 返回值
+    /// 与快照参数一致的 `Op`
+    fn to_op(&self) -> Op {
+        match self {
+            Self::Fetch => Op::Fetch,
+            Self::FetchRemote(name) => Op::FetchRemote(name.clone()),
+            Self::Pull { rebase } => Op::Pull { rebase: *rebase },
+            Self::PullFrom { remote, branch, rebase } => Op::PullFrom {
+                remote: remote.clone(), branch: branch.clone(), rebase: *rebase,
+            },
+            Self::Push { branch, has_upstream, remote, force } => Op::Push {
+                branch: branch.clone(), has_upstream: *has_upstream,
+                remote: remote.clone(), force: *force,
+            },
+            Self::Commit { message, amend } => Op::Commit {
+                message: message.clone(), amend: *amend,
+            },
+        }
+    }
+
+    /// 映射为恢复分类器使用的操作类别
+    ///
+    /// # 返回值
+    /// 用于识别错误场景的 `FailureOp`
+    fn failure_op(&self) -> recovery::FailureOp {
+        match self {
+            Self::Fetch | Self::FetchRemote(_) => recovery::FailureOp::Fetch,
+            Self::Pull { .. } | Self::PullFrom { .. } => recovery::FailureOp::Pull,
+            Self::Push { .. } => recovery::FailureOp::Push,
+            Self::Commit { .. } => recovery::FailureOp::Commit,
+        }
+    }
+
+    /// 取普通拉取任务的 rebase 模式，非普通拉取返回 None
+    ///
+    /// # 返回值
+    /// 普通拉取的 rebase 标志
+    fn pull_rebase(&self) -> Option<bool> {
+        match self {
+            Self::Pull { rebase } => Some(*rebase),
+            _ => None,
+        }
+    }
+}
+
 /// 取当前可执行文件路径，供 git 反向调用时作为编辑器命令
 ///
 /// # 返回值
@@ -109,61 +199,6 @@ fn execute_op(root: &Path, op: Op) -> Result<String, String> {
     execute_op_env(root, op, &[])
 }
 
-/// 根据 git 报错补充可操作的中文提示
-///
-/// # 参数
-/// - `stderr`：git 的错误输出
-///
-/// # 返回值
-/// 命中网络或认证错误时返回提示片段，否则返回空串
-fn git_error_hint(stderr: &str) -> &'static str {
-    let lower = stderr.to_ascii_lowercase();
-    const NETWORK: &[&str] = &[
-        "connection was reset",
-        "recv failure",
-        "send failure",
-        "failed to connect",
-        "connection timed out",
-        "operation timed out",
-        "could not resolve host",
-        "failed to receive handshake",
-        "empty reply from server",
-        "network is unreachable",
-        "connection refused",
-        "proxy connect",
-        "ssl_connect",
-        "ssl_error",
-        "gnutls",
-        "openssl",
-        "tls",
-    ];
-    if NETWORK.iter().any(|needle| lower.contains(needle)) {
-        return "。看起来是网络连不上远程主机：可打开「设置 → 身份、远程、分支跟踪与凭据…」在「Git 网络代理」填写本机代理（如 http://127.0.0.1:7890），或把该远程转为 SSH 后重试";
-    }
-    const AUTH: &[&str] = &[
-        "authentication failed",
-        "could not read username",
-        "permission denied",
-        "returned error: 401",
-        "returned error: 403",
-        "returned error: 407",
-        "support for password authentication was removed",
-        "terminal prompts disabled",
-    ];
-    if AUTH.iter().any(|needle| lower.contains(needle)) {
-        return "。认证失败：HTTPS 推送需用访问令牌（或 credential.helper），也可在「设置 → 身份、远程、分支跟踪与凭据…」选择 SSH 密钥并把远程转为 SSH";
-    }
-    if lower.contains("non-fast-forward")
-        || lower.contains("fetch first")
-        || (lower.contains("rejected") && lower.contains("fast-forward"))
-    {
-        return "。远程分支有本地没有的提交：若分叉来自本地改写提交（更改提交信息或交互式 rebase），再次点击推送可按提示强制推送覆盖远程；否则请先拉取合并";
-    }
-    if lower.contains("stale info") {
-        return "。远程分支在本地获取之后又有更新，强制推送被拒绝：请先获取或拉取远程更新后再决定是否覆盖";
-    }
-    ""
-}
 
 /// 统计本地 HEAD 相对上游分支的落后与领先提交数
 ///
@@ -345,6 +380,165 @@ fn ssh_envs(key: Option<&str>) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// 组装 git pull 命令参数，远程与分支为空时不追加位置参数
+///
+/// # 参数
+/// - `remote`：远程名，仅本次拉取时非空
+/// - `branch`：远程分支名，仅本次拉取时非空
+/// - `rebase`：是否追加 `--rebase`
+///
+/// # 返回值
+/// 传给 git 的参数序列
+fn pull_command_args<'a>(remote: &'a str, branch: &'a str, rebase: bool) -> Vec<&'a str> {
+    let mut args = vec!["pull"];
+    if rebase {
+        args.push("--rebase");
+    }
+    if !remote.is_empty() {
+        args.push(remote);
+    }
+    if !branch.is_empty() {
+        args.push(branch);
+    }
+    args
+}
+
+/// 远程分支检出请求的本地落点分类
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteCheckoutTarget {
+    AlreadyCurrent(String),
+    SwitchLocal(String),
+    CreateAndTrack { remote_branch: String, local: String },
+}
+
+/// 根据远程分支名和现有本地分支判断应切换还是新建本地跟踪分支
+///
+/// # 参数
+/// - `remote_branch`：完整远程分支名（如 `origin/feature/x`）
+/// - `remotes`：仓库配置的远程名列表
+/// - `local_branches`：现有本地分支名列表
+/// - `head`：当前检出的本地分支名
+///
+/// # 返回值
+/// 已在本分支、切换已有本地分支或新建本地跟踪分支之一
+fn remote_checkout_target(
+    remote_branch: &str,
+    remotes: &[String],
+    local_branches: &[String],
+    head: Option<&str>,
+) -> RemoteCheckoutTarget {
+    let local = repo::local_name_of_remote(remote_branch, remotes);
+    if local_branches.iter().any(|name| name == &local) {
+        if head == Some(local.as_str()) {
+            return RemoteCheckoutTarget::AlreadyCurrent(local);
+        }
+        return RemoteCheckoutTarget::SwitchLocal(local);
+    }
+    RemoteCheckoutTarget::CreateAndTrack {
+        remote_branch: remote_branch.to_string(),
+        local,
+    }
+}
+
+/// 读取上游跟踪配置，计算显式推送所用的远程名与 refspec
+///
+/// # 参数
+/// - `root`：仓库根目录
+/// - `branch`：要推送的本地分支名
+/// - `has_upstream`：当前分支是否已绑定上游
+/// - `fallback_remote`：上游配置缺失时使用的候选远程名
+///
+/// # 返回值
+/// 成功返回（远程名, refspec, 是否追加 `-u`），无法确定远程时返回错误
+fn push_target_spec(
+    root: &Path,
+    branch: &str,
+    has_upstream: bool,
+    fallback_remote: &str,
+) -> Result<(String, String, bool), String> {
+    if !has_upstream {
+        if fallback_remote.is_empty() {
+            return Err("这个仓库没有配置远程（remote），无法推送".to_string());
+        }
+        return Ok((
+            fallback_remote.to_string(),
+            format!("{branch}:refs/heads/{branch}"),
+            true,
+        ));
+    }
+    let up_remote = creds::get_identity(root, &format!("branch.{branch}.remote"));
+    let effective_remote = if !up_remote.is_empty() && up_remote != "." {
+        up_remote
+    } else if !fallback_remote.is_empty() {
+        fallback_remote.to_string()
+    } else {
+        return Err("无法确定上游分支所属的远程仓库，请先在仓库设置的分支跟踪中检查上游配置".to_string());
+    };
+    let merge_ref = creds::get_identity(root, &format!("branch.{branch}.merge"));
+    let target_ref = if merge_ref.starts_with("refs/heads/") {
+        merge_ref
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    Ok((
+        effective_remote,
+        format!("{branch}:{target_ref}"),
+        false,
+    ))
+}
+
+/// 组装只推单个目标分支的 `git push` 参数
+///
+/// # 参数
+/// - `remote`：远程名
+/// - `refspec`：显式的 `本地源:远程目标` 引用映射
+/// - `set_upstream`：是否追加 `-u` 绑定上游
+/// - `force`：是否追加 `--force-with-lease`
+///
+/// # 返回值
+/// 传给 git 的参数序列
+fn explicit_push_args(remote: &str, refspec: &str, set_upstream: bool, force: bool) -> Vec<String> {
+    let mut args = vec!["push".to_string()];
+    if force {
+        args.push("--force-with-lease".to_string());
+    }
+    if set_upstream {
+        args.push("-u".to_string());
+    }
+    args.push(remote.to_string());
+    args.push(refspec.to_string());
+    args
+}
+
+/// 检查指定远程分支与当前 HEAD 是否因无共同祖先而需要拦截拉取合并
+///
+/// # 参数
+/// - `root`：仓库根目录
+/// - `remote`：远程名
+/// - `branch`：远程分支名（不含远程前缀）
+///
+/// # 返回值
+/// 需要拦截时返回给用户看的中文原因，允许拉取或本地尚无跟踪引用时返回 None
+fn pull_from_unrelated_block(root: &Path, remote: &str, branch: &str) -> Option<String> {
+    if remote.is_empty() || branch.is_empty() {
+        return None;
+    }
+    let ref_name = format!("refs/remotes/{remote}/{branch}");
+    let Ok(sha) = repo::git(root, &["rev-parse", "--verify", "--quiet", ref_name.as_str()]) else {
+        return None;
+    };
+    let sha = sha.trim();
+    if sha.is_empty() {
+        return None;
+    }
+    if repo::git(root, &["merge-base", "HEAD", sha]).is_ok() {
+        return None;
+    }
+    Some(format!(
+        "远程分支 {remote}/{branch} 与当前分支没有共同祖先历史，已取消拉取合并以保护当前分支；如需查看其内容，请先「检出为本地分支」"
+    ))
+}
+
 /// 在指定环境变量下执行写入或网络操作并返回结果消息
 ///
 /// # 参数
@@ -421,8 +615,7 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             Ok(format!("已把分支 {old} 重命名为 {new}"))
         }
         Op::DeleteRemoteBranch { remote, branch } => {
-            git(root, &["push", remote.as_str(), "--delete", branch.as_str()])
-                .map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
+            git(root, &["push", remote.as_str(), "--delete", branch.as_str()])?;
             Ok(format!("已删除远程分支 {remote}/{branch}"))
         }
         Op::Merge { target, no_ff, squash } => {
@@ -488,55 +681,55 @@ fn execute_op_env(root: &Path, op: Op, envs: &[(&str, &str)]) -> Result<String, 
             Ok(format!("已删除暂存 {selector}"))
         }
         Op::Fetch => {
-            git(root, &["fetch", "--all", "--prune"])
-                .map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
-            Ok("已获取远程更新".to_string())
+            git(root, &["fetch", "--all", "--prune"])?;
+            Ok("已获取全部远程分支更新".to_string())
+        }
+        Op::FetchRemote(ref fetch_remote) => {
+            git(root, &["fetch", fetch_remote.as_str(), "--prune"])?;
+            Ok(format!("已获取远程 {fetch_remote} 的分支更新"))
         }
         Op::Pull { rebase } => {
-            let mut args = vec!["pull"];
-            if rebase {
-                args.push("--rebase");
-            }
-            git(root, &args).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
+            let args = pull_command_args("", "", rebase);
+            git(root, &args)?;
             Ok(if rebase {
                 "拉取并变基完成".to_string()
             } else {
                 "拉取完成".to_string()
             })
         }
+        Op::PullFrom {
+            ref remote,
+            ref branch,
+            rebase,
+        } => {
+            if let Some(reason) = pull_from_unrelated_block(root, remote, branch) {
+                return Err(reason);
+            }
+            let args = pull_command_args(remote, branch, rebase);
+            git(root, &args)?;
+            Ok(format!("已拉取 {remote}/{branch}"))
+        }
         Op::Push {
-            branch,
+            ref branch,
             has_upstream,
-            remote,
+            ref remote,
             force,
         } => {
+            let (push_remote, refspec, set_upstream) =
+                push_target_spec(root, branch, has_upstream, remote)?;
+            let args = explicit_push_args(&push_remote, &refspec, set_upstream, force);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             if has_upstream {
-                let mut args = vec!["push"];
-                if force {
-                    args.push("--force-with-lease");
-                }
-                git(root, &args).map_err(|e| format!("{e}{}", git_error_hint(&e)))?;
-            } else if remote.is_empty() {
-                return Err("这个仓库没有配置远程（remote），无法推送".to_string());
+                git(root, &arg_refs)?;
             } else {
-                let mut args = vec!["push"];
-                if force {
-                    args.push("--force-with-lease");
-                }
-                args.push("-u");
-                args.push(remote.as_str());
-                args.push(branch.as_str());
-                git(root, &args).map_err(|e| {
-                    format!(
-                        "已尝试推送并设置 {remote}/{branch}：{e}{}",
-                        git_error_hint(&e)
-                    )
+                git(root, &arg_refs).map_err(|e| {
+                    format!("已尝试推送并设置 {push_remote}/{branch}（refspec {refspec}）\n{e}")
                 })?;
             }
             Ok(if force {
-                "已强制推送，远程分支已更新为本地历史".to_string()
+                format!("已强制推送，目标分支 {branch} 的远程分支已更新为本地历史")
             } else {
-                "推送完成".to_string()
+                format!("推送完成（分支 {branch}）")
             })
         }
         Op::Rebase(base) => {
@@ -738,11 +931,38 @@ struct Job {
     clear_message: bool,
     /// 克隆完成后要打开的仓库目录
     open_path: Option<PathBuf>,
+    /// 后台任务对应的可重试操作快照，不支持重试时为 None
+    retry_op: Option<RetryableOp>,
+}
+
+/// 仓库设置弹窗顶部展示的失败恢复指导与重试信息
+struct CredRecovery {
+    kind: recovery::SettingsRecoveryKind,
+    tips: Vec<String>,
+    retry: RetryableOp,
+    retry_label: String,
+}
+
+/// 恢复类别对应的仓库设置左侧页签
+///
+/// # 参数
+/// - `kind`：失败恢复类别
+///
+/// # 返回值
+/// 应直接打开的 `CredSection` 页签
+fn cred_section_for_recovery(kind: recovery::SettingsRecoveryKind) -> CredSection {
+    match kind {
+        recovery::SettingsRecoveryKind::Identity => CredSection::Identity,
+        recovery::SettingsRecoveryKind::Proxy => CredSection::Proxy,
+        recovery::SettingsRecoveryKind::HttpsAuth => CredSection::Https,
+        recovery::SettingsRecoveryKind::SshAuth => CredSection::Ssh,
+    }
 }
 
 /// 后台打开仓库任务的接收端与目标信息
 struct OpeningRepo {
     label: String,
+    open_path: PathBuf,
     target_key: PathBuf,
     announce: bool,
     rx: Receiver<Result<OpenedRepo, String>>,
@@ -872,7 +1092,13 @@ enum BarAction {
     InitDialog,
     Refresh,
     Checkout(String),
+    /// 检出指定远程分支为本地分支，本地已有同名分支时直接切换
+    CheckoutRemoteOrSwitch(String),
     Fetch,
+    /// 只获取指定远程的分支更新
+    FetchRemote(String),
+    /// 打开从指定远程分支拉取到当前分支的选择窗口
+    PullFromBranchPrompt,
     Pull,
     PullRebase,
     Push,
@@ -889,6 +1115,8 @@ enum BarAction {
     NewTagAtHead,
     /// 打开关于弹窗
     OpenCredentials,
+    /// 打开集中式分支管理窗口
+    OpenBranchManager,
     ShowAbout,
     /// 退出整个程序
     Quit,
@@ -898,6 +1126,13 @@ enum SideAction {
     Select(String),
     CheckoutBranch(String),
     CheckoutRemote(String),
+    /// 在预填窗口中确认把指定远程分支拉取到当前分支
+    PullRemoteIntoCurrent(String),
+    PullUpstream,
+    PushCurrent,
+    UpstreamSettings,
+    CompareRemoteWithCurrent(String),
+    OpenBranchManager,
     DeleteBranch(String),
     DeleteTag(String),
     DeleteRemoteBranch(String),
@@ -1051,7 +1286,7 @@ struct ConflictUi {
 }
 
 /// 仓库设置弹窗左侧导航的页面
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CredSection {
     Identity,
     Remotes,
@@ -1128,6 +1363,99 @@ struct RemotePrompt {
     url: String,
     branch: String,
     error: String,
+}
+
+/// 无上游且存在多个远程时，推送前确认远程与目标分支的弹窗状态
+struct PushTargetPrompt {
+    /// 待推送的本地分支
+    branch: String,
+    /// 仓库已配置的全部远程
+    remotes: Vec<String>,
+    /// 用户选择的远程
+    selected_remote: String,
+    /// 远程上的目标分支名
+    target_branch: String,
+    error: String,
+}
+
+/// 拉取因本地与上游分叉失败时的重试弹窗状态
+struct PullDivergedPrompt {
+    /// 当前本地分支
+    branch: String,
+    /// 当前上游跟踪分支，未设置时为空串
+    upstream: String,
+}
+
+/// 无上游拉取失败后的拉取方式
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpstreamPullMode {
+    /// 先保存上游跟踪配置，再按上游拉取
+    BindAndPull,
+    /// 只手动指定远程分支拉取一次，不写上游配置
+    OnceOnly,
+}
+
+/// 拉取缺少上游跟踪分支时弹出的处理窗口状态
+struct UpstreamPullPrompt {
+    branch: String,
+    remotes: Vec<String>,
+    selected_remote: String,
+    remote_branch: String,
+    remote_branches: Vec<String>,
+    /// 各远程 HEAD 对应的默认远程分支短名
+    remote_heads: Vec<(String, String)>,
+    mode: UpstreamPullMode,
+    rebase: bool,
+    error: String,
+}
+
+/// 从指定远程分支拉取到当前分支的选择窗口状态
+struct PullFromPrompt {
+    /// 当前本地分支名，拉取结果只会进入该分支
+    branch: String,
+    remotes: Vec<String>,
+    selected_remote: String,
+    remote_branch: String,
+    remote_branches: Vec<String>,
+    rebase: bool,
+    /// 上次完成无共同祖先检查的目标，避免每帧重复调用 git
+    checked_target: (String, String),
+    unrelated_reason: Option<String>,
+}
+
+/// 拉取指定远程分支窗口中的动作
+enum PullFromAction {
+    Run,
+    FetchOnly,
+    AddRemote,
+}
+
+/// 分支管理窗口的缓存状态
+struct BranchMgrState {
+    /// 本地分支及其上游配置快照，仓库重载后刷新
+    tracks: Vec<creds::BranchTrack>,
+    /// 远程分支筛选的远程名，空字符串表示全部远程
+    filter_remote: String,
+}
+
+/// 分支管理窗口内用户触发的动作
+enum BranchMgrAction {
+    FetchAll,
+    SwitchLocal(String),
+    CheckoutRemoteOrSwitch(String),
+    PullUpstream,
+    /// 转交给侧栏动作处理的按钮（会关闭分支管理窗口避免弹窗叠放）
+    ViaSide(SideAction),
+    PullFrom { remote: String, branch: String },
+}
+
+/// 无上游拉取处理窗口中触发的动作
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpstreamPromptAction {
+    RunPull,
+    SaveBindingOnly,
+    PushAndBind,
+    AddRemote,
 }
 
 /// 凭据弹窗的延迟动作，在弹窗关闭后统一应用
@@ -1323,6 +1651,12 @@ struct Config {
     /// 是否显示 Git 命令历史面板
     #[serde(default)]
     show_cmd_log: bool,
+    /// 上次退出或操作结束时打开的仓库根路径列表
+    #[serde(default)]
+    open_repos: Vec<String>,
+    /// 当前激活的仓库标签根路径
+    #[serde(default)]
+    active_repo: Option<String>,
 }
 
 /// serde 默认值辅助函数
@@ -1362,6 +1696,68 @@ fn config_path() -> Option<PathBuf> {
         }
         None
     }
+}
+
+/// 从配置文件读取已保存的配置
+///
+/// # 返回值
+/// 读取并解析成功时返回配置，文件不存在或格式损坏时为 None
+fn read_config() -> Option<Config> {
+    config_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| serde_json::from_str::<Config>(&text).ok())
+}
+
+/// 把配置写入配置文件，必要时先创建父目录
+///
+/// # 参数
+/// - `config`：待写入的配置
+fn write_config(config: &Config) {
+    let Some(path) = config_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(config) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// 从命令行参数中提取显式传入的仓库路径，忽略 --cmd 等选项及其取值
+///
+/// # 参数
+/// - `args`：不含程序名的命令行参数列表
+///
+/// # 返回值
+/// 首个非选项的路径参数，未传入时为 None
+fn cli_repo_arg(args: &[String]) -> Option<PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--cmd" {
+            iter.next();
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        if !arg.trim().is_empty() {
+            return Some(PathBuf::from(arg));
+        }
+    }
+    None
+}
+
+/// 取工作区当前对应的仓库路径，已打开会话用根目录，加载中用请求路径
+///
+/// # 参数
+/// - `ws`：工作区
+///
+/// # 返回值
+/// 仓库路径，纯空白欢迎工作区为 None
+fn workspace_tab_root(ws: &Workspace) -> Option<PathBuf> {
+    ws.session
+        .as_ref()
+        .map(|s| s.root.clone())
+        .or_else(|| ws.opening.as_ref().map(|o| o.open_path.clone()))
 }
 
 /* ============================================================================================
@@ -1413,6 +1809,8 @@ struct Workspace {
     cmd_log_only_failed: bool,
     /// 命令历史是否显示 diff、status 等只读查询命令，默认只显示仓库操作
     cmd_log_show_queries: bool,
+    /// 命令历史详情输出区是否优先显示中文说明
+    cmd_log_show_zh: bool,
     /// 命令历史当前选中的记录编号
     cmd_log_selected: Option<u64>,
     /// 工作区文件树模型与展开筛选状态
@@ -1434,7 +1832,13 @@ struct Workspace {
     /// 各仓库独立的 SSH 密钥选择表，键为规范化仓库根路径
     repo_ssh_keys: std::collections::HashMap<String, String>,
     cred_ui: Option<CredUi>,
+    cred_recovery: Option<CredRecovery>,
     remote_prompt: Option<RemotePrompt>,
+    push_target: Option<PushTargetPrompt>,
+    pull_diverged: Option<PullDivergedPrompt>,
+    upstream_pull: Option<UpstreamPullPrompt>,
+    pull_from: Option<PullFromPrompt>,
+    branch_mgr: Option<BranchMgrState>,
     reload_counter: u64,
     commit_message: String,
     amend: bool,
@@ -1659,6 +2063,7 @@ impl Workspace {
             cmd_log_filter: String::new(),
             cmd_log_only_failed: false,
             cmd_log_show_queries: false,
+            cmd_log_show_zh: true,
             cmd_log_selected: None,
             file_tree: FileTree::default(),
             file_selected: None,
@@ -1670,7 +2075,13 @@ impl Workspace {
             ssh_key,
             repo_ssh_keys: std::collections::HashMap::new(),
             cred_ui: None,
+            cred_recovery: None,
             remote_prompt: None,
+            push_target: None,
+            pull_diverged: None,
+            upstream_pull: None,
+            pull_from: None,
+            branch_mgr: None,
             reload_counter: 0,
             commit_message: String::new(),
             amend: false,
@@ -1698,7 +2109,10 @@ impl Workspace {
     /// # 参数
     /// - `text`：提示文本
     /// - `error`：是否作为错误提示
-    fn set_toast(&mut self, text: String, error: bool) {
+    fn set_toast(&mut self, mut text: String, error: bool) {
+        if error {
+            text = crate::git_msg::summarize_error(&text);
+        }
         self.toast = Some(Toast {
             text,
             error,
@@ -1706,13 +2120,10 @@ impl Workspace {
         });
     }
 
-    /// 把最近仓库与界面偏好写入配置文件
+    /// 把最近仓库与界面偏好写入配置文件，保留磁盘上的打开标签列表
     fn save_config(&self) {
-        let Some(path) = config_path() else { return };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let config = Config {
+        let existing = read_config();
+        write_config(&Config {
             recent: self.recent.clone(),
             show_details: self.show_details,
             show_files: self.show_files,
@@ -1722,10 +2133,9 @@ impl Workspace {
             dock_layout: self.dock_layout.clone(),
             light_theme: self.light_theme,
             show_cmd_log: self.show_cmd_log,
-        };
-        if let Ok(text) = serde_json::to_string_pretty(&config) {
-            let _ = std::fs::write(path, text);
-        }
+            open_repos: existing.as_ref().map(|c| c.open_repos.clone()).unwrap_or_default(),
+            active_repo: existing.and_then(|c| c.active_repo),
+        });
     }
 
     /// 按当前仓库根路径载入该仓库单独保存的 SSH 私钥设置
@@ -1827,6 +2237,7 @@ impl Workspace {
             .unwrap_or_else(|| path.display().to_string());
         let (tx, rx) = channel::<Result<OpenedRepo, String>>();
         let repaint_ctx = ctx.clone();
+        let path_for_task = path.clone();
         std::thread::spawn(move || {
             let result = load_repo_for_open(path, known_dirs, announce);
             let _ = tx.send(result);
@@ -1834,6 +2245,7 @@ impl Workspace {
         });
         self.opening = Some(OpeningRepo {
             label,
+            open_path: path_for_task,
             target_key,
             announce,
             rx,
@@ -2144,6 +2556,15 @@ impl Workspace {
         }
         self.refresh_details();
         self.refresh_file_tree();
+        self.refresh_branch_mgr_tracks();
+    }
+
+    /// 分支管理窗口打开时刷新其本地分支上游快照
+    fn refresh_branch_mgr_tracks(&mut self) {
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        if let Some(state) = &mut self.branch_mgr {
+            state.tracks = creds::list_branch_tracking(&root);
+        }
     }
 
     /// 从 git 索引与未跟踪列表重新加载文件树路径，自动忽略 .gitignore 排除的目录
@@ -2251,10 +2672,13 @@ impl Workspace {
         let network_op = matches!(
             &op,
             Op::Fetch
+                | Op::FetchRemote(_)
                 | Op::Pull { .. }
+                | Op::PullFrom { .. }
                 | Op::Push { .. }
                 | Op::DeleteRemoteBranch { .. }
         );
+        let retry_op = RetryableOp::from_op(&op);
         let op_env = if network_op {
             self.network_envs(&root)
         } else {
@@ -2275,6 +2699,7 @@ impl Workspace {
             select_head,
             clear_message,
             open_path: None,
+            retry_op,
         });
     }
 
@@ -2287,8 +2712,8 @@ impl Workspace {
     /// 环境变量键值列表
     fn network_envs(&self, root: &Path) -> Vec<(String, String)> {
         let mut env = ssh_envs(self.ssh_key.as_deref());
-        // git 未配置代理且环境变量没有代理时回退到 Windows 系统代理
-        // 桌面启动不会继承终端里的代理环境变量
+        // git 配置了 http.proxy/https.proxy 时交给 git 处理；
+        // 未配置时优先注入 Windows 系统代理，避免从终端启动继承到临时环境变量代理而失败
         let git_proxy = {
             let http = creds::get_identity(root, "http.proxy");
             if http.is_empty() {
@@ -2297,22 +2722,12 @@ impl Workspace {
                 http
             }
         };
-        const PROXY_KEYS: [&str; 6] = [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ];
-        let env_proxy = PROXY_KEYS
-            .iter()
-            .any(|key| std::env::var_os(key).is_some());
-        if git_proxy.is_empty() && !env_proxy {
-            if let Some(proxy) = creds::windows_system_proxy() {
-                for key in PROXY_KEYS {
-                    env.push((key.to_string(), proxy.clone()));
-                }
+        const PROXY_KEYS: [&str; 6] = PROXY_ENV_KEYS;
+        if let Some(proxy) =
+            recovery::network_proxy_env_override(&git_proxy, creds::windows_system_proxy().as_deref())
+        {
+            for key in PROXY_KEYS {
+                env.push((key.to_string(), proxy.clone()));
             }
         }
         env
@@ -2350,7 +2765,86 @@ impl Workspace {
             select_head: false,
             clear_message: false,
             open_path: Some(dir),
+            retry_op: None,
         });
+    }
+
+    /// 处理后台任务失败：刷新仓库后按场景打开上游弹窗或设置恢复页
+    ///
+    /// # 参数
+    /// - `label`：失败任务的中文标签
+    /// - `err`：git 原始英文错误文本
+    /// - `retry_op`：失败任务的原始操作快照，不可重试时为 None
+    fn handle_job_failure(&mut self, label: &str, err: &str, retry_op: Option<RetryableOp>) {
+        // 仍然重新加载：冲突中的合并或 cherry-pick 会留下半完成状态
+        self.reload_repo();
+        self.sync_conflict_editor_after_reload();
+        let pull_rebase = retry_op.as_ref().and_then(RetryableOp::pull_rebase);
+        let branch = self
+            .session
+            .as_ref()
+            .and_then(|s| s.branch_head.clone())
+            .or_else(|| recovery::tracking_branch_from_error(err));
+        if let Some((name, rebase)) = pull_rebase
+            .filter(|_| recovery::is_pull_upstream_error(err))
+            .and_then(|rebase| branch.map(|name| (name, rebase)))
+        {
+            self.set_toast(format!("{label}失败：当前分支「{name}」未设置上游跟踪分支"), true);
+            self.open_upstream_pull_prompt(name, rebase);
+            return;
+        }
+        if pull_rebase.is_some() && recovery::is_pull_diverged_error(err) {
+            let Some(branch) = self.session.as_ref().and_then(|s| s.branch_head.clone()) else {
+                self.set_toast(format!("{label}失败：{err}"), true);
+                return;
+            };
+            let upstream = self
+                .session
+                .as_ref()
+                .and_then(|s| s.upstream.clone())
+                .unwrap_or_default();
+            self.set_toast(format!("{label}失败：本地分支与上游已分叉"), true);
+            self.open_pull_diverged_prompt(branch, upstream);
+            return;
+        }
+        if let Some(retry) = retry_op {
+            let remote_url = self.remote_url_for_recovery(&retry);
+            if let Some(kind) = recovery::classify_settings_recovery(retry.failure_op(), err, &remote_url) {
+                self.set_toast(format!("{label}失败：{err}"), true);
+                let host = recovery::ssh_host_from_url(&remote_url);
+                self.open_credentials_recovery(kind, recovery::settings_recovery_tips(kind), host, retry, label.to_string());
+                return;
+            }
+        }
+        self.set_toast(format!("{label}失败：{err}"), true);
+    }
+
+    /// 取恢复操作关联的远程地址，用于区分 HTTPS 与 SSH
+    ///
+    /// # 参数
+    /// - `retry`：待重试的操作快照
+    ///
+    /// # 返回值
+    /// 匹配远程的 URL，无远程时为空串
+    fn remote_url_for_recovery(&self, retry: &RetryableOp) -> String {
+        let Some(session) = self.session.as_ref() else { return String::new() };
+        let remotes = creds::list_remotes(&session.root);
+        let preferred = match retry {
+            RetryableOp::Push { remote, .. } if !remote.is_empty() => remote.as_str(),
+            _ => session
+                .upstream
+                .as_deref()
+                .and_then(|up| up.split_once('/'))
+                .map(|(name, _)| name)
+                .unwrap_or(""),
+        };
+        remotes
+            .iter()
+            .find(|(name, _)| name == preferred)
+            .or_else(|| remotes.iter().find(|(name, _)| name == "origin"))
+            .or_else(|| remotes.first())
+            .map(|(_, url)| url.clone())
+            .unwrap_or_default()
     }
 
     /// 把选中提交切到当前 HEAD 并滚动到该行
@@ -2376,6 +2870,7 @@ impl Workspace {
                 let select_head = job.select_head;
                 let clear_message = job.clear_message;
                 let open_path = job.open_path.clone();
+                let retry_op = job.retry_op.clone();
                 self.busy = None;
                 match result {
                     Ok(message) => {
@@ -2395,13 +2890,7 @@ impl Workspace {
                             }
                         }
                     }
-                    Err(err) => {
-                        self.set_toast(format!("{label}失败：{err}"), true);
-                        // 仍然重新加载：冲突中的合并或 cherry-pick 会留下半完成状态
-                        // 用户需要在工作区列表中看到它
-                        self.reload_repo();
-                        self.sync_conflict_editor_after_reload();
-                    }
+                    Err(err) => self.handle_job_failure(&label, &err, retry_op),
                 }
                 ctx.request_repaint();
             }
@@ -2622,7 +3111,15 @@ impl Workspace {
             BarAction::Checkout(name) => {
                 self.start_op(Op::CheckoutBranch(name), "检出分支", ctx)
             }
-            BarAction::Fetch => self.start_op(Op::Fetch, "获取远程更新", ctx),
+            BarAction::CheckoutRemoteOrSwitch(name) => {
+                self.checkout_remote_or_switch(&name, ctx);
+            }
+            BarAction::Fetch => self.start_op(Op::Fetch, "获取全部远程分支", ctx),
+            BarAction::FetchRemote(name) => {
+                self.start_op(Op::FetchRemote(name.clone()), &format!("获取远程 {name}"), ctx);
+            }
+            BarAction::PullFromBranchPrompt => self.open_pull_from_prompt(None, false),
+            BarAction::OpenBranchManager => self.open_branch_manager(),
             BarAction::Pull => self.start_op(Op::Pull { rebase: false }, "拉取", ctx),
             BarAction::PullRebase => {
                 self.start_op(Op::Pull { rebase: true }, "拉取（rebase）", ctx)
@@ -2643,6 +3140,11 @@ impl Workspace {
                 if !has_upstream && remote.is_empty() {
                     // 未配置远程：先弹出新建远程提示而不是直接推送失败
                     self.open_remote_prompt(branch);
+                    return;
+                }
+                if !has_upstream && session.remotes.len() > 1 {
+                    // 多个远程时让用户确认推送目标，避免静默推到列表第一个远程
+                    self.open_push_target_prompt(branch);
                     return;
                 }
                 if let Some(upstream) = upstream {
@@ -2793,6 +3295,25 @@ impl Workspace {
                     ctx,
                 );
             }
+            SideAction::PullRemoteIntoCurrent(full_name) => {
+                let remotes = self.session.as_ref().map(|s| s.remotes.clone()).unwrap_or_default();
+                let (remote, branch) = split_remote_branch(&full_name, &remotes);
+                self.open_pull_from_prompt(Some((remote.as_str(), branch.as_str())), false);
+            }
+            SideAction::PullUpstream => self.start_op(Op::Pull { rebase: false }, "拉取", ctx),
+            SideAction::PushCurrent => self.apply_bar_action(BarAction::Push, ctx),
+            SideAction::UpstreamSettings => {
+                self.open_credentials();
+                if let Some(state) = &mut self.cred_ui {
+                    state.section = CredSection::Branches;
+                }
+            }
+            SideAction::OpenBranchManager => self.open_branch_manager(),
+            SideAction::CompareRemoteWithCurrent(remote_hash) => {
+                if let Some(head) = self.session.as_ref().and_then(|s| s.head_commit.clone()) {
+                    self.start_compare(remote_hash, head);
+                }
+            }
             SideAction::DeleteBranch(name) => {
                 self.modal = Some(Modal::Confirm {
                     title: "删除分支".to_string(),
@@ -2926,6 +3447,26 @@ impl Workspace {
             },
             label: "合并".to_string(),
         });
+    }
+
+    /// 检出远程分支为本地分支并切换，本地已有同名分支时直接切换过去
+    ///
+    /// # 参数
+    /// - `remote_branch`：完整的远程跟踪分支名（如 `origin/main`）
+    /// - `ctx`：egui 上下文
+    fn checkout_remote_or_switch(&mut self, remote_branch: &str, ctx: &egui::Context) {
+        let Some(session) = &self.session else { return };
+        match remote_checkout_target(remote_branch, &session.remotes, &session.branches, session.branch_head.as_deref()) {
+            RemoteCheckoutTarget::AlreadyCurrent(local) => {
+                self.set_toast(format!("当前已在本地分支 {local}"), false);
+            }
+            RemoteCheckoutTarget::SwitchLocal(local) => {
+                self.start_op(Op::CheckoutBranch(local), "切换分支", ctx);
+            }
+            RemoteCheckoutTarget::CreateAndTrack { remote_branch, local } => {
+                self.start_op(Op::CheckoutRemote { remote_branch, local }, "检出远程分支", ctx);
+            }
+        }
     }
 
     /// 应用提交图区的上下文动作
@@ -3424,11 +3965,7 @@ impl Workspace {
                                 .size(11.5)
                                 .color(theme::fg_primary()),
                         );
-                        if ui
-                            .small_button("解决冲突…")
-                            .on_hover_text("打开交互式冲突解决编辑器")
-                            .clicked()
-                        {
+                        if ui.button("解决冲突…").clicked() {
                             open_editor = true;
                         }
                     } else {
@@ -3993,41 +4530,44 @@ impl Workspace {
                     .size(12.0)
                     .color(theme::fg_secondary()),
                 );
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label("远程名称");
-                    ui.add(
+                    ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut prompt.name)
                             .hint_text("origin")
                             .desired_width(110.0),
-                    );
+                    ));
                     ui.label("远程地址");
-                    ui.add(
+                    let url_w = (ui.available_width() - 4.0).max(180.0);
+                    ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut prompt.url)
                             .hint_text("https://github.com/owner/repo.git 或 git@github.com:owner/repo.git")
-                            .desired_width(390.0),
-                    );
+                            .desired_width(url_w),
+                    ));
                 });
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 if !prompt.error.is_empty() {
                     ui.label(RichText::new(&prompt.error).size(12.0).color(theme::red()));
                 }
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
                     let ready = !prompt.url.trim().is_empty();
                     if ui
-                        .add_enabled(ready, egui::Button::new("保存并推送"))
+                        .add_enabled(ready, primary_dialog_button("保存并推送"))
                         .clicked()
                     {
                         chosen = Some(true);
                     }
                     if ui
-                        .add_enabled(ready, egui::Button::new("仅保存远程"))
+                        .add_enabled(ready, egui::Button::new("仅保存远程").min_size(Vec2::new(72.0, 30.0)))
                         .clicked()
                     {
                         chosen = Some(false);
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.add(secondary_dialog_button("取消")).clicked() {
                         close = true;
                     }
                 });
@@ -4087,10 +4627,595 @@ impl Workspace {
         }
     }
 
+    /* ---------- 多远程推送目标确认 ---------- */
+
+    /// 打开无上游多远程时的推送目标确认弹窗
+    ///
+    /// # 参数
+    /// - `branch`：待推送的本地分支
+    fn open_push_target_prompt(&mut self, branch: String) {
+        let Some(session) = &self.session else { return };
+        let remotes: Vec<String> = session.remotes.clone();
+        if remotes.is_empty() {
+            return;
+        }
+        let selected_remote = recovery::default_remote_name(&remotes);
+        let target_branch = branch.clone();
+        self.push_target = Some(PushTargetPrompt {
+            branch,
+            remotes,
+            selected_remote,
+            target_branch,
+            error: String::new(),
+        });
+    }
+
+    /// 绘制推送目标确认弹窗，确认后绑定上游并推送
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_push_target_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.push_target.take() else { return };
+        if self.session.is_none() {
+            return;
+        }
+        let mut confirm = false;
+        let mut cancel = false;
+        let resp = egui::Modal::new(Id::new("ggs_push_target")).show(ctx, |ui| {
+            ui.set_min_width(480.0);
+            ui.set_max_width(560.0);
+            draw_push_target_body(ui, &mut prompt, &mut confirm, &mut cancel);
+        });
+        if cancel || resp.should_close() {
+            return;
+        }
+        if confirm {
+            self.apply_push_target_prompt(prompt, ctx);
+        } else {
+            self.push_target = Some(prompt);
+        }
+    }
+
+    /// 校验推送目标后写入上游绑定并开始推送
+    ///
+    /// # 参数
+    /// - `prompt`：弹窗当前选择
+    /// - `ctx`：egui 上下文
+    fn apply_push_target_prompt(&mut self, mut prompt: PushTargetPrompt, ctx: &egui::Context) {
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        let target = prompt.target_branch.trim().to_string();
+        if let Err(error) = creds::set_branch_upstream(
+            &root,
+            &prompt.branch,
+            &prompt.selected_remote,
+            &target,
+        ) {
+            prompt.error = error;
+            self.push_target = Some(prompt);
+            return;
+        }
+        let label = format!(
+            "推送 {} → {}/{}",
+            prompt.branch, prompt.selected_remote, target
+        );
+        self.start_op(
+            Op::Push {
+                branch: prompt.branch,
+                has_upstream: true,
+                remote: prompt.selected_remote,
+                force: false,
+            },
+            &label,
+            ctx,
+        );
+    }
+
+    /* ---------- 拉取分叉失败重试 ---------- */
+
+    /// 打开拉取分叉失败后的重试弹窗
+    ///
+    /// # 参数
+    /// - `branch`：当前本地分支
+    /// - `upstream`：当前上游跟踪分支，未知时为空串
+    fn open_pull_diverged_prompt(&mut self, branch: String, upstream: String) {
+        self.upstream_pull = None;
+        self.pull_from = None;
+        self.push_target = None;
+        self.pull_diverged = Some(PullDivergedPrompt { branch, upstream });
+    }
+
+    /// 绘制拉取分叉重试弹窗，按用户选择以合并或变基重新拉取
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_pull_diverged_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.pull_diverged.take() else { return };
+        let mut retry: Option<bool> = None;
+        let mut cancel = false;
+        let resp = egui::Modal::new(Id::new("ggs_pull_diverged")).show(ctx, |ui| {
+            ui.set_min_width(440.0);
+            ui.set_max_width(520.0);
+            ui.label(
+                RichText::new("拉取失败：本地分支与上游已分叉")
+                    .size(15.5)
+                    .strong()
+                    .color(theme::fg_bright()),
+            );
+            ui.add_space(6.0);
+            let target = if prompt.upstream.is_empty() {
+                "上游分支".to_string()
+            } else {
+                prompt.upstream.clone()
+            };
+            ui.label(
+                RichText::new(format!(
+                    "当前分支「{}」与 {target} 各自都有新提交，无法直接快进。请选择一种方式把上游更新合入当前分支：",
+                    prompt.branch
+                ))
+                .size(12.5)
+                .color(theme::fg_secondary()),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("合并：保留两边提交并生成合并提交，最稳妥；变基：把本地提交接到上游之后，历史保持直线")
+                    .size(11.5)
+                    .color(theme::fg_muted()),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if ui.add(secondary_dialog_button("取消")).clicked() {
+                    cancel = true;
+                    ui.close();
+                }
+                if ui.add(secondary_dialog_button("用变基重试（rebase）")).clicked() {
+                    retry = Some(true);
+                    ui.close();
+                }
+                if ui.add(primary_dialog_button("用合并重试（merge）")).clicked() {
+                    retry = Some(false);
+                    ui.close();
+                }
+            });
+        });
+        if cancel || resp.should_close() {
+            return;
+        }
+        match retry {
+            Some(false) => self.start_op(Op::Pull { rebase: false }, "拉取（合并）", ctx),
+            Some(true) => self.start_op(Op::Pull { rebase: true }, "拉取（变基）", ctx),
+            None => self.pull_diverged = Some(prompt),
+        }
+    }
+
+    /* ---------- 拉取缺少上游跟踪分支的处理弹窗 ---------- */
+
+    /// 打开无上游拉取的处理弹窗，默认预选 origin 与本地同名分支
+    ///
+    /// # 参数
+    /// - `branch`：当前本地分支名
+    /// - `rebase`：原拉取任务是否使用 `--rebase`
+    fn open_upstream_pull_prompt(&mut self, branch: String, rebase: bool) {
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        let remotes: Vec<String> = creds::list_remotes(&root)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let selected_remote = recovery::default_remote_name(&remotes);
+        self.modal = None;
+        let remote_branches = creds::list_remote_branches(&root);
+        let remote_heads: Vec<(String, String)> = remotes
+            .iter()
+            .map(|name| (name.clone(), creds::remote_head_branch(&root, name)))
+            .collect();
+        let head = remote_heads
+            .iter()
+            .find(|(name, _)| name == &selected_remote)
+            .map(|(_, h)| h.as_str())
+            .unwrap_or("");
+        let remote_branch = recovery::default_remote_branch_for(
+            &remote_branches,
+            &selected_remote,
+            &branch,
+            head,
+        );
+        self.upstream_pull = Some(UpstreamPullPrompt {
+            branch,
+            remotes,
+            selected_remote,
+            remote_branch,
+            remote_branches,
+            remote_heads,
+            mode: UpstreamPullMode::BindAndPull,
+            rebase,
+            error: String::new(),
+        });
+    }
+
+    /// 打开集中式分支管理窗口并加载本地分支上游快照
+    fn open_branch_manager(&mut self) {
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        let tracks = creds::list_branch_tracking(&root);
+        self.branch_mgr = Some(BranchMgrState {
+            tracks,
+            filter_remote: String::new(),
+        });
+    }
+
+    /// 绘制分支管理窗口并在弹窗间安全分发动作
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_branch_manager(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.branch_mgr.take() else { return };
+        let Some(session) = &self.session else { return };
+        let idle = self.busy.is_none();
+        let mut close = false;
+        let mut action: Option<BranchMgrAction> = None;
+        let resp = egui::Modal::new(Id::new("ggs_branch_manager")).show(ctx, |ui| {
+            ui.set_width(840.0);
+            ui.set_max_width(840.0);
+            draw_branch_mgr_header(ui, session, idle, &mut state, &mut action, &mut close);
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ScrollArea::vertical()
+                .id_salt("branch_mgr_scroll")
+                .max_height(540.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    draw_branch_mgr_local_section(ui, &state.tracks, idle, &mut action);
+                    ui.add_space(12.0);
+                    let rows = filter_remote_branches_by_remote(
+                        &session.remote_branches,
+                        &session.remotes,
+                        &state.filter_remote,
+                    );
+                    draw_branch_mgr_remote_section(ui, &rows, session, idle, &mut action);
+                });
+        });
+        if close || resp.should_close() {
+            return;
+        }
+        if let Some(action) = action {
+            self.apply_branch_mgr_action(state, action, ctx);
+        } else {
+            self.branch_mgr = Some(state);
+        }
+    }
+
+    /// 执行分支管理窗口中的按钮动作，避免多个模态窗口叠放
+    ///
+    /// # 参数
+    /// - `state`：窗口当前缓存状态
+    /// - `action`：用户触发的动作
+    /// - `ctx`：egui 上下文
+    fn apply_branch_mgr_action(&mut self, state: BranchMgrState, action: BranchMgrAction, ctx: &egui::Context) {
+        match action {
+            BranchMgrAction::FetchAll => {
+                self.branch_mgr = Some(state);
+                self.start_op(Op::Fetch, "获取全部远程分支", ctx);
+            }
+            BranchMgrAction::SwitchLocal(name) => {
+                self.branch_mgr = Some(state);
+                self.start_op(Op::CheckoutBranch(name), "检出分支", ctx);
+            }
+            BranchMgrAction::CheckoutRemoteOrSwitch(full_name) => {
+                self.branch_mgr = Some(state);
+                self.checkout_remote_or_switch(&full_name, ctx);
+            }
+            BranchMgrAction::PullUpstream => {
+                self.branch_mgr = Some(state);
+                self.start_op(Op::Pull { rebase: false }, "拉取", ctx);
+            }
+            BranchMgrAction::ViaSide(side) => self.apply_sidebar_action(side, ctx),
+            BranchMgrAction::PullFrom { remote, branch } => {
+                self.open_pull_from_prompt(Some((remote.as_str(), branch.as_str())), false);
+            }
+        }
+    }
+
+    /// 打开从指定远程分支拉取到当前分支的选择窗口
+    ///
+    /// # 参数
+    /// - `preset`：可选的预选（远程名, 远程分支短名）
+    /// - `rebase`：是否默认勾选变基方式
+    fn open_pull_from_prompt(&mut self, preset: Option<(&str, &str)>, rebase: bool) {
+        let Some(session) = &self.session else { return };
+        let Some(branch) = session.branch_head.clone() else {
+            self.set_toast("当前处于分离 HEAD 状态，请先切换到一个本地分支再拉取".to_string(), true);
+            return;
+        };
+        let root = session.root.clone();
+        let remotes: Vec<String> = creds::list_remotes(&root)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let selected_remote = preset
+            .map(|(name, _)| name.to_string())
+            .filter(|name| remotes.contains(name))
+            .unwrap_or_else(|| recovery::default_remote_name(&remotes));
+        let remote_branches = creds::list_remote_branches(&root);
+        let remote_branch = match preset {
+            Some((_, name)) if !name.is_empty() => name.to_string(),
+            _ => {
+                let head = creds::remote_head_branch(&root, &selected_remote);
+                recovery::default_remote_branch_for(
+                    &remote_branches,
+                    &selected_remote,
+                    &branch,
+                    &head,
+                )
+            }
+        };
+        let unrelated_reason = pull_from_unrelated_block(&root, &selected_remote, &remote_branch);
+        let checked_target = (selected_remote.clone(), remote_branch.clone());
+        self.modal = None;
+        self.upstream_pull = None;
+        self.pull_from = Some(PullFromPrompt {
+            branch,
+            remotes,
+            selected_remote,
+            remote_branch,
+            remote_branches,
+            rebase,
+            checked_target,
+            unrelated_reason,
+        });
+    }
+
+    /// 绘制从指定远程分支拉取的窗口并分发用户动作
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_pull_from_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.pull_from.take() else { return };
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        let mut action: Option<PullFromAction> = None;
+        let mut close = false;
+        let resp = egui::Modal::new(Id::new("ggs_pull_from_branch")).show(ctx, |ui| {
+            ui.set_min_width(600.0);
+            ui.set_max_width(660.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("拉取指定远程分支")
+                        .size(16.0)
+                        .strong()
+                        .color(theme::fg_bright()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "只拉取所选远程分支到当前分支「{}」，不修改上游绑定，不影响其他分支",
+                    prompt.branch
+                ))
+                .size(12.5)
+                .color(theme::fg_secondary()),
+            );
+            ui.add_space(10.0);
+            draw_pull_from_body(ui, &root, &mut prompt, &mut action, &mut close);
+        });
+        if close || resp.should_close() {
+            return;
+        }
+        if let Some(action) = action {
+            self.apply_pull_from_action(prompt, action, ctx);
+        } else {
+            self.pull_from = Some(prompt);
+        }
+    }
+
+    /// 执行拉取指定远程分支窗口确认后的动作
+    ///
+    /// # 参数
+    /// - `prompt`：窗口当前选择
+    /// - `action`：用户点击的动作
+    /// - `ctx`：egui 上下文
+    fn apply_pull_from_action(&mut self, prompt: PullFromPrompt, action: PullFromAction, ctx: &egui::Context) {
+        match action {
+            PullFromAction::AddRemote => {
+                self.open_credentials();
+                if let Some(state) = &mut self.cred_ui {
+                    state.section = CredSection::Remotes;
+                }
+            }
+            PullFromAction::FetchOnly => {
+                let remote = prompt.selected_remote;
+                self.start_op(Op::FetchRemote(remote.clone()), &format!("获取远程 {remote}"), ctx);
+            }
+            PullFromAction::Run => {
+                if prompt.unrelated_reason.is_some() {
+                    self.pull_from = Some(prompt);
+                    return;
+                }
+                let label = format!("拉取 {}/{}", prompt.selected_remote, prompt.remote_branch);
+                self.start_op(
+                    Op::PullFrom {
+                        remote: prompt.selected_remote,
+                        branch: prompt.remote_branch,
+                        rebase: prompt.rebase,
+                    },
+                    &label,
+                    ctx,
+                );
+            }
+        }
+    }
+
+    /// 绘制无上游拉取的处理弹窗并分发用户动作
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn show_upstream_pull_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.upstream_pull.take() else { return };
+        let mut action: Option<UpstreamPromptAction> = None;
+        let mut close = false;
+        let resp = egui::Modal::new(Id::new("ggs_upstream_pull")).show(ctx, |ui| {
+            ui.set_min_width(600.0);
+            ui.set_max_width(660.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("拉取前需要指定上游分支")
+                        .size(16.0)
+                        .strong()
+                        .color(theme::fg_bright()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "当前分支「{}」尚未设置上游跟踪分支，无法确定从哪个远程分支拉取",
+                    prompt.branch
+                ))
+                .size(12.5)
+                .color(theme::fg_secondary()),
+            );
+            ui.add_space(10.0);
+            draw_upstream_pull_body(ui, &mut prompt, &mut action);
+            if !prompt.error.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(&prompt.error).size(12.0).color(theme::red()));
+            }
+            ui.add_space(12.0);
+            upstream_prompt_buttons(ui, &prompt, &mut action, &mut close);
+        });
+        if close || resp.should_close() {
+            return;
+        }
+        if let Some(action) = action {
+            self.apply_upstream_prompt_action(prompt, action, ctx);
+        } else {
+            self.upstream_pull = Some(prompt);
+        }
+    }
+
+    /// 执行无上游拉取弹窗确认后的设置或 git 操作
+    ///
+    /// # 参数
+    /// - `prompt`：弹窗当前选择
+    /// - `action`：用户点击的动作
+    /// - `ctx`：egui 上下文
+    fn apply_upstream_prompt_action(
+        &mut self,
+        prompt: UpstreamPullPrompt,
+        action: UpstreamPromptAction,
+        ctx: &egui::Context,
+    ) {
+        if action == UpstreamPromptAction::AddRemote {
+            self.open_credentials();
+            if let Some(state) = &mut self.cred_ui {
+                state.section = CredSection::Remotes;
+            }
+            return;
+        }
+        let Some(root) = self.session.as_ref().map(|s| s.root.clone()) else { return };
+        let label = if prompt.rebase { "拉取（rebase）" } else { "拉取" };
+        if action == UpstreamPromptAction::PushAndBind {
+            self.start_op(
+                Op::Push {
+                    branch: prompt.branch,
+                    has_upstream: false,
+                    remote: prompt.selected_remote,
+                    force: false,
+                },
+                "推送",
+                ctx,
+            );
+            return;
+        }
+        if prompt.mode == UpstreamPullMode::OnceOnly && action == UpstreamPromptAction::RunPull {
+            self.start_op(
+                Op::PullFrom {
+                    remote: prompt.selected_remote,
+                    branch: prompt.remote_branch,
+                    rebase: prompt.rebase,
+                },
+                label,
+                ctx,
+            );
+            return;
+        }
+        match creds::set_branch_upstream(
+            &root,
+            &prompt.branch,
+            &prompt.selected_remote,
+            &prompt.remote_branch,
+        ) {
+            Ok(()) => {
+                self.reload_repo();
+                if action == UpstreamPromptAction::SaveBindingOnly {
+                    self.set_toast(
+                        format!(
+                            "已设置 {} 跟踪 {}/{}",
+                            prompt.branch, prompt.selected_remote, prompt.remote_branch
+                        ),
+                        false,
+                    );
+                } else {
+                    self.start_op(Op::Pull { rebase: prompt.rebase }, label, ctx);
+                }
+            }
+            Err(error) => {
+                let mut failed = prompt;
+                failed.error = error;
+                self.upstream_pull = Some(failed);
+            }
+        }
+    }
+
     /* ---------- SSH 密钥与凭据 ---------- */
+
+    /// 打开仓库设置并跳到失败对应的设置页，附带指导横幅和手动重试
+    ///
+    /// # 参数
+    /// - `kind`：失败恢复类别
+    /// - `tips`：横幅展示的指导要点
+    /// - `ssh_host`：SSH 测试主机，仅 SSH 认证恢复时预填
+    /// - `retry`：用户点击重试时执行的原始操作快照
+    /// - `retry_label`：原操作中文名称
+    fn open_credentials_recovery(
+        &mut self,
+        kind: recovery::SettingsRecoveryKind,
+        tips: Vec<String>,
+        ssh_host: Option<String>,
+        retry: RetryableOp,
+        retry_label: String,
+    ) {
+        self.modal = None;
+        self.upstream_pull = None;
+        self.remote_prompt = None;
+        self.push_target = None;
+        self.pull_diverged = None;
+        if self.cred_ui.is_none() {
+            self.open_credentials();
+        }
+        if let Some(state) = &mut self.cred_ui {
+            state.section = cred_section_for_recovery(kind);
+            if kind == recovery::SettingsRecoveryKind::SshAuth {
+                if let Some(host) = ssh_host.filter(|h| !h.is_empty()) {
+                    state.host = host;
+                }
+            }
+            state.error.clear();
+            state.note.clear();
+        }
+        self.cred_recovery = Some(CredRecovery { kind, tips, retry, retry_label });
+    }
 
     /// 加载配置并打开仓库设置弹窗
     fn open_credentials(&mut self) {
+        self.cred_recovery = None;
         let Some(session) = &self.session else { return };
         let root = session.root.clone();
         let local_name = creds::get_identity_scoped(&root, "user.name", false);
@@ -4171,7 +5296,7 @@ impl Workspace {
         let Some(rx) = state.test_rx.as_ref() else { return };
         match rx.try_recv() {
             Ok(output) => {
-                state.test_output = Some(output);
+                state.test_output = Some(crate::git_msg::translate_output(&output));
                 state.testing = false;
                 state.test_rx = None;
                 ctx.request_repaint();
@@ -4197,44 +5322,98 @@ impl Workspace {
         }
         let Some(root) = self.session.as_ref().map(|session| session.root.clone()) else {
             self.cred_ui = None;
+            self.cred_recovery = None;
             return;
         };
         let active_key = self.ssh_key.clone();
         let mut actions: Vec<CredAction> = Vec::new();
         let mut close = false;
+        let mut retry_job: Option<(RetryableOp, String)> = None;
+        let mut system_proxy_pick: Option<String> = None;
+        let banner_system_proxy = if self
+            .cred_recovery
+            .as_ref()
+            .is_some_and(|r| r.kind == recovery::SettingsRecoveryKind::Proxy)
+        {
+            creds::windows_system_proxy()
+        } else {
+            None
+        };
+        let mut cred_recovery = self.cred_recovery.take();
         let state = self.cred_ui.as_mut().unwrap();
+        let banner_visible = cred_recovery
+            .as_ref()
+            .map(|r| cred_section_for_recovery(r.kind) == state.section)
+            .unwrap_or(false);
+        let body_h = if banner_visible { 420.0 } else { 540.0 };
         let resp = egui::Modal::new(Id::new("ggs_credentials")).show(ctx, |ui| {
-            ui.set_width(900.0);
-            ui.set_max_width(900.0);
+            ui.set_width(880.0);
+            ui.set_max_width(880.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("仓库设置")
-                        .size(16.0)
+                        .size(16.5)
                         .strong()
                         .color(theme::fg_bright()),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(root.display().to_string())
-                        .size(11.5)
+                        .size(12.0)
                         .color(theme::fg_muted()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("关闭").clicked() {
+                    if ui
+                        .add(egui::Button::new("关闭").min_size(Vec2::new(68.0, 28.0)))
+                        .clicked()
+                    {
                         close = true;
                     }
                 });
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.separator();
-            ui.add_space(8.0);
-            const BODY_H: f32 = 520.0;
+            ui.add_space(10.0);
+            if let Some(recovery) = cred_recovery
+                .as_ref()
+                .filter(|r| cred_section_for_recovery(r.kind) == state.section)
+            {
+                let proxy_hint = if recovery.kind == recovery::SettingsRecoveryKind::Proxy {
+                    Some(recovery::describe_effective_proxy(
+                        &creds::local_proxy(&root),
+                        &state.proxy_global,
+                        banner_system_proxy.as_deref(),
+                        env_proxy_url().as_deref(),
+                    ))
+                } else {
+                    None
+                };
+                let banner_action = draw_cred_recovery_banner(
+                    ui,
+                    recovery,
+                    proxy_hint.as_deref(),
+                    banner_system_proxy.as_deref(),
+                );
+                match banner_action {
+                    CredBannerAction::None => {}
+                    CredBannerAction::Retry => {
+                        retry_job = Some((recovery.retry.clone(), recovery.retry_label.clone()));
+                    }
+                    CredBannerAction::UseSystemProxy(sys) => {
+                        system_proxy_pick = Some(sys);
+                    }
+                    CredBannerAction::Dismiss => {
+                        cred_recovery = None;
+                    }
+                }
+                ui.add_space(8.0);
+            }
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
-                    Vec2::new(156.0, BODY_H),
+                    Vec2::new(156.0, body_h),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         let entries = [
                             (CredSection::Identity, "身份"),
                             (CredSection::Remotes, "远程地址"),
@@ -4253,22 +5432,22 @@ impl Workspace {
                 // 导航与页面之间用固定高度的分隔线，若换成 `ui.separator()`
                 // 会取走弹窗 Area 的 `ui.available_height()`，导致每帧
                 // 向下扩张直到超出屏幕
-                let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, BODY_H), Sense::hover());
+                let (rule_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, body_h), Sense::hover());
                 ui.painter().vline(
                     rule_rect.center().x,
                     rule_rect.y_range(),
                     Stroke::new(1.0, theme::border_soft()),
                 );
                 ui.allocate_ui_with_layout(
-                    Vec2::new(702.0, BODY_H),
+                    Vec2::new(706.0, body_h),
                     Layout::top_down(Align::Min),
                     |ui| {
                         ScrollArea::vertical()
                             .id_salt("cred_scroll")
-                            .max_height(BODY_H)
+                            .max_height(body_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.set_width(686.0);
+                                ui.set_width(688.0);
                                 match state.section {
                                     CredSection::Identity => {
                                         cred_identity_page(ui, state, &mut actions)
@@ -4304,8 +5483,31 @@ impl Workspace {
         });
         if close || resp.should_close() {
             self.cred_ui = None;
+            self.cred_recovery = None;
             return;
         }
+        if let Some(sys) = system_proxy_pick {
+            if let Some(r) = cred_recovery.as_ref() {
+                match creds::set_local_proxy(&root, &sys) {
+                    Ok(_) => retry_job = Some((r.retry.clone(), r.retry_label.clone())),
+                    Err(error) => {
+                        self.cred_recovery = cred_recovery;
+                        if let Some(state) = self.cred_ui.as_mut() {
+                            state.error = format!("设置系统代理失败：{error}");
+                            state.note.clear();
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some((op, label)) = retry_job {
+            self.cred_ui = None;
+            self.cred_recovery = None;
+            self.start_op(op.to_op(), &label, ctx);
+            return;
+        }
+        self.cred_recovery = cred_recovery;
         let mut message_error: Option<String> = None;
         let mut note: Option<String> = None;
         for action in actions {
@@ -4568,14 +5770,14 @@ impl Workspace {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("清除基准").clicked() {
+                        if ui.button("清除基准").clicked() {
                             clear = true;
                         }
                         if active.is_some() {
-                            if ui.small_button("退出比较").clicked() {
+                            if ui.button("退出比较").clicked() {
                                 exit = true;
                             }
-                            if ui.small_button("交换 A ↔ B").clicked() {
+                            if ui.button("交换 A ↔ B").clicked() {
                                 swap = true;
                             }
                         }
@@ -4631,17 +5833,47 @@ impl Workspace {
         let mut action: Option<BarAction> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            self.toolbar_left_group(ui, &mut action);
+            let avail = ui.available_rect_before_wrap();
+            let row = Rect::from_min_size(avail.min, Vec2::new(avail.width(), TOOLBAR_ROW_H));
+            let mut left = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(row)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            self.toolbar_left_group(&mut left, &mut action);
+            let mut right = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(row)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            self.toolbar_right_cluster(&mut right, &mut action);
             if self.session.is_some() {
-                self.toolbar_search(ui, ctx);
-                self.toolbar_right_group(ui, &mut action);
+                let rect = toolbar_search_rect(
+                    row,
+                    left.min_rect().right(),
+                    right.min_rect().left(),
+                );
+                if let Some(rect) = rect {
+                    self.toolbar_search(ui, ctx, rect);
+                }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.repo_settings_button(ui);
-            });
+            ui.allocate_rect(row, Sense::hover());
         });
         if let Some(action) = action {
             self.apply_bar_action(action, ctx);
+        }
+    }
+
+    /// 工具栏右侧：仓库设置与视图开关组
+    ///
+    /// # 参数
+    /// - `ui`：从右到左排布的界面
+    /// - `action`：本帧选中的动作槽位
+    fn toolbar_right_cluster(&mut self, ui: &mut Ui, action: &mut Option<BarAction>) {
+        self.repo_settings_button(ui);
+        if self.session.is_some() {
+            ui.separator();
+            self.toolbar_right_group(ui, action);
         }
     }
 
@@ -4658,6 +5890,92 @@ impl Workspace {
         }
     }
 
+    /// 绘制工具栏的分支下拉：自适应宽度的分支标签，点击展开分支菜单
+    ///
+    /// # 参数
+    /// - `ui`：当前界面
+    /// - `session`：当前仓库会话
+    /// - `action`：本帧选中的动作槽位
+    fn draw_branch_picker(&self, ui: &mut Ui, session: &RepoSession, action: &mut Option<BarAction>) {
+        let head_text = match (&session.branch_head, &session.head_commit) {
+            (Some(name), _) => name.clone(),
+            (None, Some(hash)) => format!("分离 @ {}", format::short_hash(hash)),
+            (None, None) => "空仓库".to_string(),
+        };
+        let (ahead, behind) = if session.upstream.is_some() {
+            (session.ahead, session.behind)
+        } else {
+            (0, 0)
+        };
+        let painter = ui.painter().clone();
+        let font = FontId::new(BRANCH_NAME_SIZE, FontFamily::Proportional);
+        let status_w = branch_status_width(&painter, ahead, behind);
+        let status_gap = if status_w > 0.0 { 8.0 + status_w } else { 0.0 };
+        let fixed = 9.0 + 12.0 + 6.0 + status_gap + 8.0 + 8.0 + 9.0;
+        let max_name = (BRANCH_CHIP_MAX_W - fixed).max(56.0);
+        let name = fit_text(&painter, &head_text, font, theme::accent(), max_name);
+        let width = (fixed + name.size().x).clamp(96.0, BRANCH_CHIP_MAX_W);
+        let size = Vec2::new(width, BRANCH_CHIP_H);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        paint_branch_chip(&painter, rect, &name, ahead, behind, response.hovered());
+        let tip = branch_tooltip(session, &head_text, ahead, behind);
+        let response = response.on_hover_text(tip);
+        let mut picked = None;
+        egui::containers::Popup::menu(&response).show(|ui| {
+            self.draw_branch_menu(ui, session, &mut picked);
+        });
+        if picked.is_some() {
+            *action = picked;
+        }
+    }
+
+    /// 绘制分支菜单内容：本地分支、远程分支与管理入口
+    ///
+    /// # 参数
+    /// - `ui`：菜单界面
+    /// - `session`：当前仓库会话
+    /// - `action`：选中后写入的动作槽位
+    fn draw_branch_menu(&self, ui: &mut Ui, session: &RepoSession, action: &mut Option<BarAction>) {
+        ui.set_min_width(230.0);
+        ui.label(RichText::new("本地分支（点击切换）").size(11.0).color(theme::fg_muted()));
+        if session.branch_refs.is_empty() {
+            ui.label(RichText::new("没有本地分支").color(theme::fg_muted()));
+        }
+        for (name, _) in &session.branch_refs {
+            let is_head = session.branch_head.as_deref() == Some(name.as_str());
+            if ui.selectable_label(is_head, name).clicked() {
+                if !is_head {
+                    *action = Some(BarAction::Checkout(name.clone()));
+                }
+                ui.close();
+            }
+        }
+        if !session.remote_branches.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("远程分支（选择后检出或切换）").size(11.0).color(theme::fg_muted()));
+            for (name, _) in &session.remote_branches {
+                if ui.selectable_label(false, name).clicked() {
+                    *action = Some(BarAction::CheckoutRemoteOrSwitch(name.clone()));
+                    ui.close();
+                }
+            }
+        }
+        ui.separator();
+        let idle = self.busy.is_none();
+        if ui.add_enabled(idle, egui::Button::new("新建分支…")).clicked() {
+            *action = Some(BarAction::NewBranchAtHead);
+            ui.close();
+        }
+        if ui.add_enabled(idle, egui::Button::new("新建标签…")).clicked() {
+            *action = Some(BarAction::NewTagAtHead);
+            ui.close();
+        }
+        if ui.button("管理所有分支…").clicked() {
+            *action = Some(BarAction::OpenBranchManager);
+            ui.close();
+        }
+    }
+
     /// 工具栏左侧的分支下拉与获取、拉取、推送按钮
     ///
     /// # 参数
@@ -4665,101 +5983,82 @@ impl Workspace {
     /// - `action`：本帧选中的动作槽位
     fn toolbar_left_group(&self, ui: &mut Ui, action: &mut Option<BarAction>) {
         let Some(session) = &self.session else {
-            push_toolbar_button(ui, "打开仓库", true, BarAction::OpenDialog, action);
-            push_toolbar_button(ui, "克隆仓库", self.busy.is_none(), BarAction::CloneDialog, action);
-            push_toolbar_button(ui, "新建仓库", self.busy.is_none(), BarAction::InitDialog, action);
+            push_toolbar_button(ui, "打开仓库", true, "打开本地已有的 Git 仓库（Ctrl+O）", BarAction::OpenDialog, action);
+            push_toolbar_button(ui, "克隆仓库", self.busy.is_none(), "从远程地址克隆一个新仓库到本地", BarAction::CloneDialog, action);
+            push_toolbar_button(ui, "新建仓库", self.busy.is_none(), "在本地目录初始化新的 Git 仓库", BarAction::InitDialog, action);
             return;
         };
-        ui.separator();
-        let head_text = match (&session.branch_head, &session.head_commit) {
-            (Some(name), _) => name.clone(),
-            (None, Some(hash)) => format!("分离 @ {}", format::short_hash(hash)),
-            (None, None) => "空仓库".to_string(),
-        };
-        egui::ComboBox::from_id_salt("branch_picker")
-            .selected_text(RichText::new(head_text).color(theme::accent()))
-            .width(160.0)
-            .show_ui(ui, |ui| {
-                ui.set_min_width(180.0);
-                if session.branch_refs.is_empty() {
-                    ui.label(RichText::new("没有本地分支").color(theme::fg_muted()));
-                }
-                for (name, _) in &session.branch_refs {
-                    let is_head = session.branch_head.as_deref() == Some(name.as_str());
-                    if ui.selectable_label(is_head, name).clicked() {
-                        if !is_head {
-                            *action = Some(BarAction::Checkout(name.clone()));
-                        }
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                let idle = self.busy.is_none();
-                if ui.add_enabled(idle, egui::Button::new("新建分支…")).clicked() {
-                    *action = Some(BarAction::NewBranchAtHead);
-                    ui.close();
-                }
-                if ui.add_enabled(idle, egui::Button::new("新建标签…")).clicked() {
-                    *action = Some(BarAction::NewTagAtHead);
-                    ui.close();
-                }
-            });
+        self.draw_branch_picker(ui, session, action);
         ui.separator();
         let idle = self.busy.is_none();
-        push_toolbar_button(ui, "获取", idle, BarAction::Fetch, action);
-        push_toolbar_button(ui, "拉取", idle, BarAction::Pull, action);
-        ui.add_enabled_ui(idle, |ui| {
-            ui.menu_button("方式", |ui| {
-                if ui.button("拉取（merge）").clicked() {
-                    *action = Some(BarAction::Pull);
-                    ui.close();
-                }
-                if ui.button("拉取（rebase）").clicked() {
-                    *action = Some(BarAction::PullRebase);
-                    ui.close();
-                }
-            });
-        });
-        push_toolbar_button(ui, "推送", idle, BarAction::Push, action);
-        ui.separator();
+        let remotes = &session.remotes;
+        toolbar_dropdown_menu(
+            ui,
+            "获取",
+            idle,
+            "下载远程仓库的最新提交和分支快照，不改动当前分支与工作区文件（获取不会合并）",
+            action,
+            |ui, slot| draw_fetch_menu(ui, remotes, slot),
+        );
+        let branch = session.branch_head.as_deref().unwrap_or("当前分支");
+        let pull_tip = match session.upstream.as_deref() {
+            Some(up) => format!("从上游 {up} 下载更新并合并进当前分支「{branch}」，会改动工作区文件"),
+            None => format!("当前分支「{branch}」尚未设置上游，点击后会引导你选择远程分支并拉取"),
+        };
+        toolbar_dropdown_menu(
+            ui,
+            "拉取",
+            idle,
+            &pull_tip,
+            action,
+            |ui, slot| draw_pull_menu(ui, slot),
+        );
+        let push_tip = match session.upstream.as_deref() {
+            Some(up) => format!("把当前分支「{branch}」推送到 {up}"),
+            None => format!("把当前分支「{branch}」推送到远程仓库，首次推送会绑定上游"),
+        };
+        push_toolbar_button(ui, "推送", idle, &push_tip, BarAction::Push, action);
     }
 
-    /// 工具栏右侧的紧凑视图开关与更多菜单
+    /// 工具栏右侧的紧凑视图开关与过滤菜单，按从右到左的排布顺序添加
     ///
     /// # 参数
-    /// - `ui`：当前界面
+    /// - `ui`：从右到左排布的界面
     /// - `action`：本帧选中的动作槽位
     fn toolbar_right_group(&mut self, ui: &mut Ui, action: &mut Option<BarAction>) {
-        if let Some(session) = &self.session {
-            if ui
-                .selectable_label(session.first_parent_only, "第一父")
-                .on_hover_text("仅显示主线分支")
-                .clicked()
-            {
-                *action = Some(BarAction::ToggleFirstParent);
-            }
-            ui.menu_button("过滤", |ui| {
-                ui.set_min_width(170.0);
-                let mut show_tags = session.show_tags;
-                if ui.checkbox(&mut show_tags, "显示标签").clicked() {
-                    *action = Some(BarAction::ToggleTags);
-                    ui.close();
-                }
-                let mut show_remotes = session.show_remote_branches;
-                if ui.checkbox(&mut show_remotes, "显示远程分支").clicked() {
-                    *action = Some(BarAction::ToggleRemotes);
-                    ui.close();
-                }
-            });
-        }
-        if ui.selectable_label(self.show_files, "文件树").clicked() {
-            *action = Some(BarAction::ToggleFiles);
+        if ui.selectable_label(self.show_cmd_log, "命令").clicked() {
+            *action = Some(BarAction::ToggleCmdLog);
         }
         if ui.selectable_label(self.show_details, "更改").clicked() {
             *action = Some(BarAction::ToggleDetails);
         }
-        if ui.selectable_label(self.show_cmd_log, "命令").clicked() {
-            *action = Some(BarAction::ToggleCmdLog);
+        if ui.selectable_label(self.show_files, "文件树").clicked() {
+            *action = Some(BarAction::ToggleFiles);
+        }
+        if let Some(session) = &self.session {
+            ui.separator();
+            ui.menu_button("过滤", |ui| {
+                ui.set_min_width(190.0);
+                let mut first_parent = session.first_parent_only;
+                if ui
+                    .checkbox(&mut first_parent, "只显示主线（第一父）")
+                    .on_hover_text("只沿每个合并提交的第一个父提交绘制主线")
+                    .changed()
+                {
+                    *action = Some(BarAction::ToggleFirstParent);
+                    ui.close();
+                }
+                let mut show_tags = session.show_tags;
+                if ui.checkbox(&mut show_tags, "显示标签").changed() {
+                    *action = Some(BarAction::ToggleTags);
+                    ui.close();
+                }
+                let mut show_remotes = session.show_remote_branches;
+                if ui.checkbox(&mut show_remotes, "显示远程分支").changed() {
+                    *action = Some(BarAction::ToggleRemotes);
+                    ui.close();
+                }
+            });
         }
     }
 
@@ -4931,59 +6230,21 @@ impl Workspace {
                     if resp.clicked() {
                         action = Some(SideAction::Select(hash.clone()));
                     }
-                    let resp = resp.on_hover_text(name);
+                    let hover_text = if is_head {
+                        format!(
+                            "当前分支「{name}」\n上游：{}\n单击定位提交，右键可拉取、推送或设置上游",
+                            session.upstream.as_deref().unwrap_or("未设置")
+                        )
+                    } else {
+                        format!("本地分支「{name}」\n单击定位提交，双击切换到此分支")
+                    };
+                    let resp = resp.on_hover_text(hover_text);
                     if resp.double_clicked() && !is_head {
                         action = Some(SideAction::CheckoutBranch(name.clone()));
                     }
-                    let name_owned = name.clone();
-                    let hash_owned = hash.clone();
+                    let has_upstream = session.upstream.is_some();
                     resp.context_menu(|ui| {
-                        ui.set_min_width(220.0);
-                        if ui
-                            .add_enabled(!is_head, egui::Button::new("检出分支"))
-                            .clicked()
-                        {
-                            action = Some(SideAction::CheckoutBranch(name_owned.clone()));
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(!is_head, egui::Button::new("合并到当前分支"))
-                            .clicked()
-                        {
-                            action = Some(SideAction::Merge(name_owned.clone()));
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(!is_head, egui::Button::new("合并并创建合并提交"))
-                            .clicked()
-                        {
-                            action = Some(SideAction::MergeNoFf(name_owned.clone()));
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(!is_head, egui::Button::new("压缩合并（Squash）…"))
-                            .clicked()
-                        {
-                            action = Some(SideAction::MergeSquash(name_owned.clone()));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("重命名分支…").clicked() {
-                            action = Some(SideAction::RenameBranch(name_owned.clone()));
-                            ui.close();
-                        }
-                        if ui.button("在此新建标签…").clicked() {
-                            action = Some(SideAction::NewTagAt(hash_owned.clone()));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(!is_head, egui::Button::new("删除分支"))
-                            .clicked()
-                        {
-                            action = Some(SideAction::DeleteBranch(name_owned.clone()));
-                            ui.close();
-                        }
+                        draw_local_branch_menu(ui, name, hash, is_head, has_upstream, &mut action);
                     });
                 }
 
@@ -4996,18 +6257,9 @@ impl Workspace {
                         if resp.clicked() {
                             action = Some(SideAction::Select(hash.clone()));
                         }
-                        let name_owned = name.clone();
-                        resp.context_menu(|ui| {
-                            ui.set_min_width(170.0);
-                            if ui.button("检出为本地分支").clicked() {
-                                action = Some(SideAction::CheckoutRemote(name_owned.clone()));
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("删除远程分支…").clicked() {
-                                action = Some(SideAction::DeleteRemoteBranch(name_owned.clone()));
-                                ui.close();
-                            }
+                        resp.on_hover_text(remote_branch_hover(name, &session.remotes))
+                        .context_menu(|ui| {
+                            draw_remote_branch_menu(ui, name, hash, session, &mut action);
                         });
                     }
                 }
@@ -5234,6 +6486,7 @@ impl Workspace {
                         ui.add_space(5.0);
                         ui.add(
                             egui::TextEdit::multiline(&mut self.commit_message)
+                                .margin(Margin::symmetric(8, 6))
                                 .hint_text("提交信息（第一行为标题，空一行后可写正文）")
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
@@ -6007,109 +7260,101 @@ impl Workspace {
                     .as_ref()
                     .map(|job| format!("{}…", job.label))
             });
-        egui::Frame::NONE
-            .fill(theme::bg_root())
-            .inner_margin(Margin::same(48))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    ui.add_space(40.0);
-                    ui.label(
-                        RichText::new("Git Graph Studio")
-                            .size(30.0)
-                            .strong()
-                            .color(theme::fg_bright()),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("轻量级 Git 桌面客户端 · 分支图移植自 VS Code Git Graph")
-                            .size(13.0)
-                            .color(theme::fg_secondary()),
-                    );
-                    ui.add_space(22.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("打开仓库…").size(14.0).color(Color32::WHITE),
-                            )
-                            .fill(theme::accent_soft())
-                            .min_size(Vec2::new(170.0, 36.0)),
-                        )
-                        .clicked()
-                    {
-                        open = true;
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("克隆仓库…").size(12.5).color(theme::fg_primary()),
-                                )
-                                .fill(theme::bg_card())
-                                .stroke(Stroke::new(1.0, theme::border()))
-                                .min_size(Vec2::new(150.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            clone = true;
+        let available = ui.available_rect_before_wrap();
+        let col_rect = welcome_column_rect(available);
+        let col_w = col_rect.width();
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(col_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Git Graph Studio")
+                        .size(28.0)
+                        .strong()
+                        .color(theme::fg_bright()),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("打开或克隆一个 Git 仓库开始工作")
+                        .size(13.0)
+                        .color(theme::fg_secondary()),
+                );
+                ui.add_space(26.0);
+                let (row_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(col_w, 84.0), Sense::hover());
+                let gap = 16.0;
+                let card_w = ((row_rect.width() - gap * 2.0) / 3.0).floor();
+                let cards = [
+                    ("打开仓库", "选择本地目录（Ctrl+O）", true),
+                    ("克隆仓库", "从远程地址克隆", false),
+                    ("新建仓库", "初始化本地空仓库", false),
+                ];
+                for (index, (title, subtitle, primary)) in cards.iter().enumerate() {
+                    let x0 = row_rect.left() + (card_w + gap) * index as f32;
+                    let card_rect =
+                        Rect::from_min_size(Pos2::new(x0, row_rect.top()), Vec2::new(card_w, 84.0));
+                    if paint_welcome_action_card(ui, index, card_rect, title, subtitle, *primary) {
+                        match index {
+                            0 => open = true,
+                            1 => clone = true,
+                            _ => init = true,
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("初始化新仓库…")
-                                        .size(12.5)
-                                        .color(theme::fg_primary()),
-                                )
-                                .fill(theme::bg_card())
-                                .stroke(Stroke::new(1.0, theme::border()))
-                                .min_size(Vec2::new(150.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            init = true;
-                        }
-                    });
-                    if let Some(text) = &busy {
-                        ui.add_space(8.0);
-                        ui.horizontal_centered(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new(text).size(12.0).color(theme::accent()));
-                        });
-                    }
-                });
-                if !recent.is_empty() {
-                    ui.add_space(26.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("最近打开")
-                                .size(12.0)
-                                .strong()
-                                .color(theme::fg_secondary()),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    for path in &recent {
-                        let clicked = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(path)
-                                        .size(12.5)
-                                        .font(FontId::new(12.5, FontFamily::Monospace)),
-                                )
-                                .fill(theme::bg_card())
-                                .stroke(Stroke::new(1.0, theme::border()))
-                                .min_size(Vec2::new(460.0, 30.0)),
-                            )
-                            .clicked();
-                        if clicked {
-                            picked = Some(path.clone());
-                        }
-                        ui.add_space(4.0);
                     }
                 }
-            });
+                ui.add_space(12.0);
+                let (busy_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(col_w, 20.0), Sense::hover());
+                if let Some(text) = &busy {
+                    let mut strip = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(busy_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    strip.spacing_mut().item_spacing.x = 6.0;
+                    strip.spinner();
+                    strip.label(RichText::new(text).size(12.0).color(theme::accent()));
+                }
+                ui.add_space(22.0);
+                ui.label(
+                    RichText::new("最近打开")
+                        .size(12.5)
+                        .strong()
+                        .color(theme::fg_secondary()),
+                );
+                ui.add_space(10.0);
+                let items: Vec<&String> = recent.iter().take(5).collect();
+                if items.is_empty() {
+                    let (empty_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(col_w, 44.0), Sense::hover());
+                    ui.painter().rect(
+                        empty_rect,
+                        CornerRadius::same(6),
+                        theme::bg_card(),
+                        Stroke::new(1.0, theme::border_soft()),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        Pos2::new(empty_rect.left() + 14.0, empty_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "暂无最近打开记录",
+                        FontId::new(12.0, FontFamily::Proportional),
+                        theme::fg_muted(),
+                    );
+                } else {
+                    for (index, path) in items.iter().enumerate() {
+                        if index > 0 {
+                            ui.add_space(6.0);
+                        }
+                        if paint_welcome_recent_item(ui, index, path, col_w) {
+                            picked = Some((*path).clone());
+                        }
+                    }
+                }
+            },
+        );
         if open {
             self.open_repo_dialog(ctx);
         }
@@ -6252,7 +7497,8 @@ impl Workspace {
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
@@ -6264,7 +7510,8 @@ impl Workspace {
                         if ui
                             .add(
                                 egui::Button::new(RichText::new(confirm_text).color(Color32::WHITE))
-                                    .fill(fill),
+                                    .fill(fill)
+                                    .min_size(Vec2::new(88.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -6310,7 +7557,8 @@ impl Workspace {
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
@@ -6319,7 +7567,8 @@ impl Workspace {
                                 egui::Button::new(
                                     RichText::new("放弃修改并关闭").color(Color32::WHITE),
                                 )
-                                .fill(theme::red().gamma_multiply(0.8)),
+                                .fill(theme::red().gamma_multiply(0.8))
+                                .min_size(Vec2::new(88.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -6370,6 +7619,7 @@ impl Workspace {
                     ui.add_space(8.0);
                     ui.add(
                         egui::TextEdit::multiline(&mut message)
+                            .margin(Margin::symmetric(8, 6))
                             .desired_rows(8)
                             .desired_width(f32::INFINITY)
                             .font(FontId::new(12.5, FontFamily::Monospace)),
@@ -6378,19 +7628,14 @@ impl Workspace {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("保存").color(Color32::WHITE))
-                                    .fill(theme::accent_soft()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_dialog_button("保存")).clicked() {
                             confirmed = true;
                             ui.close();
                         }
@@ -6432,34 +7677,38 @@ impl Workspace {
                 let hint_text = hint.clone();
                 let error_text = error.clone();
                 let resp = egui::Modal::new(Id::new("ggs_input")).show(ctx, |ui| {
-                    ui.set_min_width(380.0);
+                    ui.set_min_width(440.0);
+                    ui.set_max_width(560.0);
                     ui.label(
                         RichText::new(title_text)
-                            .size(15.0)
+                            .size(15.5)
                             .strong()
                             .color(theme::fg_bright()),
                     );
-                    ui.add_space(6.0);
-                    let edit = ui.add(
+                    ui.add_space(8.0);
+                    let edit = ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut value)
                             .hint_text(hint_text)
                             .desired_width(f32::INFINITY),
-                    );
+                    ));
                     if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         confirmed = true;
                     }
                     if matches!(kind, InputKind::Branch) {
+                        ui.add_space(4.0);
                         ui.checkbox(&mut checkout, "创建后立即检出");
                     }
                     if matches!(kind, InputKind::Tag) {
-                        ui.add_space(6.0);
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new("标签说明（可选；填写后创建附注标签）")
                                 .size(12.0)
                                 .color(theme::fg_secondary()),
                         );
+                        ui.add_space(3.0);
                         ui.add(
                             egui::TextEdit::multiline(&mut message)
+                                .margin(Margin::symmetric(8, 6))
                                 .hint_text("例如：发布 0.3.0，包含新功能与问题修复")
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
@@ -6469,19 +7718,14 @@ impl Workspace {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&error_text).color(theme::red()).size(12.0));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("确定").color(Color32::WHITE))
-                                    .fill(theme::accent_soft()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_dialog_button("确定")).clicked() {
                             confirmed = true;
                             ui.close();
                         }
@@ -6553,32 +7797,42 @@ impl Workspace {
                 let mut cancelled = false;
                 let error_text = error.clone();
                 let resp = egui::Modal::new(Id::new("ggs_clone")).show(ctx, |ui| {
-                    ui.set_min_width(480.0);
-                    ui.set_max_width(600.0);
+                    ui.set_min_width(520.0);
+                    ui.set_max_width(640.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
                         RichText::new("克隆仓库")
-                            .size(15.0)
+                            .size(16.0)
                             .strong()
                             .color(theme::fg_bright()),
                     );
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("仓库地址").size(12.0).color(theme::fg_secondary()));
-                    ui.add(
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("仓库地址").size(12.5).color(theme::fg_secondary()));
+                    ui.add_space(5.0);
+                    ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut url)
                             .hint_text("https://github.com/user/repo.git 或 git@github.com:user/repo.git")
                             .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("克隆到目录").size(12.0).color(theme::fg_secondary()));
+                    ));
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("克隆到目录").size(12.5).color(theme::fg_secondary()));
+                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        let button_w = 86.0;
-                        let edit_w = (ui.available_width() - button_w - 6.0).max(120.0);
-                        ui.add(
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let button_w = 108.0;
+                        let edit_w = (ui.available_width() - button_w - 8.0).max(120.0);
+                        ui.add(form_text_edit(
                             egui::TextEdit::singleline(&mut dir)
                                 .hint_text("留空则使用用户目录/仓库名")
                                 .desired_width(edit_w),
-                        );
-                        if ui.button("选择位置…").clicked() {
+                        ));
+                        if ui
+                            .add(
+                                egui::Button::new("选择位置…")
+                                    .min_size(Vec2::new(button_w, 28.0)),
+                            )
+                            .clicked()
+                        {
                             if let Some(folder) = rfd::FileDialog::new()
                                 .set_title("选择克隆位置")
                                 .pick_folder()
@@ -6590,8 +7844,8 @@ impl Workspace {
                             }
                         }
                     });
-                    if let Some(preview) = prepare_clone_target(&url, &dir).ok() {
-                        ui.add_space(4.0);
+                    if let Ok(preview) = prepare_clone_target(&url, &dir) {
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!("目标：{}", preview.1.display()))
                                 .size(11.5)
@@ -6599,24 +7853,17 @@ impl Workspace {
                         );
                     }
                     if !error_text.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("克隆").color(Color32::WHITE),
-                                )
-                                .fill(theme::accent_soft()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_dialog_button("克隆")).clicked() {
                             confirmed = true;
                             ui.close();
                         }
@@ -6652,25 +7899,34 @@ impl Workspace {
                 let mut cancelled = false;
                 let error_text = error.clone();
                 let resp = egui::Modal::new(Id::new("ggs_init")).show(ctx, |ui| {
-                    ui.set_min_width(460.0);
-                    ui.set_max_width(580.0);
+                    ui.set_min_width(520.0);
+                    ui.set_max_width(620.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
                         RichText::new("初始化新仓库")
-                            .size(15.0)
+                            .size(16.0)
                             .strong()
                             .color(theme::fg_bright()),
                     );
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("仓库目录").size(12.0).color(theme::fg_secondary()));
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("仓库目录").size(12.5).color(theme::fg_secondary()));
+                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        let button_w = 86.0;
-                        let edit_w = (ui.available_width() - button_w - 6.0).max(120.0);
-                        ui.add(
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let button_w = 108.0;
+                        let edit_w = (ui.available_width() - button_w - 8.0).max(120.0);
+                        ui.add(form_text_edit(
                             egui::TextEdit::singleline(&mut dir)
                                 .hint_text("例如 C:\\code\\my-project")
                                 .desired_width(edit_w),
-                        );
-                        if ui.button("选择目录…").clicked() {
+                        ));
+                        if ui
+                            .add(
+                                egui::Button::new("选择目录…")
+                                    .min_size(Vec2::new(button_w, 28.0)),
+                            )
+                            .clicked()
+                        {
                             if let Some(folder) = rfd::FileDialog::new()
                                 .set_title("选择新仓库所在目录")
                                 .pick_folder()
@@ -6680,24 +7936,17 @@ impl Workspace {
                         }
                     });
                     if !error_text.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("初始化").color(Color32::WHITE),
-                                )
-                                .fill(theme::accent_soft()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_dialog_button("初始化")).clicked() {
                             confirmed = true;
                             ui.close();
                         }
@@ -6734,45 +7983,41 @@ impl Workspace {
                 let error_text = error.clone();
                 let old_text = old.clone();
                 let resp = egui::Modal::new(Id::new("ggs_rename_branch")).show(ctx, |ui| {
-                    ui.set_min_width(400.0);
+                    ui.set_min_width(460.0);
+                    ui.set_max_width(560.0);
                     ui.label(
                         RichText::new("重命名分支")
-                            .size(15.0)
+                            .size(15.5)
                             .strong()
                             .color(theme::fg_bright()),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new(format!("把本地分支 {old_text} 重命名为："))
                             .size(12.5)
                             .color(theme::fg_secondary()),
                     );
-                    ui.add_space(4.0);
-                    let edit = ui.add(
+                    ui.add_space(6.0);
+                    let edit = ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut value)
                             .hint_text("新的分支名称，例如 feature/login")
                             .desired_width(f32::INFINITY),
-                    );
+                    ));
                     if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         confirmed = true;
                     }
                     if !error_text.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(RichText::new(&error_text).size(12.0).color(theme::red()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("重命名").color(Color32::WHITE))
-                                    .fill(theme::accent_soft()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_dialog_button("重命名")).clicked() {
                             confirmed = true;
                             ui.close();
                         }
@@ -6853,14 +8098,20 @@ impl Workspace {
                                                     .color(theme::fg_muted()),
                                             );
                                             if ui
-                                                .add_enabled(index > 0, egui::Button::new("↑").small())
+                                                .add_enabled(
+                                                    index > 0,
+                                                    egui::Button::new("↑").min_size(Vec2::new(26.0, 28.0)),
+                                                )
                                                 .on_hover_text("上移（更早执行）")
                                                 .clicked()
                                             {
                                                 move_row = Some((index, index - 1));
                                             }
                                             if ui
-                                                .add_enabled(index + 1 < count, egui::Button::new("↓").small())
+                                                .add_enabled(
+                                                    index + 1 < count,
+                                                    egui::Button::new("↓").min_size(Vec2::new(26.0, 28.0)),
+                                                )
                                                 .on_hover_text("下移（更晚执行）")
                                                 .clicked()
                                             {
@@ -6929,14 +8180,15 @@ impl Workspace {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&error).size(12.0).color(theme::red()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add(secondary_dialog_button("取消")).clicked() {
                             cancelled = true;
                             ui.close();
                         }
                         if ui
-                            .button("全部重置为保留")
+                            .add(egui::Button::new("全部重置为保留").min_size(Vec2::new(0.0, 30.0)))
                             .clicked()
                         {
                             for item in items.iter_mut() {
@@ -6947,12 +8199,7 @@ impl Workspace {
                             if ui
                                 .add_enabled(
                                     idle,
-                                    egui::Button::new(
-                                        RichText::new("开始 rebase")
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(theme::accent_soft()),
+                                    primary_dialog_button("开始 rebase"),
                                 )
                                 .clicked()
                             {
@@ -7052,28 +8299,30 @@ impl Workspace {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
-        egui::Panel::top(Id::new("ggs_toolbar"))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::bg_panel_alt())
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .stroke(Stroke::new(1.0, theme::border_soft())),
-            )
-            .show(ui, |ui| self.toolbar(ui, &ctx));
+        if self.session.is_some() {
+            egui::Panel::top(Id::new("ggs_toolbar"))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::bg_panel_alt())
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .stroke(Stroke::new(1.0, theme::border_soft())),
+                )
+                .show(ui, |ui| self.toolbar(ui, &ctx));
 
-        if self.session.is_some() && (self.compare_base.is_some() || self.compare.is_some()) {
-            egui::Panel::top(Id::new("ggs_compare_bar")).show(ui, |ui| {
-                self.compare_bar(ui, &ctx);
-            });
+            if self.compare_base.is_some() || self.compare.is_some() {
+                egui::Panel::top(Id::new("ggs_compare_bar")).show(ui, |ui| {
+                    self.compare_bar(ui, &ctx);
+                });
+            }
+
+            egui::Panel::bottom(Id::new("ggs_status_bar"))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::bg_root())
+                        .inner_margin(Margin::symmetric(8, 4)),
+                )
+                .show(ui, |ui| self.status_bar(ui));
         }
-
-        egui::Panel::bottom(Id::new("ggs_status_bar"))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::bg_root())
-                    .inner_margin(Margin::symmetric(8, 4)),
-            )
-            .show(ui, |ui| self.status_bar(ui));
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::bg_root()))
@@ -7088,7 +8337,12 @@ impl Workspace {
         self.show_modal(&ctx);
         self.show_conflict_editor(&ctx);
         self.show_credentials(&ctx);
+        self.show_branch_manager(&ctx);
         self.show_remote_prompt(&ctx);
+        self.show_push_target_prompt(&ctx);
+        self.show_pull_diverged_prompt(&ctx);
+        self.show_upstream_pull_prompt(&ctx);
+        self.show_pull_from_prompt(&ctx);
         self.show_toast(&ctx);
     }
 
@@ -7286,20 +8540,20 @@ impl Workspace {
     fn files_panel_header(&mut self, ui: &mut Ui, actions: &mut Vec<TreeAction>) {
         let mut filter = self.file_tree.filter().to_string();
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let width = (ui.available_width() - 86.0).max(60.0);
-            let response = ui.add(
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let width = (ui.available_width() - 120.0).max(60.0);
+            let response = ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut filter)
                     .hint_text("筛选文件路径…")
                     .desired_width(width),
-            );
+            ));
             if response.changed() {
                 self.file_tree.set_filter(&filter);
             }
-            if ui.small_button("展开").clicked() {
+            if ui.button("展开").clicked() {
                 actions.push(TreeAction::ExpandAll);
             }
-            if ui.small_button("收起").clicked() {
+            if ui.button("收起").clicked() {
                 actions.push(TreeAction::CollapseAll);
             }
         });
@@ -7585,6 +8839,7 @@ impl Workspace {
                 Stroke::new(1.0, theme::border_soft()),
             );
             let right_w = ui.available_width().max(60.0);
+            let mut show_zh = self.cmd_log_show_zh;
             ui.allocate_ui_with_layout(
                 Vec2::new(right_w, body_h),
                 Layout::top_down(Align::Min),
@@ -7594,9 +8849,10 @@ impl Workspace {
                         .find(|rec| Some(rec.id) == selected)
                         .or_else(|| filtered.first())
                         .map(|rec| rec.as_ref());
-                    cmd_log_detail(ui, current, self.ui_key);
+                    cmd_log_detail(ui, current, self.ui_key, &mut show_zh);
                 },
             );
+            self.cmd_log_show_zh = show_zh;
         });
         if let Some(id) = picked {
             self.cmd_log_selected = Some(id);
@@ -7629,14 +8885,14 @@ impl Workspace {
                         format!("{shown} / {total} 条")
                     };
                     ui.label(RichText::new(count).size(11.0).color(theme::fg_muted()));
-                    ui.add(
+                    ui.add(form_text_edit(
                         egui::TextEdit::singleline(&mut self.cmd_log_filter)
                             .hint_text("筛选")
                             .desired_width(140.0),
-                    );
+                    ));
                     ui.checkbox(&mut self.cmd_log_show_queries, "显示查询");
                     ui.checkbox(&mut self.cmd_log_only_failed, "仅看失败");
-                    if ui.small_button("清空").clicked() {
+                    if ui.button("清空").clicked() {
                         if let Some(root) = root {
                             cmd_log::clear_repo(root);
                         } else {
@@ -7644,10 +8900,7 @@ impl Workspace {
                         }
                         self.cmd_log_selected = None;
                     }
-                    if ui
-                        .small_button("×")
-                        .clicked()
-                    {
+                    if ui.button("×").clicked() {
                         self.show_cmd_log = false;
                         self.save_config();
                     }
@@ -7860,18 +9113,13 @@ impl GitGraphApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         command::bind_context(&cc.egui_ctx);
         theme::install_fonts(&cc.egui_ctx);
-        let config = config_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|text| serde_json::from_str::<Config>(&text).ok());
+        let config = read_config();
         theme::apply_theme(&cc.egui_ctx, config.as_ref().map(|c| c.light_theme).unwrap_or(false));
         let mut app = Self::from_config(config);
-        // 命令行参数优先于当前目录
-        let start = std::env::args()
-            .skip(1)
-            .find(|a| !a.starts_with('-'))
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok());
-        if let Some(path) = start {
+        // 无参数时恢复上次会话标签，不再拿进程工作目录兜底打开；显式路径参数最后打开并置顶激活
+        app.restore_saved_session(&cc.egui_ctx);
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(path) = cli_repo_arg(&args) {
             app.open_repo_tab(&path, &cc.egui_ctx, false);
         }
         app
@@ -8062,6 +9310,7 @@ impl GitGraphApp {
             return;
         }
         self.active = index;
+        self.save_session_config();
         self.update_window_title(ctx);
         ctx.request_repaint();
     }
@@ -8092,6 +9341,7 @@ impl GitGraphApp {
         } else if self.active >= self.workspaces.len() {
             self.active = self.workspaces.len() - 1;
         }
+        self.save_session_config();
         self.update_window_title(ctx);
         ctx.request_repaint();
     }
@@ -8155,6 +9405,7 @@ impl GitGraphApp {
                 };
                 self.workspaces[index].set_toast(message.to_string(), false);
             }
+            self.save_session_config();
             ctx.request_repaint();
             return;
         }
@@ -8166,6 +9417,7 @@ impl GitGraphApp {
             .unwrap_or(false);
         if active_is_empty {
             self.workspaces[self.active].open_repo(path, ctx, announce);
+            self.save_session_config();
             self.update_window_title(ctx);
             ctx.request_repaint();
             return;
@@ -8175,9 +9427,93 @@ impl GitGraphApp {
         if workspace.opening.is_some() {
             self.workspaces.push(workspace);
             self.active = self.workspaces.len() - 1;
+            self.save_session_config();
             self.update_window_title(ctx);
             ctx.request_repaint();
         }
+    }
+
+    /// 按当前工作区保存打开的仓库标签与激活标签，同时同步顶层界面偏好
+    fn save_session_config(&mut self) {
+        if self.active < self.workspaces.len() {
+            self.collect_shared(self.active);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut open_repos = Vec::new();
+        for ws in &self.workspaces {
+            if let Some(root) = workspace_tab_root(ws) {
+                if seen.insert(repo_config_key(&root)) {
+                    open_repos.push(root.to_string_lossy().to_string());
+                }
+            }
+        }
+        let active_repo = self
+            .workspaces
+            .get(self.active)
+            .and_then(workspace_tab_root)
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| open_repos.first().cloned());
+        write_config(&Config {
+            recent: self.recent.clone(),
+            show_details: self.show_details,
+            show_files: self.show_files,
+            side_by_side: self.side_by_side,
+            ssh_key: self.ssh_key.clone(),
+            repo_ssh_keys: self.repo_ssh_keys.clone(),
+            dock_layout: self.dock_layout.clone(),
+            light_theme: self.light_theme,
+            show_cmd_log: self.show_cmd_log,
+            open_repos,
+            active_repo,
+        });
+    }
+
+    /// 从磁盘配置读取上次会话并恢复打开的仓库标签
+    ///
+    /// # 参数
+    /// - `ctx`：egui 上下文
+    fn restore_saved_session(&mut self, ctx: &egui::Context) {
+        let config = read_config();
+        let open_repos = config.as_ref().map(|c| c.open_repos.clone()).unwrap_or_default();
+        let active_repo = config.and_then(|c| c.active_repo);
+        self.restore_open_repos(open_repos, active_repo, ctx);
+    }
+
+    /// 启动时按配置恢复上次打开的仓库标签与激活标签，空列表时保持欢迎页
+    ///
+    /// # 参数
+    /// - `open_repos`：上次保存的仓库路径列表
+    /// - `active_repo`：上次激活的仓库路径
+    /// - `ctx`：egui 上下文
+    fn restore_open_repos(
+        &mut self,
+        open_repos: Vec<String>,
+        active_repo: Option<String>,
+        ctx: &egui::Context,
+    ) {
+        for path in &open_repos {
+            if path.trim().is_empty() || !Path::new(path).is_dir() {
+                continue;
+            }
+            self.open_repo_tab(Path::new(path), ctx, false);
+        }
+        if !open_repos.iter().any(|p| Path::new(p).is_dir()) {
+            return;
+        }
+        let active_key = active_repo.map(|p| repo_config_key(Path::new(&p)));
+        let index = active_key
+            .and_then(|key| {
+                self.workspaces.iter().position(|ws| {
+                    workspace_tab_root(ws)
+                        .map(|root| repo_config_key(&root) == key)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(0);
+        if index < self.workspaces.len() {
+            self.active = index;
+        }
+        self.save_session_config();
     }
 
     /// 在自绘标题栏左侧绘制菜单入口、仓库标签与新建下拉
@@ -8205,6 +9541,7 @@ impl GitGraphApp {
                         let name = workspace.tab_title();
                         let tooltip = workspace.tab_tooltip();
                         let busy = workspace.busy.is_some() || workspace.opening.is_some();
+                        let show_dot = workspace.session.is_some() || workspace.opening.is_some();
                         let show_close = workspace.session.is_some()
                             || workspace.opening.is_some()
                             || self.workspaces.len() > 1;
@@ -8215,6 +9552,7 @@ impl GitGraphApp {
                             index == active,
                             busy,
                             show_close,
+                            show_dot,
                         );
                         if close {
                             action = Some(RepoTabAction::Close(index));
@@ -8285,24 +9623,443 @@ fn push_menu_action(
     }
 }
 
-/// 添加一个带启用状态的工具栏文字按钮
+/// 添加一个带启用状态与悬停说明的工具栏文字按钮
 ///
 /// # 参数
 /// - `ui`：当前界面
 /// - `label`：按钮文字
 /// - `enabled`：是否可点击
+/// - `tooltip`：悬停说明文字，为空时不显示
 /// - `act`：点击后写入的动作
 /// - `slot`：动作槽位
 fn push_toolbar_button(
     ui: &mut Ui,
     label: &str,
     enabled: bool,
+    tooltip: &str,
     act: BarAction,
     slot: &mut Option<BarAction>,
 ) {
-    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+    let response = ui.add_enabled(enabled, egui::Button::new(label));
+    let response = if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    };
+    if response.clicked() {
         *slot = Some(act);
     }
+}
+
+/// 绘制工具栏下拉菜单按钮：整块按钮点击后展开菜单，悬停显示说明
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `label`：按钮文字
+/// - `enabled`：是否可点击
+/// - `tooltip`：悬停说明
+/// - `slot`：动作槽位
+/// - `menu`：绘制下拉菜单内容的闭包，接收菜单界面与动作槽位
+fn toolbar_dropdown_menu(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    tooltip: &str,
+    slot: &mut Option<BarAction>,
+    menu: impl FnOnce(&mut Ui, &mut Option<BarAction>),
+) {
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button(label, |ui| menu(ui, slot))
+            .response
+            .on_hover_text(tooltip);
+    });
+}
+
+/// 绘制「获取」按钮的下拉菜单：获取全部远程或只获取指定远程
+///
+/// # 参数
+/// - `ui`：菜单界面
+/// - `remotes`：仓库已配置的远程名列表
+/// - `slot`：动作槽位
+fn draw_fetch_menu(ui: &mut Ui, remotes: &[String], slot: &mut Option<BarAction>) {
+    ui.set_min_width(230.0);
+    if ui
+        .button("获取全部远程分支")
+        .on_hover_text("git fetch --all --prune：只下载全部远程的分支快照，不改动本地分支和文件")
+        .clicked()
+    {
+        *slot = Some(BarAction::Fetch);
+        ui.close();
+    }
+    if remotes.is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.label(RichText::new("只获取指定远程").size(11.0).color(theme::fg_muted()));
+    for remote in remotes {
+        if ui
+            .button(format!("只获取远程 {remote}"))
+            .on_hover_text(format!(
+                "git fetch {remote} --prune：只下载远程 {remote} 的分支快照，不改动本地分支和文件"
+            ))
+            .clicked()
+        {
+            *slot = Some(BarAction::FetchRemote(remote.clone()));
+            ui.close();
+        }
+    }
+}
+
+/// 绘制「拉取」按钮的下拉菜单：合并、变基与从其他分支拉取
+///
+/// # 参数
+/// - `ui`：菜单界面
+/// - `slot`：动作槽位
+fn draw_pull_menu(ui: &mut Ui, slot: &mut Option<BarAction>) {
+    ui.set_min_width(250.0);
+    ui.label(RichText::new("拉取当前分支的上游").size(11.0).color(theme::fg_muted()));
+    if ui
+        .button("拉取并合并（默认）")
+        .on_hover_text("git pull：把上游的新提交合并进当前分支，可能产生合并提交")
+        .clicked()
+    {
+        *slot = Some(BarAction::Pull);
+        ui.close();
+    }
+    if ui
+        .button("拉取并变基（保持直线历史）")
+        .on_hover_text("git pull --rebase：把本地提交接到上游最新提交之后，不产生合并提交")
+        .clicked()
+    {
+        *slot = Some(BarAction::PullRebase);
+        ui.close();
+    }
+    ui.separator();
+    if ui
+        .button("从其他分支拉取到当前分支…")
+        .on_hover_text("选择一个远程分支，只拉取一次到当前分支，不修改上游绑定")
+        .clicked()
+    {
+        *slot = Some(BarAction::PullFromBranchPrompt);
+        ui.close();
+    }
+}
+
+/// 工具栏单行高度
+const TOOLBAR_ROW_H: f32 = 32.0;
+
+/// 分支下拉标签高度
+const BRANCH_CHIP_H: f32 = 28.0;
+
+/// 分支下拉标签最大宽度
+const BRANCH_CHIP_MAX_W: f32 = 220.0;
+
+/// 分支名称字号
+const BRANCH_NAME_SIZE: f32 = 12.0;
+
+/// 分支同步计数与提示文字字号
+const BRANCH_STATUS_SIZE: f32 = 10.0;
+
+/// 生成分支标签的悬停说明，展示当前分支、上游与同步状态
+///
+/// # 参数
+/// - `session`：当前仓库会话
+/// - `head_text`：标签上显示的分支名
+/// - `ahead`：领先上游的提交数
+/// - `behind`：落后上游的提交数
+///
+/// # 返回值
+/// 多行悬停说明
+fn branch_tooltip(session: &RepoSession, head_text: &str, ahead: usize, behind: usize) -> String {
+    let state = match session.upstream.as_deref() {
+        Some(up) => format!("上游：{up}（领先 {ahead}，落后 {behind}）"),
+        None => "尚未设置上游跟踪分支".to_string(),
+    };
+    format!("当前分支：{head_text}\n{state}\n点击切换或管理分支")
+}
+
+/// 估算分支标签内同步计数区域的宽度
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `ahead`：领先上游的提交数
+/// - `behind`：落后上游的提交数
+///
+/// # 返回值
+/// 非零项的三角图标、数字与项间距总宽度
+fn branch_status_width(painter: &egui::Painter, ahead: usize, behind: usize) -> f32 {
+    let font = FontId::new(BRANCH_STATUS_SIZE, FontFamily::Proportional);
+    let mut width = 0.0;
+    for count in [ahead, behind] {
+        if count == 0 {
+            continue;
+        }
+        if width > 0.0 {
+            width += 7.0;
+        }
+        let digits = painter
+            .layout_no_wrap(count.to_string(), font.clone(), theme::fg_secondary())
+            .size()
+            .x;
+        width += 7.0 + 3.0 + digits;
+    }
+    width
+}
+
+/// 绘制分支标签的底板、分支图标、分支名、同步计数与下拉箭头
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `rect`：标签矩形
+/// - `name`：截断后的分支名文本
+/// - `ahead`：领先上游的提交数
+/// - `behind`：落后上游的提交数
+/// - `hovered`：鼠标是否悬停
+fn paint_branch_chip(
+    painter: &egui::Painter,
+    rect: Rect,
+    name: &std::sync::Arc<egui::Galley>,
+    ahead: usize,
+    behind: usize,
+    hovered: bool,
+) {
+    let fill = if hovered { theme::bg_hover() } else { theme::bg_input() };
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        fill,
+        Stroke::new(1.0, theme::border_soft()),
+        egui::StrokeKind::Inside,
+    );
+    let cy = rect.center().y;
+    let icon_x = rect.left() + 9.0;
+    paint_branch_icon(painter, Pos2::new(icon_x, cy - 6.0), theme::accent());
+    let text_x = icon_x + 12.0 + 6.0;
+    painter.galley(Pos2::new(text_x, cy - name.size().y * 0.5), name.clone(), theme::accent());
+    if ahead > 0 || behind > 0 {
+        let start = Pos2::new(text_x + name.size().x + 8.0, cy);
+        paint_branch_status(painter, start, ahead, behind);
+    }
+    let chevron = Pos2::new(rect.right() - 9.0 - 4.0, cy);
+    paint_chevron_down(painter, chevron, theme::fg_muted());
+}
+
+/// 在 12x12 区域内绘制 Git 分支图标
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `top_left`：图标区域左上角
+/// - `colour`：线条颜色
+fn paint_branch_icon(painter: &egui::Painter, top_left: Pos2, colour: Color32) {
+    let stroke = Stroke::new(1.2, colour);
+    let top = Pos2::new(top_left.x + 3.0, top_left.y + 2.8);
+    let bottom = Pos2::new(top_left.x + 3.0, top_left.y + 9.2);
+    let branch = Pos2::new(top_left.x + 9.0, top_left.y + 2.8);
+    painter.line_segment(
+        [Pos2::new(top.x, top.y + 1.5), Pos2::new(bottom.x, bottom.y - 1.5)],
+        stroke,
+    );
+    painter.circle_stroke(top, 1.6, stroke);
+    painter.circle_stroke(bottom, 1.6, stroke);
+    painter.circle_stroke(branch, 1.6, stroke);
+    let join_y = top_left.y + 5.6;
+    painter.line_segment([Pos2::new(branch.x, branch.y + 1.6), Pos2::new(branch.x, join_y)], stroke);
+    painter.line_segment([Pos2::new(branch.x, join_y), Pos2::new(top.x, top_left.y + 7.2)], stroke);
+}
+
+/// 绘制领先与落后计数，上三角表示领先、下三角表示落后
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `origin`：状态区域左侧中点
+/// - `ahead`：领先上游的提交数
+/// - `behind`：落后上游的提交数
+///
+/// # 返回值
+/// 状态区域右边界横坐标
+fn paint_branch_status(painter: &egui::Painter, origin: Pos2, ahead: usize, behind: usize) -> f32 {
+    let font = FontId::new(BRANCH_STATUS_SIZE, FontFamily::Proportional);
+    let mut x = origin.x;
+    let mut first = true;
+    for (count, up) in [(ahead, true), (behind, false)] {
+        if count == 0 {
+            continue;
+        }
+        if !first {
+            x += 7.0;
+        }
+        first = false;
+        let colour = if up { theme::green() } else { theme::red() };
+        let cy = origin.y;
+        let triangle = if up {
+            vec![
+                Pos2::new(x, cy + 3.0),
+                Pos2::new(x + 7.0, cy + 3.0),
+                Pos2::new(x + 3.5, cy - 3.5),
+            ]
+        } else {
+            vec![
+                Pos2::new(x, cy - 3.0),
+                Pos2::new(x + 7.0, cy - 3.0),
+                Pos2::new(x + 3.5, cy + 3.5),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(triangle, colour, Stroke::NONE));
+        let digits = painter.layout_no_wrap(count.to_string(), font.clone(), colour);
+        let digits_x = x + 10.0;
+        painter.galley(
+            Pos2::new(digits_x, cy - digits.size().y * 0.5),
+            digits.clone(),
+            colour,
+        );
+        x = digits_x + digits.size().x;
+    }
+    x
+}
+
+/// 绘制向下的下拉箭头
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `center`：箭头中心
+/// - `colour`：线条颜色
+fn paint_chevron_down(painter: &egui::Painter, center: Pos2, colour: Color32) {
+    let stroke = Stroke::new(1.4, colour);
+    let left = Pos2::new(center.x - 4.0, center.y - 2.0);
+    let tip = Pos2::new(center.x, center.y + 2.0);
+    let right = Pos2::new(center.x + 4.0, center.y - 2.0);
+    painter.line_segment([left, tip], stroke);
+    painter.line_segment([tip, right], stroke);
+}
+
+/// 计算工具栏搜索框的居中矩形
+///
+/// # 参数
+/// - `row`：工具栏整行区域
+/// - `left_end`：左侧按钮组右边界
+/// - `right_start`：右侧按钮组左边界
+///
+/// # 返回值
+/// 按窗口中心居中的搜索框矩形，左右两组之间放不下时返回 None
+fn toolbar_search_rect(row: Rect, left_end: f32, right_start: f32) -> Option<Rect> {
+    const GAP: f32 = 12.0;
+    let space = (right_start - left_end - GAP * 2.0).max(0.0);
+    let width = (row.width() * 0.32).clamp(220.0, 420.0).min(space);
+    if width < 96.0 {
+        return None;
+    }
+    let min_x = left_end + GAP;
+    let max_x = (right_start - GAP - width).max(min_x);
+    let x = (row.center().x - width * 0.5).clamp(min_x, max_x);
+    let height = 30.0_f32.min(row.height());
+    Some(Rect::from_min_size(
+        Pos2::new(x, row.center().y - height * 0.5),
+        Vec2::new(width, height),
+    ))
+}
+
+/// 绘制推送目标确认弹窗的正文与按钮
+///
+/// # 参数
+/// - `ui`：弹窗界面
+/// - `prompt`：弹窗可编辑状态
+/// - `confirm`：点击确认推送时置真
+/// - `cancel`：点击取消时置真
+fn draw_push_target_body(
+    ui: &mut Ui,
+    prompt: &mut PushTargetPrompt,
+    confirm: &mut bool,
+    cancel: &mut bool,
+) {
+    ui.label(
+        RichText::new("选择推送目标")
+            .size(16.0)
+            .strong()
+            .color(theme::fg_bright()),
+    );
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(format!(
+            "当前分支「{}」尚未绑定上游，且仓库配置了多个远程。请确认要推送到哪个远程、哪个分支；推送成功后会绑定为上游。",
+            prompt.branch
+        ))
+        .size(12.5)
+        .color(theme::fg_secondary()),
+    );
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("推送到远程").size(12.0).color(theme::fg_secondary()));
+        egui::ComboBox::from_id_salt("push_target_remote")
+            .selected_text(if prompt.selected_remote.is_empty() {
+                "未选择".to_string()
+            } else {
+                prompt.selected_remote.clone()
+            })
+            .width(160.0)
+            .show_ui(ui, |ui| {
+                for remote in &prompt.remotes {
+                    if ui
+                        .selectable_label(prompt.selected_remote == *remote, remote)
+                        .clicked()
+                    {
+                        prompt.selected_remote = remote.clone();
+                        prompt.error.clear();
+                    }
+                }
+            });
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("远程目标分支").size(12.0).color(theme::fg_secondary()));
+        ui.add(form_text_edit(
+            egui::TextEdit::singleline(&mut prompt.target_branch).desired_width(200.0),
+        ));
+    });
+    ui.add_space(8.0);
+    draw_push_target_footer(ui, prompt, confirm, cancel);
+}
+
+/// 绘制推送目标确认弹窗的命令预览、错误提示与按钮行
+///
+/// # 参数
+/// - `ui`：弹窗界面
+/// - `prompt`：弹窗状态
+/// - `confirm`：点击确认推送时置真
+/// - `cancel`：点击取消时置真
+fn draw_push_target_footer(
+    ui: &mut Ui,
+    prompt: &PushTargetPrompt,
+    confirm: &mut bool,
+    cancel: &mut bool,
+) {
+    ui.label(
+        RichText::new(format!(
+            "等价命令：git push -u {} {}:refs/heads/{}",
+            prompt.selected_remote,
+            prompt.branch,
+            prompt.target_branch.trim()
+        ))
+        .size(12.0)
+        .color(theme::fg_secondary()),
+    );
+    if !prompt.error.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new(&prompt.error).size(12.0).color(theme::red()));
+    }
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        if ui.add(secondary_dialog_button("取消")).clicked() {
+            *cancel = true;
+            ui.close();
+        }
+        if ui.add(primary_dialog_button("推送并绑定上游")).clicked() {
+            *confirm = true;
+            ui.close();
+        }
+    });
 }
 
 /// 添加一个标题栏 ＋ 下拉中的新建入口
@@ -8324,6 +10081,239 @@ fn push_tab_menu_item(
     }
 }
 
+/// 计算欢迎页居中定宽栏区域，整体略偏上放置且不被窗口边缘裁切
+///
+/// # 参数
+/// - `area`：欢迎页可分配区域
+///
+/// # 返回值
+/// 宽 560px（窄窗口自动收窄）且左右居中的内容栏矩形
+fn welcome_column_rect(area: Rect) -> Rect {
+    let w = 560.0_f32.min((area.width() - 32.0).max(240.0));
+    let x0 = area.left() + ((area.width() - w) * 0.5).max(16.0);
+    let h = (area.height() - 24.0).max(0.0);
+    let content_h = h.min(548.0);
+    let mut y0 = area.top() + ((area.height() - content_h) * 0.46).max(16.0);
+    if y0 + content_h > area.bottom() - 12.0 {
+        y0 = (area.bottom() - 12.0 - content_h).max(area.top() + 8.0);
+    }
+    Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(w, h))
+}
+
+/// 取最近仓库路径中的仓库名用于列表首行
+///
+/// # 参数
+/// - `path`：仓库路径字符串
+///
+/// # 返回值
+/// 末级目录名，无法解析时返回原路径
+fn recent_item_title(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    Path::new(trimmed)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// 取最近仓库路径中的上级目录用于列表次行
+///
+/// # 参数
+/// - `path`：仓库路径字符串
+///
+/// # 返回值
+/// 上级目录路径，无法解析时返回原路径
+fn recent_item_parent(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    Path::new(trimmed)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// 绘制欢迎页开始区的单张操作卡片
+///
+/// # 参数
+/// - `ui`：卡片所在界面
+/// - `index`：卡片序号用于交互标识
+/// - `rect`：卡片外接矩形
+/// - `title`：主标题
+/// - `subtitle`：副标题
+/// - `primary`：是否主操作强调色卡片
+///
+/// # 返回值
+/// 卡片被点击时返回 true
+fn paint_welcome_action_card(
+    ui: &mut Ui,
+    index: usize,
+    rect: Rect,
+    title: &str,
+    subtitle: &str,
+    primary: bool,
+) -> bool {
+    let response = ui
+        .interact(rect, ui.id().with(("welcome_card", index)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let (fill, stroke, title_color, sub_color) = if primary {
+        (
+            theme::accent_soft(),
+            if hovered { theme::accent() } else { theme::accent_soft() },
+            Color32::WHITE,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+        )
+    } else {
+        (
+            if hovered { theme::bg_hover() } else { theme::bg_card() },
+            if hovered { theme::accent() } else { theme::border() },
+            theme::fg_bright(),
+            theme::fg_muted(),
+        )
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let title_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 18.0),
+        Pos2::new(rect.right() - 10.0, rect.top() + 42.0),
+    );
+    paint_label_in_rect(
+        ui,
+        title_rect,
+        RichText::new(title).size(15.0).strong().color(title_color),
+    );
+    let sub_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 47.0),
+        Pos2::new(rect.right() - 10.0, rect.top() + 70.0),
+    );
+    paint_label_in_rect(
+        ui,
+        sub_rect,
+        RichText::new(subtitle).size(11.5).color(sub_color),
+    );
+    response.clicked()
+}
+
+/// 统一表单与搜索用单行输入框的内边距与最小高度，使其与 28px 按钮等高
+///
+/// # 参数
+/// - `edit`：原始单行输入框构造器
+///
+/// # 返回值
+/// 应用统一内边距与最小高度后的输入框构造器
+pub(crate) fn form_text_edit<'a>(edit: egui::TextEdit<'a>) -> egui::TextEdit<'a> {
+    edit.margin(Margin::symmetric(8, 5))
+        .min_size(Vec2::new(0.0, 28.0))
+}
+
+/// 创建弹窗底部的主操作按钮（强调色填充、最小 88×30）
+///
+/// # 参数
+/// - `text`：按钮文字
+///
+/// # 返回值
+/// 统一尺寸的强调色按钮构造器
+fn primary_dialog_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(Color32::WHITE))
+        .fill(theme::accent_soft())
+        .min_size(Vec2::new(88.0, 30.0))
+}
+
+/// 创建弹窗底部的次操作按钮（常规底色、最小 72×30）
+///
+/// # 参数
+/// - `text`：按钮文字
+///
+/// # 返回值
+/// 统一尺寸的次操作按钮构造器
+fn secondary_dialog_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(text).min_size(Vec2::new(72.0, 30.0))
+}
+
+/// 在指定矩形内左对齐垂直居中绘制单行截断文字，不推进父界面光标
+///
+/// # 参数
+/// - `ui`：父界面
+/// - `rect`：文字外接矩形
+/// - `text`：富文本内容
+fn paint_label_in_rect(ui: &mut Ui, rect: Rect, text: RichText) {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.spacing_mut().item_spacing = Vec2::ZERO;
+    child.add(egui::Label::new(text).truncate());
+}
+
+/// 绘制欢迎页最近打开列表的单行卡片
+///
+/// # 参数
+/// - `ui`：列表项所在界面
+/// - `index`：列表项序号用于交互标识
+/// - `path`：仓库完整路径
+/// - `width`：行宽
+///
+/// # 返回值
+/// 该行被点击时返回 true
+fn paint_welcome_recent_item(ui: &mut Ui, index: usize, path: &str, width: f32) -> bool {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::hover());
+    let response = ui
+        .interact(rect, ui.id().with(("welcome_recent", index)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        if hovered { theme::bg_hover() } else { theme::bg_card() },
+        Stroke::new(
+            1.0,
+            if hovered { theme::accent() } else { theme::border_soft() },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if hovered {
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 2.0, rect.top() + 10.0),
+                Vec2::new(3.0, rect.height() - 20.0),
+            ),
+            CornerRadius::same(2),
+            theme::accent(),
+        );
+    }
+    let title_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 5.0),
+        Pos2::new(rect.right() - 12.0, rect.top() + 28.0),
+    );
+    paint_label_in_rect(
+        ui,
+        title_rect,
+        RichText::new(recent_item_title(path))
+            .size(13.5)
+            .strong()
+            .color(theme::fg_bright()),
+    );
+    let sub_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 27.0),
+        Pos2::new(rect.right() - 12.0, rect.top() + 47.0),
+    );
+    paint_label_in_rect(
+        ui,
+        sub_rect,
+        RichText::new(recent_item_parent(path))
+            .size(11.0)
+            .color(theme::fg_muted()),
+    );
+    let response = response.on_hover_text(path);
+    response.clicked()
+}
+
 /// 绘制仓库标签的背景、状态圆点与名称
 ///
 /// # 参数
@@ -8333,6 +10323,7 @@ fn push_tab_menu_item(
 /// - `active`：是否当前激活标签
 /// - `hovered`：是否悬停
 /// - `busy`：是否有后台任务在执行
+/// - `show_dot`：是否显示状态圆点，欢迎页空标签传 false
 fn paint_repo_tab_body(
     painter: &egui::Painter,
     rect: Rect,
@@ -8340,6 +10331,7 @@ fn paint_repo_tab_body(
     active: bool,
     hovered: bool,
     busy: bool,
+    show_dot: bool,
 ) {
     const PAD_X: f32 = 8.0;
     const DOT_AREA: f32 = 10.0;
@@ -8357,18 +10349,20 @@ fn paint_repo_tab_body(
     } else if hovered {
         painter.rect_filled(rect, CornerRadius::same(5), theme::bg_hover());
     }
-    let dot_colour = if active {
-        theme::accent()
-    } else if busy {
-        theme::yellow()
-    } else {
-        theme::fg_muted()
-    };
-    painter.circle_filled(
-        Pos2::new(rect.left() + PAD_X + 3.0, rect.center().y),
-        3.0,
-        dot_colour,
-    );
+    if show_dot {
+        let dot_colour = if active {
+            theme::accent()
+        } else if busy {
+            theme::yellow()
+        } else {
+            theme::fg_muted()
+        };
+        painter.circle_filled(
+            Pos2::new(rect.left() + PAD_X + 3.0, rect.center().y),
+            3.0,
+            dot_colour,
+        );
+    }
     let text_colour = if active {
         theme::fg_bright()
     } else if hovered {
@@ -8383,11 +10377,9 @@ fn paint_repo_tab_body(
         text_colour,
         190.0,
     );
+    let text_x = rect.left() + PAD_X + if show_dot { DOT_AREA } else { 0.0 };
     painter.galley(
-        Pos2::new(
-            rect.left() + PAD_X + DOT_AREA,
-            rect.center().y - galley.size().y * 0.5,
-        ),
+        Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
         galley,
         text_colour,
     );
@@ -8424,6 +10416,7 @@ fn paint_repo_close_icon(painter: &egui::Painter, rect: Rect, colour: Color32, h
 /// - `active`：是否当前激活标签
 /// - `busy`：是否有后台任务在执行
 /// - `show_close`：是否显示关闭按钮
+/// - `show_dot`：是否显示状态圆点
 ///
 /// # 返回值
 /// 元组依次表示是否点击切换、是否点击关闭
@@ -8434,8 +10427,9 @@ fn paint_repo_tab(
     active: bool,
     busy: bool,
     show_close: bool,
+    show_dot: bool,
 ) -> (bool, bool) {
-    const TAB_H: f32 = 24.0;
+    const TAB_H: f32 = 26.0;
     const PAD_X: f32 = 8.0;
     const DOT_AREA: f32 = 10.0;
     const CLOSE_W: f32 = 18.0;
@@ -8451,8 +10445,9 @@ fn paint_repo_tab(
         theme::fg_primary(),
     );
     let text_w = measure.size().x.min(190.0);
+    let dot_area = if show_dot { DOT_AREA } else { 0.0 };
     let trailing = if show_close { 2.0 + CLOSE_W } else { 0.0 };
-    let width = (PAD_X * 2.0 + DOT_AREA + text_w + trailing).max(72.0);
+    let width = (PAD_X * 2.0 + dot_area + text_w + trailing).max(72.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, TAB_H), Sense::click());
     let hovered = response.hovered();
     let close_rect = Rect::from_center_size(
@@ -8464,7 +10459,7 @@ fn paint_repo_tab(
             .hover_pos()
             .map(|pos| close_rect.contains(pos))
             .unwrap_or(false);
-    paint_repo_tab_body(&painter, rect, &text, active, hovered, busy);
+    paint_repo_tab_body(&painter, rect, &text, active, hovered, busy, show_dot);
     if show_close {
         let colour = if close_hovered {
             theme::fg_bright()
@@ -8498,6 +10493,14 @@ impl eframe::App for GitGraphApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show_chrome(ui);
     }
+
+    /// 窗口关闭退出前兜底保存当前打开的仓库标签与激活标签
+    ///
+    /// # 参数
+    /// - `_gl`：glow 上下文，退出保存不依赖 OpenGL 资源
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session_config();
+    }
 }
 
 impl GitGraphApp {
@@ -8529,6 +10532,7 @@ impl GitGraphApp {
             {
                 self.recent = recent;
             }
+            self.save_session_config();
             self.update_window_title(&ctx);
         }
         let pending_cmds = command::take_inbox();
@@ -8736,7 +10740,7 @@ fn cred_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         .fill(theme::bg_root())
         .stroke(Stroke::new(1.0, theme::border_soft()))
         .corner_radius(7)
-        .inner_margin(Margin::symmetric(12, 9))
+        .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
@@ -8752,10 +10756,10 @@ fn cred_page_title(ui: &mut Ui, title: &str) {
     ui.label(
         RichText::new(title)
             .strong()
-            .size(14.5)
+            .size(15.5)
             .color(theme::fg_bright()),
     );
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 }
 
 /// 绘制设置窗口左侧的单行导航项
@@ -8769,7 +10773,7 @@ fn cred_page_title(ui: &mut Ui, title: &str) {
 /// 本项被点击时为 true
 fn cred_nav_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
     let bg = if selected {
         theme::bg_selected()
     } else if response.hovered() {
@@ -8780,8 +10784,8 @@ fn cred_nav_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
     ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     if selected {
         let bar = Rect::from_min_max(
-            Pos2::new(rect.left() + 3.0, rect.top() + 8.0),
-            Pos2::new(rect.left() + 5.0, rect.bottom() - 8.0),
+            Pos2::new(rect.left() + 3.0, rect.top() + 10.0),
+            Pos2::new(rect.left() + 5.0, rect.bottom() - 10.0),
         );
         ui.painter().rect_filled(bar, CornerRadius::same(2), theme::accent());
     }
@@ -8794,7 +10798,7 @@ fn cred_nav_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
         Pos2::new(rect.left() + 12.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(12.5, FontFamily::Proportional),
+        FontId::new(13.0, FontFamily::Proportional),
         color,
     );
     response.clicked()
@@ -8815,6 +10819,117 @@ fn show_or_unset(value: &str) -> String {
     }
 }
 
+/// 绘制仓库设置顶部的失败恢复指导横幅
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `recovery`：恢复类别、要点与原操作重试信息
+///
+/// # 返回值
+/// `(是否点击重试, 是否关闭横幅)`
+const PROXY_ENV_KEYS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// 读取进程环境中首个非空代理环境变量，用于横幅展示
+///
+/// # 返回值
+/// 环境变量代理地址，未设置时返回 None
+fn env_proxy_url() -> Option<String> {
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+}
+
+/// 恢复横幅按钮动作
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CredBannerAction {
+    None,
+    Retry,
+    Dismiss,
+    UseSystemProxy(String),
+}
+
+/// 绘制仓库设置恢复横幅并返回用户点击动作
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `recovery`：恢复上下文
+/// - `proxy_hint`：网络代理恢复时展示的当前生效代理说明
+/// - `system_proxy`：Windows 系统代理地址，未启用时为 None
+///
+/// # 返回值
+/// 用户本帧点击的横幅动作
+fn draw_cred_recovery_banner(
+    ui: &mut Ui,
+    recovery: &CredRecovery,
+    proxy_hint: Option<&str>,
+    system_proxy: Option<&str>,
+) -> CredBannerAction {
+    let mut action = CredBannerAction::None;
+    egui::Frame::NONE
+        .fill(theme::bg_card())
+        .stroke(Stroke::new(1.0, theme::yellow().gamma_multiply(0.75)))
+        .corner_radius(7)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = match recovery.kind {
+                recovery::SettingsRecoveryKind::Identity => "提交身份未配置",
+                recovery::SettingsRecoveryKind::Proxy => "网络连接或代理异常",
+                recovery::SettingsRecoveryKind::HttpsAuth => "HTTPS 凭据认证失败",
+                recovery::SettingsRecoveryKind::SshAuth => "SSH 密钥认证失败",
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(13.5).strong().color(theme::fg_bright()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new("关闭提示").min_size(Vec2::new(80.0, 28.0))).clicked() {
+                        action = CredBannerAction::Dismiss;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("刚才的「{}」失败，已打开对应设置页。处理步骤：", recovery.retry_label))
+                    .size(12.0)
+                    .color(theme::fg_secondary()),
+            );
+            if let Some(hint) = proxy_hint {
+                ui.label(RichText::new(hint).size(12.0).color(theme::fg_primary()).strong());
+            }
+            for tip in &recovery.tips {
+                ui.label(RichText::new(format!("• {tip}")).size(12.0).color(theme::fg_secondary()));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let text = format!("重试：{}", recovery.retry_label);
+                if ui.add(primary_dialog_button(&text).min_size(Vec2::new(152.0, 30.0))).clicked() {
+                    action = CredBannerAction::Retry;
+                }
+                if let Some(sys) = system_proxy {
+                    let label = format!("用系统代理（{sys}）重试");
+                    if ui.add(secondary_dialog_button(&label).min_size(Vec2::new(230.0, 30.0))).clicked() {
+                        action = CredBannerAction::UseSystemProxy(sys.to_string());
+                    }
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("手动确认后执行；点击会关闭设置窗口并重新运行原操作，「用系统代理重试」会先把该代理写入本仓库")
+                    .size(11.5)
+                    .color(theme::fg_muted()),
+            );
+        });
+    action
+}
+
 /// 绘制身份配置页
 ///
 /// # 参数
@@ -8826,25 +10941,26 @@ fn cred_identity_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
     cred_card(ui, |ui| {
         ui.columns(2, |cols| {
             let name_width = (cols[0].available_width() - 6.0).max(80.0);
-            cols[0].label(RichText::new("用户名").size(11.5).color(theme::fg_secondary()));
-            cols[0].add_space(2.0);
-            cols[0].add(
+            cols[0].label(RichText::new("用户名").size(12.0).color(theme::fg_secondary()));
+            cols[0].add_space(4.0);
+            cols[0].add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.local_name)
                     .hint_text("Zhang San")
                     .desired_width(name_width),
-            );
+            ));
             let email_width = (cols[1].available_width() - 6.0).max(80.0);
-            cols[1].label(RichText::new("邮箱").size(11.5).color(theme::fg_secondary()));
-            cols[1].add_space(2.0);
-            cols[1].add(
+            cols[1].label(RichText::new("邮箱").size(12.0).color(theme::fg_secondary()));
+            cols[1].add_space(4.0);
+            cols[1].add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.local_email)
                     .hint_text("name@example.com")
                     .desired_width(email_width),
-            );
+            ));
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.button("保存").clicked() {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if ui.add(primary_dialog_button("保存")).clicked() {
                 actions.push(CredAction::SaveLocalIdentity {
                     name: state.local_name.clone(),
                     email: state.local_email.clone(),
@@ -8901,19 +11017,20 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                     cred_badge(ui, "未保存", theme::yellow());
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             let url_width = (ui.available_width() - 6.0).max(120.0);
-            ui.add(
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut remote.url)
-                    .font(FontId::new(11.0, FontFamily::Monospace))
+                    .font(FontId::new(12.0, FontFamily::Monospace))
                     .hint_text("https://… 或 git@…")
                     .desired_width(url_width),
-            );
-            ui.add_space(6.0);
+            ));
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let can_save = dirty && !remote.url.trim().is_empty();
                 if ui
-                    .add_enabled(can_save, egui::Button::new("保存"))
+                    .add_enabled(can_save, egui::Button::new("保存").min_size(Vec2::new(64.0, 28.0)))
                     .clicked()
                 {
                     actions.push(CredAction::SetRemoteUrl {
@@ -8927,7 +11044,7 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                     } else {
                         "转为 SSH"
                     };
-                    if ui.small_button(label).clicked() {
+                    if ui.button(label).clicked() {
                         actions.push(CredAction::SetRemoteUrl {
                             remote: name.clone(),
                             url: new_url,
@@ -8935,8 +11052,9 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if remote.confirm_remove {
-                        if ui.small_button("取消").clicked() {
+                        if ui.button("取消").clicked() {
                             remote.confirm_remove = false;
                         }
                         if ui
@@ -8945,13 +11063,13 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                         {
                             actions.push(CredAction::RemoveRemote { name: name.clone() });
                         }
-                    } else if ui.small_button("删除").clicked() {
+                    } else if ui.button("删除").clicked() {
                         remote.confirm_remove = true;
                     }
                 });
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     }
 
     cred_card(ui, |ui| {
@@ -8961,34 +11079,830 @@ fn cred_remotes_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredActi
                 .size(12.5)
                 .color(theme::fg_primary()),
         );
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("名称").size(11.5).color(theme::fg_secondary()));
-            ui.add(
+            ui.label(RichText::new("名称").size(12.0).color(theme::fg_secondary()));
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.new_remote_name)
                     .hint_text("origin")
-                    .desired_width(150.0),
-            );
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("地址").size(11.5).color(theme::fg_secondary()));
-            let add_width = (ui.available_width() - 12.0).max(140.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.new_remote_url)
-                    .font(FontId::new(11.0, FontFamily::Monospace))
-                    .hint_text("https://… 或 git@…")
-                    .desired_width(add_width),
-            );
+                    .desired_width(180.0),
+            ));
         });
         ui.add_space(8.0);
-        if ui.button("添加").clicked() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("地址").size(12.0).color(theme::fg_secondary()));
+            let add_width = (ui.available_width() - 10.0).max(140.0);
+            ui.add(form_text_edit(
+                egui::TextEdit::singleline(&mut state.new_remote_url)
+                    .font(FontId::new(12.0, FontFamily::Monospace))
+                    .hint_text("https://… 或 git@…")
+                    .desired_width(add_width),
+            ));
+        });
+        ui.add_space(10.0);
+        if ui.add(primary_dialog_button("添加")).clicked() {
             actions.push(CredAction::AddRemote {
                 name: state.new_remote_name.clone(),
                 url: state.new_remote_url.clone(),
             });
         }
     });
+}
+
+/// 绘制无上游拉取弹窗的主体选项与预览
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：弹窗可编辑状态
+/// - `action`：收集用户动作
+fn draw_upstream_pull_body(
+    ui: &mut Ui,
+    prompt: &mut UpstreamPullPrompt,
+    action: &mut Option<UpstreamPromptAction>,
+) {
+    if prompt.remotes.is_empty() {
+        ui.label(
+            RichText::new("当前仓库还没有配置远程仓库，无法拉取远程分支")
+                .size(12.5)
+                .color(theme::yellow()),
+        );
+        ui.add_space(8.0);
+        if ui.add(primary_dialog_button("去添加远程地址")).clicked() {
+            *action = Some(UpstreamPromptAction::AddRemote);
+        }
+        return;
+    }
+    draw_upstream_target_pickers(ui, prompt);
+    ui.add_space(10.0);
+    draw_upstream_pull_modes(ui, prompt);
+    ui.add_space(10.0);
+    draw_upstream_preview(ui, prompt);
+}
+
+/// 绘制无上游拉取弹窗的远程与远程分支选择行
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：弹窗可编辑状态
+fn draw_upstream_target_pickers(ui: &mut Ui, prompt: &mut UpstreamPullPrompt) {
+    let remote_names = prompt.remotes.clone();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("远程").size(12.0).color(theme::fg_secondary()));
+        egui::ComboBox::from_id_salt(("upstream_pull_remote", &prompt.branch))
+            .selected_text(if prompt.selected_remote.is_empty() {
+                "未选择".to_string()
+            } else {
+                prompt.selected_remote.clone()
+            })
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                for remote in &remote_names {
+                    if ui.selectable_label(prompt.selected_remote == *remote, remote).clicked() {
+                        prompt.selected_remote = remote.clone();
+                        let head = prompt
+                            .remote_heads
+                            .iter()
+                            .find(|(name, _)| name == remote)
+                            .map(|(_, h)| h.as_str())
+                            .unwrap_or("");
+                        prompt.remote_branch = recovery::default_remote_branch_for(
+                            &prompt.remote_branches,
+                            remote,
+                            &prompt.branch,
+                            head,
+                        );
+                        ui.close();
+                    }
+                }
+            });
+        ui.label(RichText::new("远程分支").size(12.0).color(theme::fg_secondary()));
+        let candidates = upstream_branch_candidates(
+            &prompt.remote_branches,
+            &prompt.selected_remote,
+            &prompt.branch,
+            &prompt.remote_branch,
+        );
+        egui::ComboBox::from_id_salt(("upstream_pull_branch", &prompt.branch))
+            .selected_text(if prompt.remote_branch.is_empty() {
+                "未选择".to_string()
+            } else {
+                prompt.remote_branch.clone()
+            })
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                for candidate in &candidates {
+                    if ui.selectable_label(prompt.remote_branch == *candidate, candidate).clicked() {
+                        prompt.remote_branch = candidate.clone();
+                        ui.close();
+                    }
+                }
+            });
+    });
+    if !prompt.remote_branch.is_empty() && prompt.remote_branch != prompt.branch {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!(
+                "本地分支「{}」与所选远程分支名称不同，将关联到「{}/{}」",
+                prompt.branch, prompt.selected_remote, prompt.remote_branch
+            ))
+            .size(11.5)
+            .color(theme::fg_secondary()),
+        );
+    }
+}
+
+/// 绘制拉取指定远程分支窗口的内容区
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `root`：仓库根目录
+/// - `prompt`：窗口可编辑状态
+/// - `action`：收集用户动作
+/// - `close`：收集关闭标记
+fn draw_pull_from_body(
+    ui: &mut Ui,
+    root: &Path,
+    prompt: &mut PullFromPrompt,
+    action: &mut Option<PullFromAction>,
+    close: &mut bool,
+) {
+    if prompt.remotes.is_empty() {
+        ui.label(
+            RichText::new("当前仓库还没有配置远程仓库，无法拉取远程分支")
+                .size(12.5)
+                .color(theme::yellow()),
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui.add(primary_dialog_button("去添加远程地址")).clicked() {
+                *action = Some(PullFromAction::AddRemote);
+            }
+            if ui.add(secondary_dialog_button("取消")).clicked() {
+                *close = true;
+            }
+        });
+        return;
+    }
+    draw_pull_from_pickers(ui, root, prompt);
+    ui.add_space(10.0);
+    ui.checkbox(
+        &mut prompt.rebase,
+        RichText::new("使用变基方式拉取（git pull --rebase，不改上游绑定）").size(12.0),
+    );
+    ui.add_space(10.0);
+    draw_pull_from_preview(ui, prompt);
+    ui.add_space(14.0);
+    draw_pull_from_buttons(ui, prompt, action, close);
+}
+
+/// 绘制拉取指定远程分支窗口的远程与分支选择行
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `root`：仓库根目录
+/// - `prompt`：窗口可编辑状态
+fn draw_pull_from_pickers(ui: &mut Ui, root: &Path, prompt: &mut PullFromPrompt) {
+    let remote_names = prompt.remotes.clone();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("远程").size(12.0).color(theme::fg_secondary()));
+        egui::ComboBox::from_id_salt("pull_from_remote")
+            .selected_text(if prompt.selected_remote.is_empty() {
+                "未选择".to_string()
+            } else {
+                prompt.selected_remote.clone()
+            })
+            .width(130.0)
+            .show_ui(ui, |ui| {
+                for remote in &remote_names {
+                    if ui.selectable_label(prompt.selected_remote == *remote, remote).clicked() {
+                        prompt.selected_remote = remote.clone();
+                        let head = creds::remote_head_branch(root, remote);
+                        prompt.remote_branch = recovery::default_remote_branch_for(
+                            &prompt.remote_branches,
+                            remote,
+                            &prompt.branch,
+                            &head,
+                        );
+                        ui.close();
+                    }
+                }
+            });
+        ui.label(RichText::new("远程分支").size(12.0).color(theme::fg_secondary()));
+        let candidates = upstream_branch_candidates(
+            &prompt.remote_branches,
+            &prompt.selected_remote,
+            &prompt.branch,
+            &prompt.remote_branch,
+        );
+        egui::ComboBox::from_id_salt("pull_from_branch")
+            .selected_text(if prompt.remote_branch.is_empty() {
+                "输入或选择分支".to_string()
+            } else {
+                prompt.remote_branch.clone()
+            })
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                ui.set_min_width(210.0);
+                ui.add(form_text_edit(
+                    egui::TextEdit::singleline(&mut prompt.remote_branch).hint_text("分支名，可手动输入"),
+                ));
+                ui.separator();
+                for candidate in &candidates {
+                    if ui.selectable_label(prompt.remote_branch == *candidate, candidate).clicked() {
+                        prompt.remote_branch = candidate.clone();
+                        ui.close();
+                    }
+                }
+            });
+    });
+    let current_target = (prompt.selected_remote.clone(), prompt.remote_branch.clone());
+    if prompt.checked_target != current_target {
+        prompt.unrelated_reason =
+            pull_from_unrelated_block(root, &prompt.selected_remote, &prompt.remote_branch);
+        prompt.checked_target = current_target;
+    }
+}
+
+/// 绘制拉取指定远程分支窗口的方向与命令预览
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：窗口当前选择
+fn draw_pull_from_preview(ui: &mut Ui, prompt: &PullFromPrompt) {
+    egui::Frame::NONE
+        .fill(theme::bg_card())
+        .stroke(Stroke::new(1.0, theme::border_soft()))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!(
+                    "拉取方向：{}/{}  →  合并进当前分支 {}",
+                    prompt.selected_remote, prompt.remote_branch, prompt.branch
+                ))
+                .size(12.5)
+                .strong()
+                .color(theme::fg_bright()),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "等价命令：{}",
+                    recovery::pull_once_command(
+                        &prompt.selected_remote,
+                        &prompt.remote_branch,
+                        prompt.rebase
+                    )
+                ))
+                .size(12.0)
+                .color(theme::fg_secondary()),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("不会修改当前分支的上游配置，也不会改动或推送到其他分支")
+                    .size(11.5)
+                    .color(theme::fg_muted()),
+            );
+            if let Some(reason) = &prompt.unrelated_reason {
+                ui.add_space(6.0);
+                ui.label(RichText::new(reason).size(12.0).color(theme::yellow()));
+            }
+        });
+}
+
+/// 绘制拉取指定远程分支窗口底部按钮
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：窗口当前选择
+/// - `action`：收集用户动作
+/// - `close`：收集关闭标记
+fn draw_pull_from_buttons(
+    ui: &mut Ui,
+    prompt: &PullFromPrompt,
+    action: &mut Option<PullFromAction>,
+    close: &mut bool,
+) {
+    let ready = !prompt.selected_remote.is_empty()
+        && !prompt.remote_branch.trim().is_empty()
+        && prompt.unrelated_reason.is_none();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        if ui.add_enabled(ready, primary_dialog_button("拉取到当前分支")).clicked() {
+            *action = Some(PullFromAction::Run);
+        }
+        if ui
+            .add_enabled(
+                !prompt.selected_remote.is_empty(),
+                egui::Button::new("仅获取该远程更新").min_size(Vec2::new(116.0, 30.0)),
+            )
+            .on_hover_text("只执行 git fetch <远程> --prune 更新快照，不合并代码")
+            .clicked()
+        {
+            *action = Some(PullFromAction::FetchOnly);
+        }
+        if ui.add(secondary_dialog_button("取消")).clicked() {
+            *close = true;
+        }
+    });
+}
+
+/// 绘制无上游拉取弹窗的两种处理方式单选
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：弹窗可编辑状态
+fn draw_upstream_pull_modes(ui: &mut Ui, prompt: &mut UpstreamPullPrompt) {
+    ui.radio_value(
+        &mut prompt.mode,
+        UpstreamPullMode::BindAndPull,
+        RichText::new("给当前分支绑定上游分支（推荐，以后直接点「拉取」即可）")
+            .size(12.5)
+            .color(theme::fg_primary()),
+    );
+    ui.add_space(4.0);
+    ui.radio_value(
+        &mut prompt.mode,
+        UpstreamPullMode::OnceOnly,
+        RichText::new("只拉取这一次，手动指定远程分支，不修改上游配置")
+            .size(12.5)
+            .color(theme::fg_primary()),
+    );
+}
+
+/// 绘制无上游拉取弹窗的命令与影响预览卡片
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：弹窗当前选择
+fn draw_upstream_preview(ui: &mut Ui, prompt: &UpstreamPullPrompt) {
+    egui::Frame::NONE
+        .fill(theme::bg_root())
+        .stroke(Stroke::new(1.0, theme::border_soft()))
+        .corner_radius(7)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mono = FontId::new(12.0, FontFamily::Monospace);
+            if prompt.mode == UpstreamPullMode::BindAndPull {
+                ui.label(RichText::new(format!(
+                    "跟踪关系：{} → {}/{}",
+                    prompt.branch, prompt.selected_remote, prompt.remote_branch
+                )).font(mono.clone()).color(theme::fg_primary()));
+                let cmd = if prompt.rebase { "git pull --rebase" } else { "git pull" };
+                ui.label(RichText::new(format!("拉取命令：{cmd}")).font(mono).color(theme::fg_primary()));
+                ui.label(RichText::new("只写入当前仓库的跟踪配置，不修改全局 git 配置")
+                    .size(11.5).color(theme::fg_muted()));
+            } else {
+                let cmd = recovery::pull_once_command(
+                    &prompt.selected_remote, &prompt.remote_branch, prompt.rebase,
+                );
+                ui.label(RichText::new(format!("执行命令：{cmd}")).font(mono).color(theme::fg_primary()));
+                ui.label(RichText::new("本次不保存上游绑定，下次点「拉取」仍需先设置")
+                    .size(11.5).color(theme::fg_muted()));
+            }
+            if !recovery::has_fetched_remote_branch(
+                &prompt.remote_branches, &prompt.selected_remote, &prompt.remote_branch,
+            ) {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "本地暂未记录远程分支 {}/{}（可能尚未获取）；若远程没有该分支，拉取会失败",
+                        prompt.selected_remote, prompt.remote_branch
+                    ))
+                    .size(11.5)
+                    .color(theme::yellow()),
+                );
+            }
+        });
+}
+
+/// 绘制无上游拉取弹窗底部操作按钮行
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `prompt`：弹窗当前选择
+/// - `action`：收集用户动作
+/// - `close`：置为 true 时关闭弹窗
+fn upstream_prompt_buttons(
+    ui: &mut Ui,
+    prompt: &UpstreamPullPrompt,
+    action: &mut Option<UpstreamPromptAction>,
+    close: &mut bool,
+) {
+    let ready = !prompt.selected_remote.is_empty() && !prompt.remote_branch.is_empty();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let primary_text = if prompt.mode == UpstreamPullMode::BindAndPull {
+            "绑定并拉取"
+        } else {
+            "仅本次拉取"
+        };
+        if ui.add_enabled(ready, primary_dialog_button(primary_text)).clicked() {
+            *action = Some(UpstreamPromptAction::RunPull);
+        }
+        if prompt.mode == UpstreamPullMode::BindAndPull
+            && ui.add_enabled(ready, egui::Button::new("仅保存绑定").min_size(Vec2::new(96.0, 30.0))).clicked()
+        {
+            *action = Some(UpstreamPromptAction::SaveBindingOnly);
+        }
+        if prompt.remote_branch == prompt.branch
+            && ui.add_enabled(ready, egui::Button::new("首次推送并绑定上游").min_size(Vec2::new(148.0, 30.0)))
+                .on_hover_text(format!(
+                    "执行 {}，适合刚新建、远程还没有的分支",
+                    recovery::push_upstream_command(&prompt.selected_remote, &prompt.branch)
+                ))
+                .clicked()
+        {
+            *action = Some(UpstreamPromptAction::PushAndBind);
+        }
+        if ui.add(secondary_dialog_button("取消")).clicked() {
+            *close = true;
+        }
+    });
+}
+
+/// 按所选远程名过滤远程分支列表
+///
+/// # 参数
+/// - `remote_branches`：（完整远程分支名, 顶端哈希）列表
+/// - `remotes`：仓库配置的远程名列表
+/// - `filter`：选中的远程名，空字符串表示不过滤
+///
+/// # 返回值
+/// 符合远程筛选条件的远程分支列表
+fn filter_remote_branches_by_remote(
+    remote_branches: &[(String, String)],
+    remotes: &[String],
+    filter: &str,
+) -> Vec<(String, String)> {
+    if filter.is_empty() {
+        return remote_branches.to_vec();
+    }
+    remote_branches
+        .iter()
+        .filter(|(name, _)| split_remote_branch(name, remotes).0 == filter)
+        .cloned()
+        .collect()
+}
+
+/// 绘制分支管理窗口顶部标题、获取按钮与远程筛选行
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `session`：当前仓库会话
+/// - `idle`：当前没有后台任务在运行
+/// - `state`：窗口筛选与缓存状态
+/// - `action`：收集分支管理动作
+/// - `close`：收集关闭标记
+fn draw_branch_mgr_header(
+    ui: &mut Ui,
+    session: &RepoSession,
+    idle: bool,
+    state: &mut BranchMgrState,
+    action: &mut Option<BranchMgrAction>,
+    close: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("分支管理").size(16.5).strong().color(theme::fg_bright()));
+        ui.add_space(4.0);
+        ui.label(RichText::new(session.root.display().to_string()).size(12.0).color(theme::fg_muted()));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("关闭").clicked() {
+                *close = true;
+            }
+        });
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if ui.add_enabled(idle, egui::Button::new("获取全部远程分支")).clicked() {
+            *action = Some(BranchMgrAction::FetchAll);
+        }
+        let filter_text = if state.filter_remote.is_empty() {
+            "全部远程".to_string()
+        } else {
+            state.filter_remote.clone()
+        };
+        egui::ComboBox::from_id_salt("branch_mgr_remote_filter")
+            .selected_text(filter_text)
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.filter_remote, String::new(), "全部远程");
+                for remote in &session.remotes {
+                    ui.selectable_value(&mut state.filter_remote, remote.clone(), remote);
+                }
+            });
+        if ui.button("+ 新建本地分支").clicked() {
+            let at = session.head_commit.clone().unwrap_or_default();
+            *action = Some(BranchMgrAction::ViaSide(SideAction::NewBranchAt(at)));
+        }
+        ui.label(
+            RichText::new("管理窗口只执行你点击的操作，不会自动合并或覆盖其他分支")
+                .size(11.5)
+                .color(theme::fg_muted()),
+        );
+    });
+}
+
+/// 绘制本地分支管理区块
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `tracks`：本地分支及其上游快照
+/// - `idle`：当前没有后台任务在运行
+/// - `action`：收集分支管理动作
+fn draw_branch_mgr_local_section(
+    ui: &mut Ui,
+    tracks: &[creds::BranchTrack],
+    idle: bool,
+    action: &mut Option<BranchMgrAction>,
+) {
+    ui.label(RichText::new(format!("本地分支（{}）", tracks.len())).size(13.0).strong().color(theme::fg_bright()));
+    ui.add_space(4.0);
+    egui::Grid::new("branch_mgr_local_grid")
+        .num_columns(3)
+        .spacing(Vec2::new(16.0, 6.0))
+        .show(ui, |ui| {
+            for label in ["分支名", "上游分支", "操作"] {
+                ui.label(RichText::new(label).size(11.5).color(theme::fg_muted()));
+            }
+            ui.end_row();
+            for track in tracks {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        if track.is_head {
+                            RichText::new(&track.name).strong().color(theme::accent())
+                        } else {
+                            RichText::new(&track.name).color(theme::fg_primary())
+                        },
+                    );
+                    if track.is_head {
+                        ui.label(RichText::new("HEAD").size(11.0).color(theme::fg_muted()));
+                    }
+                });
+                if track.upstream.is_empty() {
+                    ui.label(RichText::new("未设置").size(12.0).color(theme::fg_muted()));
+                } else {
+                    ui.label(RichText::new(&track.upstream).size(12.0).color(theme::fg_secondary()));
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if ui.add_enabled(!track.is_head && idle, egui::Button::new("切换")).clicked() {
+                        *action = Some(BranchMgrAction::SwitchLocal(track.name.clone()));
+                    }
+                    if ui
+                        .add_enabled(track.is_head && track.has_upstream() && idle, egui::Button::new("拉取"))
+                        .clicked()
+                    {
+                        *action = Some(BranchMgrAction::PullUpstream);
+                    }
+                    if ui.add_enabled(track.is_head && idle, egui::Button::new("推送")).clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::PushCurrent));
+                    }
+                    if ui.button("上游设置").clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::UpstreamSettings));
+                    }
+                    if ui.button("重命名").clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::RenameBranch(track.name.clone())));
+                    }
+                    if ui.add_enabled(!track.is_head && idle, egui::Button::new("删除")).clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::DeleteBranch(track.name.clone())));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+}
+
+/// 绘制远程分支管理区块
+///
+/// # 参数
+/// - `ui`：当前界面
+/// - `rows`：已按远程筛选的（完整远程分支名, 顶端哈希）列表
+/// - `session`：当前仓库会话
+/// - `idle`：当前没有后台任务在运行
+/// - `action`：收集分支管理动作
+fn draw_branch_mgr_remote_section(
+    ui: &mut Ui,
+    rows: &[(String, String)],
+    session: &RepoSession,
+    idle: bool,
+    action: &mut Option<BranchMgrAction>,
+) {
+    ui.label(RichText::new(format!("远程分支（{}）", rows.len())).size(13.0).strong().color(theme::fg_bright()));
+    ui.label(
+        RichText::new("显示完整「远程名/分支名」快照；拉取到当前分支前会先弹出方向确认窗口")
+            .size(11.5)
+            .color(theme::fg_muted()),
+    );
+    ui.add_space(4.0);
+    if rows.is_empty() {
+        ui.label(RichText::new("没有匹配的远程分支，可点击上方「获取全部远程分支」刷新").size(12.0).color(theme::fg_muted()));
+        return;
+    }
+    egui::Grid::new("branch_mgr_remote_grid")
+        .num_columns(3)
+        .spacing(Vec2::new(16.0, 6.0))
+        .show(ui, |ui| {
+            for label in ["远程分支", "对应本地分支", "操作"] {
+                ui.label(RichText::new(label).size(11.5).color(theme::fg_muted()));
+            }
+            ui.end_row();
+            for (name, hash) in rows {
+                let local_name = repo::local_name_of_remote(name, &session.remotes);
+                let has_local = session.branches.iter().any(|b| b == &local_name);
+                let is_local_head = session.branch_head.as_deref() == Some(local_name.as_str());
+                let (remote, short) = split_remote_branch(name, &session.remotes);
+                ui.label(RichText::new(name).color(theme::purple()));
+                if has_local {
+                    ui.label(RichText::new(format!("本地分支 {local_name}")).size(12.0).color(theme::fg_secondary()));
+                } else {
+                    ui.label(RichText::new("未检出为本地分支").size(12.0).color(theme::fg_muted()));
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if has_local {
+                        if ui.add_enabled(!is_local_head && idle, egui::Button::new("切换本地")).clicked() {
+                            *action = Some(BranchMgrAction::SwitchLocal(local_name.clone()));
+                        }
+                    } else if ui.add_enabled(idle, egui::Button::new("检出本地")).clicked() {
+                        *action = Some(BranchMgrAction::CheckoutRemoteOrSwitch(name.clone()));
+                    }
+                    if ui
+                        .add_enabled(idle && session.branch_head.is_some(), egui::Button::new("拉取到当前…"))
+                        .clicked()
+                    {
+                        *action = Some(BranchMgrAction::PullFrom {
+                            remote: remote.clone(),
+                            branch: short.clone(),
+                        });
+                    }
+                    if ui.button("新建分支").clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::NewBranchAt(hash.clone())));
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("删除远程")).clicked() {
+                        *action = Some(BranchMgrAction::ViaSide(SideAction::DeleteRemoteBranch(name.clone())));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+}
+
+/// 生成远程分支列表行的悬停说明
+///
+/// # 参数
+/// - `name`：完整远程分支名（如 `web/main`）
+/// - `remotes`：仓库远程名列表
+///
+/// # 返回值
+/// 包含完整引用、所属远程与分支名的多行说明
+fn remote_branch_hover(name: &str, remotes: &[String]) -> String {
+    let (remote_name, branch_short) = split_remote_branch(name, remotes);
+    format!(
+        "远程分支 {name}\n远程：{remote_name} ｜ 分支：{branch_short}\n单击定位提交，右键检出或管理"
+    )
+}
+
+/// 绘制本地分支右键菜单
+///
+/// # 参数
+/// - `ui`：菜单界面
+/// - `name`：本地分支名
+/// - `hash`：分支顶端提交哈希
+/// - `is_head`：是否当前分支
+/// - `has_upstream`：是否已设置上游跟踪
+/// - `action`：收集侧栏动作
+fn draw_local_branch_menu(
+    ui: &mut Ui,
+    name: &str,
+    hash: &str,
+    is_head: bool,
+    has_upstream: bool,
+    action: &mut Option<SideAction>,
+) {
+    ui.set_min_width(230.0);
+    if ui.button("打开分支管理…").clicked() {
+        *action = Some(SideAction::OpenBranchManager); ui.close();
+    }
+    ui.separator();
+    if is_head {
+        if ui
+            .add_enabled(has_upstream, egui::Button::new("拉取上游更新"))
+            .on_hover_text("只拉取当前分支的上游，不会拉取其他分支")
+            .clicked()
+        {
+            *action = Some(SideAction::PullUpstream);
+            ui.close();
+        }
+        if ui.button("推送当前分支").clicked() {
+            *action = Some(SideAction::PushCurrent);
+            ui.close();
+        }
+        ui.separator();
+    }
+    if ui
+        .add_enabled(!is_head, egui::Button::new("检出分支"))
+        .clicked()
+    {
+        *action = Some(SideAction::CheckoutBranch(name.to_string()));
+        ui.close();
+    }
+    if ui
+        .add_enabled(!is_head, egui::Button::new("合并到当前分支"))
+        .clicked()
+    {
+        *action = Some(SideAction::Merge(name.to_string()));
+        ui.close();
+    }
+    if ui
+        .add_enabled(!is_head, egui::Button::new("合并并创建合并提交"))
+        .clicked()
+    {
+        *action = Some(SideAction::MergeNoFf(name.to_string()));
+        ui.close();
+    }
+    if ui
+        .add_enabled(!is_head, egui::Button::new("压缩合并（Squash）…"))
+        .clicked()
+    {
+        *action = Some(SideAction::MergeSquash(name.to_string()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("上游跟踪设置…").clicked() { *action = Some(SideAction::UpstreamSettings); ui.close(); }
+    if ui.button("重命名分支…").clicked() { *action = Some(SideAction::RenameBranch(name.to_string())); ui.close(); }
+    if ui.button("在此新建标签…").clicked() { *action = Some(SideAction::NewTagAt(hash.to_string())); ui.close(); }
+    ui.separator();
+    if ui.add_enabled(!is_head, egui::Button::new("删除分支")).clicked() {
+        *action = Some(SideAction::DeleteBranch(name.to_string())); ui.close();
+    }
+}
+
+/// 绘制远程分支右键菜单
+///
+/// # 参数
+/// - `ui`：菜单界面
+/// - `name`：完整远程分支名
+/// - `hash`：远程分支顶端提交哈希
+/// - `session`：当前仓库会话
+/// - `action`：收集侧栏动作
+fn draw_remote_branch_menu(
+    ui: &mut Ui,
+    name: &str,
+    hash: &str,
+    session: &RepoSession,
+    action: &mut Option<SideAction>,
+) {
+    ui.set_min_width(240.0);
+    if ui.button("打开分支管理…").clicked() {
+        *action = Some(SideAction::OpenBranchManager); ui.close();
+    }
+    ui.separator();
+    let local_name = repo::local_name_of_remote(name, &session.remotes);
+    let has_local = session.branches.iter().any(|b| b == &local_name);
+    let is_local_head = session.branch_head.as_deref() == Some(local_name.as_str());
+    if has_local {
+        if ui
+            .add_enabled(!is_local_head, egui::Button::new(format!("切换到本地分支 {local_name}")))
+            .clicked()
+        {
+            *action = Some(SideAction::CheckoutBranch(local_name.clone()));
+            ui.close();
+        }
+    } else if ui.button("检出为本地分支").clicked() {
+        *action = Some(SideAction::CheckoutRemote(name.to_string()));
+        ui.close();
+    }
+    if let Some(current) = session.branch_head.as_deref() {
+        if ui
+            .button(format!("拉取到当前分支（{current}）…"))
+            .on_hover_text("先弹出确认窗口核对方向；不会修改上游绑定")
+            .clicked()
+        {
+            *action = Some(SideAction::PullRemoteIntoCurrent(name.to_string()));
+            ui.close();
+        }
+    }
+    if ui.button("基于它新建分支…").clicked() {
+        *action = Some(SideAction::NewBranchAt(hash.to_string()));
+        ui.close();
+    }
+    if session.head_commit.as_deref().map_or(true, |h| h != hash)
+        && ui.button("与当前分支比较").clicked()
+    {
+        *action = Some(SideAction::CompareRemoteWithCurrent(hash.to_string()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("删除远程分支…").clicked() {
+        *action = Some(SideAction::DeleteRemoteBranch(name.to_string()));
+        ui.close();
+    }
 }
 
 /// 绘制本地分支上游跟踪页
@@ -9007,7 +11921,7 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                     .size(11.5)
                     .color(theme::fg_muted()),
             );
-            if ui.small_button("去添加").clicked() {
+            if ui.button("去添加").clicked() {
                 state.section = CredSection::Remotes;
             }
         });
@@ -9146,7 +12060,7 @@ fn cred_branches_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAct
                         remote_branch: branch.selected_branch.clone(),
                     });
                 }
-                if branch.has_upstream && ui.small_button("取消跟踪").clicked() {
+                if branch.has_upstream && ui.button("取消跟踪").clicked() {
                     actions.push(CredAction::UnsetUpstream {
                         branch: branch_name.clone(),
                     });
@@ -9238,7 +12152,7 @@ fn cred_ssh_page(
                         .color(theme::fg_primary()),
                 );
                 cred_badge(ui, &key.kind, theme::fg_secondary());
-                if ui.small_button("复制公钥").clicked() {
+                if ui.button("复制公钥").clicked() {
                     ctx.copy_text(key.public_key.clone());
                 }
                 ui.add(
@@ -9260,20 +12174,20 @@ fn cred_ssh_page(
                 .size(12.5)
                 .color(theme::fg_primary()),
         );
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("文件名").size(11.5).color(theme::fg_secondary()));
-            ui.add(
+            ui.label(RichText::new("文件名").size(12.0).color(theme::fg_secondary()));
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.new_key_name)
                     .hint_text("id_ed25519_work")
                     .desired_width(170.0),
-            );
-            ui.label(RichText::new("备注").size(11.5).color(theme::fg_secondary()));
-            ui.add(
+            ));
+            ui.label(RichText::new("备注").size(12.0).color(theme::fg_secondary()));
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.new_key_comment)
                     .hint_text("邮箱")
-                    .desired_width(160.0),
-            );
+                    .desired_width(150.0),
+            ));
             if ui.button("生成密钥").clicked() {
                 actions.push(CredAction::GenerateKey {
                     name: state.new_key_name.clone(),
@@ -9282,7 +12196,7 @@ fn cred_ssh_page(
             }
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     cred_card(ui, |ui| {
         ui.label(
             RichText::new("测试连接")
@@ -9290,14 +12204,14 @@ fn cred_ssh_page(
                 .size(12.5)
                 .color(theme::fg_primary()),
         );
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("主机").size(11.5).color(theme::fg_secondary()));
-            ui.add(
+            ui.label(RichText::new("主机").size(12.0).color(theme::fg_secondary()));
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.host)
                     .hint_text("github.com")
-                    .desired_width(180.0),
-            );
+                    .desired_width(200.0),
+            ));
             if ui
                 .add_enabled(
                     !state.testing,
@@ -9387,24 +12301,24 @@ fn cred_https_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
                 );
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("常用").size(11.5).color(theme::fg_secondary()));
+            ui.label(RichText::new("常用").size(12.0).color(theme::fg_secondary()));
             for preset in ["manager", "manager-core", "store", "cache"] {
-                if ui.small_button(preset).clicked() {
+                if ui.button(preset).clicked() {
                     state.helper_input = preset.to_string();
                 }
             }
         });
-        ui.add_space(6.0);
-        let input_width = (ui.available_width() - 90.0).max(180.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.add(
+            let input_width = (ui.available_width() - 100.0).max(180.0);
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.helper_input)
                     .hint_text("例如 manager（留空则清除）")
                     .desired_width(input_width),
-            );
-            if ui.button("保存").clicked() {
+            ));
+            if ui.add(primary_dialog_button("保存")).clicked() {
                 actions.push(CredAction::SaveHelper(state.helper_input.clone()));
             }
         });
@@ -9465,23 +12379,23 @@ fn cred_proxy_page(ui: &mut Ui, state: &mut CredUi, actions: &mut Vec<CredAction
                     .color(theme::fg_muted()),
             );
         }
-        ui.add_space(8.0);
-        let input_width = (ui.available_width() - 90.0).max(180.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.add(
+            let input_width = (ui.available_width() - 100.0).max(180.0);
+            ui.add(form_text_edit(
                 egui::TextEdit::singleline(&mut state.proxy_input)
                     .hint_text("例如 http://127.0.0.1:7890（留空则清除）")
                     .desired_width(input_width),
-            );
-            if ui.button("保存").clicked() {
+            ));
+            if ui.add(primary_dialog_button("保存")).clicked() {
                 actions.push(CredAction::SaveProxy(state.proxy_input.clone()));
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("常用").size(11.5).color(theme::fg_secondary()));
+            ui.label(RichText::new("常用").size(12.0).color(theme::fg_secondary()));
             for preset in ["http://127.0.0.1:7890", "http://127.0.0.1:7897", "socks5://127.0.0.1:7890"] {
-                if ui.small_button(preset).clicked() {
+                if ui.button(preset).clicked() {
                     state.proxy_input = preset.to_string();
                 }
             }
@@ -10136,7 +13050,8 @@ fn cmd_log_row(ui: &mut Ui, rec: &cmd_log::CmdRecord, selected: bool) -> bool {
 /// - `ui`：详情所在界面
 /// - `rec`：当前选中的命令记录，未选中时为 None
 /// - `ui_key`：工作区编号，用于隔离滚动与输入状态标识
-fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64) {
+/// - `show_zh`：是否显示中文说明文本并在复制输出时复制当前文本
+fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64, show_zh: &mut bool) {
     let Some(rec) = rec else {
         ui.add_space(10.0);
         ui.label(
@@ -10145,6 +13060,11 @@ fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64) {
                 .color(theme::fg_muted()),
         );
         return;
+    };
+    let output_text = if *show_zh {
+        crate::git_msg::translate_output(&rec.combined_output())
+    } else {
+        rec.combined_output()
     };
     egui::Frame::NONE
         .fill(theme::bg_panel_alt())
@@ -10176,19 +13096,17 @@ fn cmd_log_detail(ui: &mut Ui, rec: Option<&cmd_log::CmdRecord>, ui_key: u64) {
                         ui.ctx().copy_text(rec.command_text.clone());
                     }
                     if ui
-                        .add_enabled(
-                            !rec.stdout.is_empty() || !rec.stderr.is_empty(),
-                            egui::Button::new("复制输出"),
-                        )
+                        .add_enabled(!output_text.is_empty(), egui::Button::new("复制输出"))
                         .clicked()
                     {
-                        ui.ctx().copy_text(rec.combined_output());
+                        ui.ctx().copy_text(output_text.clone());
                     }
+                    ui.checkbox(show_zh, "中文说明");
                 });
             });
         });
     cmd_log_meta_grid(ui, rec, ui_key);
-    cmd_log_output_box(ui, rec, ui_key);
+    cmd_log_output_box(ui, &output_text, ui_key);
 }
 
 /// 绘制命令详情中的命令行与工作目录元信息网格
@@ -10240,12 +13158,12 @@ fn cmd_log_meta_grid(ui: &mut Ui, rec: &cmd_log::CmdRecord, ui_key: u64) {
 ///
 /// # 参数
 /// - `ui`：输出区所在界面
-/// - `rec`：命令记录
+/// - `output`：要显示的命令输出文本（原文或中文说明）
 /// - `ui_key`：工作区编号
-fn cmd_log_output_box(ui: &mut Ui, rec: &cmd_log::CmdRecord, ui_key: u64) {
+fn cmd_log_output_box(ui: &mut Ui, output: &str, ui_key: u64) {
     let box_h = (ui.available_height() - 6.0).max(40.0);
     let text_w = (ui.available_width() - 28.0).max(40.0);
-    let mut text = rec.combined_output();
+    let mut text = output.to_string();
     if text.is_empty() {
         ui.label(
             RichText::new("（该命令没有文本输出）")
@@ -10255,7 +13173,7 @@ fn cmd_log_output_box(ui: &mut Ui, rec: &cmd_log::CmdRecord, ui_key: u64) {
         return;
     }
     ScrollArea::vertical()
-        .id_salt(("cmd_log_output_scroll", ui_key, rec.id))
+        .id_salt(("cmd_log_output_scroll", ui_key, output.len()))
         .auto_shrink([false, false])
         .max_height(box_h)
         .show(ui, |ui| {
@@ -12027,6 +14945,293 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// 验证命令行解析忽略 --cmd 与其命令文本，只取显式路径参数
+    #[test]
+    fn cli_repo_arg_ignores_cmd_payload_and_flags() {
+        let to_args = |items: &[&str]| {
+            items.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        };
+        assert!(cli_repo_arg(&to_args(&[])).is_none());
+        assert!(cli_repo_arg(&to_args(&["--stdio"])).is_none());
+        assert!(cli_repo_arg(&to_args(&["--cmd", "repo.open --path D:/x"])).is_none());
+        assert_eq!(
+            cli_repo_arg(&to_args(&["--cmd", "tab.list", "D:/repo"])),
+            Some(PathBuf::from("D:/repo"))
+        );
+        assert_eq!(
+            cli_repo_arg(&to_args(&["--stdio", "--other", "D:/work"])),
+            Some(PathBuf::from("D:/work"))
+        );
+    }
+
+    /// 验证打开标签列表持久化与缺字段读取，且工作区偏好保存不覆盖标签列表
+    #[test]
+    fn config_open_repos_roundtrip_and_workspace_save_preserves() {
+        let _cfg = TestConfigDirGuard::new("open_repos_cfg");
+        write_config(&Config {
+            light_theme: false,
+            open_repos: vec!["D:/repo_a".to_string(), "D:/repo_b".to_string()],
+            active_repo: Some("D:/repo_b".to_string()),
+            ..Default::default()
+        });
+        let loaded = read_config().expect("配置应能读取");
+        assert_eq!(loaded.open_repos, vec!["D:/repo_a", "D:/repo_b"]);
+        assert_eq!(loaded.active_repo.as_deref(), Some("D:/repo_b"));
+
+        let plain: Config = serde_json::from_str(r#"{"recent":["D:/x"]}"#).unwrap();
+        assert!(plain.open_repos.is_empty());
+        assert!(plain.active_repo.is_none());
+
+        let mut app = GitGraphApp::from_config(read_config());
+        app.workspaces[0].light_theme = true;
+        app.workspaces[0].save_config();
+        let after = read_config().expect("工作区保存后配置仍可读");
+        assert!(after.light_theme);
+        assert_eq!(after.open_repos, vec!["D:/repo_a", "D:/repo_b"]);
+        assert_eq!(after.active_repo.as_deref(), Some("D:/repo_b"));
+    }
+
+    /// 验证启动恢复上次打开的标签与激活项，切换、关闭与退出均同步写盘
+    #[test]
+    fn restore_session_recovers_tabs_active_and_persists_changes() {
+        let _cfg = TestConfigDirGuard::new("restore_tabs_cfg");
+        let repo_a = test_repo("sess_tab_a");
+        let repo_b = test_repo("sess_tab_b");
+        for dir in [&repo_a, &repo_b] {
+            repo::git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        }
+        let a_text = repo_a.to_string_lossy().replace('\\', "/");
+        let b_text = repo_b.to_string_lossy().replace('\\', "/");
+        write_config(&Config {
+            open_repos: vec![
+                a_text.clone(),
+                b_text.clone(),
+                "Z:/ggs_missing_repo".to_string(),
+            ],
+            active_repo: Some(b_text.clone()),
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        let mut app = GitGraphApp::from_config(read_config());
+        app.restore_saved_session(&ctx);
+        app.wait_for_openings(&ctx);
+        app.save_session_config();
+
+        assert_eq!(app.workspaces.len(), 2);
+        assert!(app.workspaces.iter().all(|ws| ws.session.is_some()));
+        let active_root = workspace_tab_root(&app.workspaces[app.active]).unwrap();
+        assert_eq!(repo_config_key(&active_root), repo_config_key(&repo_b));
+
+        app.switch_to(0, &ctx);
+        let after_switch = read_config().unwrap();
+        assert_eq!(after_switch.open_repos.len(), 2);
+        assert_eq!(
+            after_switch.active_repo.map(|p| repo_config_key(Path::new(&p))),
+            Some(repo_config_key(&repo_a))
+        );
+
+        app.close_tab(0, &ctx);
+        let after_close = read_config().unwrap();
+        assert_eq!(after_close.open_repos.len(), 1);
+        assert_eq!(
+            after_close.active_repo.map(|p| repo_config_key(Path::new(&p))),
+            Some(repo_config_key(&repo_b))
+        );
+
+        <GitGraphApp as eframe::App>::on_exit(&mut app, None);
+        let after_exit = read_config().unwrap();
+        assert_eq!(after_exit.open_repos.len(), 1);
+
+        std::fs::remove_dir_all(&repo_a).ok();
+        std::fs::remove_dir_all(&repo_b).ok();
+    }
+
+    /// 验证上次无打开标签时启动保持欢迎页，不再回退打开进程当前目录
+    #[test]
+    fn restore_session_empty_keeps_welcome_without_opening_cwd() {
+        let _cfg = TestConfigDirGuard::new("restore_empty_cfg");
+        write_config(&Config::default());
+        let ctx = egui::Context::default();
+        let mut app = GitGraphApp::from_config(read_config());
+        app.restore_saved_session(&ctx);
+        assert_eq!(app.workspaces.len(), 1);
+        assert!(app.workspaces[0].session.is_none());
+        assert!(app.workspaces[0].opening.is_none());
+    }
+
+    /// 验证欢迎页居中栏宽度计算与最近路径拆分
+    #[test]
+    fn welcome_column_and_recent_path_helpers_work() {
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 840.0));
+        let col = welcome_column_rect(area);
+        assert!((col.width() - 560.0).abs() < 0.01);
+        assert!((col.left() - 360.0).abs() < 0.01);
+
+        let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 700.0));
+        let narrow_col = welcome_column_rect(narrow);
+        assert!((narrow_col.left() - 16.0).abs() < 0.01);
+        assert!(narrow_col.right() <= narrow.right() - 16.0);
+
+        assert_eq!(recent_item_title("D:/work/LitchiCore"), "LitchiCore");
+        assert_eq!(recent_item_parent("D:/work/LitchiCore"), "D:/work");
+        assert_eq!(recent_item_title("C:\\Users\\dev\\Repo\\"), "Repo");
+        assert_eq!(recent_item_parent("C:\\Users\\dev\\Repo\\"), "C:/Users/dev");
+    }
+
+    /// 无头渲染欢迎页，断言三张卡片同排居中且最近列表不被底部裁切
+    #[test]
+    fn welcome_page_renders_aligned_cards_and_recent_items() {
+        let _cfg = TestConfigDirGuard::new("welcome_ui");
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, false);
+        let mut app = GitGraphApp::from_config(None);
+        app.workspaces[0].recent = (0..7)
+            .map(|i| format!("D:/projects/demo/repo_{i}"))
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 840.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.workspaces[0].ui(ui));
+        output.textures_delta.clear();
+
+        let rects: Vec<Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(rs) => Some(rs.rect),
+                _ => None,
+            })
+            .collect();
+        let mut cards: Vec<Rect> = rects
+            .iter()
+            .filter(|r| (r.height() - 84.0).abs() < 0.5)
+            .copied()
+            .collect();
+        cards.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert_eq!(cards.len(), 3, "应绘制三张同尺寸开始卡片");
+        assert!((cards[0].top() - cards[1].top()).abs() < 0.5);
+        assert!((cards[1].top() - cards[2].top()).abs() < 0.5);
+        assert!((cards[0].left() - 360.0).abs() < 1.5);
+        assert!((cards[0].width() - cards[1].width()).abs() < 0.5);
+        assert!(((cards[2].right() - cards[0].left()) - 560.0).abs() < 3.0);
+
+        let mut items: Vec<Rect> = rects
+            .iter()
+            .filter(|r| (r.height() - 52.0).abs() < 0.5 && (r.width() - 560.0).abs() < 1.0)
+            .copied()
+            .collect();
+        items.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        assert_eq!(items.len(), 5, "最近列表最多展示 5 条记录");
+        for (index, item) in items.iter().enumerate() {
+            assert!((item.left() - cards[0].left()).abs() < 1.5, "列表左缘应与卡片栏对齐");
+            if index > 0 {
+                assert!((item.top() - items[index - 1].bottom() - 6.0).abs() < 0.5);
+            }
+        }
+        assert!(items.last().unwrap().bottom() < 840.0 - 60.0, "最近列表不能被底部裁切");
+    }
+
+    /// 实测统一按钮与输入框的渲染高度处于同一区间
+    #[test]
+    fn form_inputs_and_buttons_have_matching_heights() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, false);
+        let mut value = String::new();
+        let mut heights: Vec<f32> = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let b1 = ui.add(secondary_dialog_button("取消"));
+            let b2 = ui.add(primary_dialog_button("克隆"));
+            let b3 = ui.button("保存");
+            let b4 = ui.add(egui::Button::new("选择位置…").min_size(Vec2::new(108.0, 28.0)));
+            let e1 = ui.add(form_text_edit(
+                egui::TextEdit::singleline(&mut value).desired_width(360.0),
+            ));
+            heights.extend([b1.rect.height(), b2.rect.height(), b3.rect.height(), b4.rect.height(), e1.rect.height()]);
+        });
+        output.textures_delta.clear();
+        assert_eq!(heights.len(), 5);
+        for h in &heights {
+            assert!(*h >= 27.5 && *h <= 30.5, "控件高度应为约 28px，实际 {h}");
+        }
+        assert!((heights[4] - heights[2]).abs() <= 1.5, "输入框高度应与普通按钮一致：{:?}", heights);
+    }
+
+    /// 无头渲染身份设置页，验证输入框加高且两列不超出设置页宽度
+    #[test]
+    fn identity_settings_inputs_are_taller_and_within_page_width() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, false);
+        let mut state = CredUi {
+            section: CredSection::Identity,
+            local_name: String::new(),
+            local_email: String::new(),
+            local_override: false,
+            effective_name: String::new(),
+            effective_email: String::new(),
+            keys: Vec::new(),
+            new_key_name: String::new(),
+            new_key_comment: String::new(),
+            host: String::new(),
+            testing: false,
+            test_rx: None,
+            test_output: None,
+            helper_current: String::new(),
+            helper_global: String::new(),
+            helper_input: String::new(),
+            proxy_current: String::new(),
+            proxy_global: String::new(),
+            proxy_input: String::new(),
+            remotes: Vec::new(),
+            new_remote_name: String::new(),
+            new_remote_url: String::new(),
+            branches: Vec::new(),
+            remote_branches: Vec::new(),
+            error: String::new(),
+            note: String::new(),
+        };
+        let mut actions = Vec::new();
+        let area = Rect::from_min_size(Pos2::new(40.0, 40.0), Vec2::new(688.0, 400.0));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(area)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    cred_identity_page(ui, &mut state, &mut actions);
+                },
+            );
+        });
+        output.textures_delta.clear();
+        let input_rects: Vec<Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(rs)
+                    if rs.rect.height() >= 27.0
+                        && rs.rect.height() <= 30.5
+                        && rs.rect.width() > 200.0 =>
+                {
+                    Some(rs.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(input_rects.len(), 2, "身份页应有用户名与邮箱两个加高输入框");
+        for r in &input_rects {
+            assert!(r.left() >= area.left() && r.right() <= area.right() + 1.0);
+        }
+    }
+
     /// 验证合并差异不在 UI 线程同步构建，而是后台完成后回填缓存
     #[test]
     fn all_diff_is_built_in_background_and_cached() {
@@ -12412,6 +15617,8 @@ mod tests {
         // 改写 HEAD 提交信息后与远程分叉：1 个提交领先且 1 个提交落后
         execute_op(&dir, Op::AmendCommitMessage("rewritten subject".into())).unwrap();
         assert_eq!(upstream_divergence(&dir, "origin/main"), Some((1, 1)));
+        let session = RepoSession::open(&dir).unwrap();
+        assert_eq!((session.ahead, session.behind), (1, 1));
         let err = execute_op(
             &dir,
             Op::Push {
@@ -12422,7 +15629,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.contains("远程分支有本地没有的提交"), "{err}");
+        assert!(crate::git_msg::translate_output(&err).contains("推送被拒绝"), "{err}");
         execute_op(
             &dir,
             Op::Push {
@@ -12462,12 +15669,12 @@ mod tests {
         .unwrap_err();
         assert!(!err.contains("没有配置远程"), "{err}");
         assert!(err.contains("已尝试推送并设置 origin/main"), "{err}");
-        // 网络失败附带可操作的提示，而不只是原始 fatal 信息
+        // 网络失败附带可操作的中文提示，而不只是原始 fatal 信息
         let reset = "fatal: unable to access 'https://github.com/x/y.git/': Recv failure: Connection was reset";
-        assert!(git_error_hint(reset).contains("Git 网络代理"));
+        assert!(crate::git_msg::advice_for(reset).unwrap().contains("网络代理"));
         let auth = "fatal: Authentication failed for 'https://github.com/x/y.git/'";
-        assert!(git_error_hint(auth).contains("访问令牌"));
-        assert!(git_error_hint("fatal: something unrelated").is_empty());
+        assert!(crate::git_msg::advice_for(auth).unwrap().contains("访问令牌"));
+        assert!(crate::git_msg::advice_for("fatal: something unrelated").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13321,6 +16528,434 @@ mod tests {
         assert!(!workspace.show_cmd_log);
     }
 
+    /// 验证分支管理窗口的远程筛选与本地分支快照加载
+    #[test]
+    fn branch_mgr_remote_filter_and_tracks_load() {
+        let remotes = vec!["origin".to_string(), "web".to_string()];
+        let rows = vec![
+            ("origin/main".to_string(), "a".to_string()),
+            ("origin/sub/topic".to_string(), "b".to_string()),
+            ("web/main".to_string(), "c".to_string()),
+        ];
+        assert_eq!(filter_remote_branches_by_remote(&rows, &remotes, "").len(), 3);
+        let origin_rows = filter_remote_branches_by_remote(&rows, &remotes, "origin");
+        assert_eq!(origin_rows.len(), 2);
+        assert!(origin_rows.iter().all(|(n, _)| n.starts_with("origin/")));
+        let web_rows = filter_remote_branches_by_remote(&rows, &remotes, "web");
+        assert_eq!(web_rows.len(), 1);
+        assert_eq!(web_rows[0].0, "web/main");
+
+        let dir = test_repo("branch_mgr_tracks");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "-b", "web"]).unwrap();
+        let session = RepoSession::open(&dir).unwrap();
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+        workspace.open_branch_manager();
+        let tracks = workspace.branch_mgr.as_ref().map(|m| m.tracks.clone()).unwrap_or_default();
+        assert!(tracks.iter().any(|t| t.name == "web" && t.is_head));
+        assert!(tracks.iter().all(|t| !t.name.starts_with("heads/")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证远程分支检出按本地同名分支存在与否区分切换、新建与已在当前分支
+    #[test]
+    fn remote_checkout_target_distinguishes_switch_and_create() {
+        let remotes = vec!["origin".to_string(), "web".to_string()];
+        let locals = vec!["main".to_string(), "feature/x".to_string()];
+        assert_eq!(
+            remote_checkout_target("origin/main", &remotes, &locals, Some("web")),
+            RemoteCheckoutTarget::SwitchLocal("main".to_string())
+        );
+        assert_eq!(
+            remote_checkout_target("origin/main", &remotes, &locals, Some("main")),
+            RemoteCheckoutTarget::AlreadyCurrent("main".to_string())
+        );
+        assert_eq!(
+            remote_checkout_target("origin/feature/y", &remotes, &locals, Some("main")),
+            RemoteCheckoutTarget::CreateAndTrack {
+                remote_branch: "origin/feature/y".to_string(),
+                local: "feature/y".to_string(),
+            }
+        );
+        assert_eq!(
+            remote_checkout_target("origin/feature/x", &remotes, &locals, Some("main")),
+            RemoteCheckoutTarget::SwitchLocal("feature/x".to_string())
+        );
+    }
+
+    /// 验证显式推送参数组装与上游目标分支解析
+    #[test]
+    fn push_target_spec_and_args_are_explicit() {
+        assert_eq!(
+            explicit_push_args("origin", "web:refs/heads/web", true, false),
+            vec!["push", "-u", "origin", "web:refs/heads/web"]
+        );
+        assert_eq!(
+            explicit_push_args("origin", "main:refs/heads/main", false, true),
+            vec!["push", "--force-with-lease", "origin", "main:refs/heads/main"]
+        );
+        let dir = test_repo("push_target_spec");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.join("bare_remote");
+        repo::git(&dir, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+        creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        creds::set_branch_upstream(&dir, "main", "origin", "custom-release").unwrap();
+        let (remote, refspec, set_up) = push_target_spec(&dir, "main", true, "other").unwrap();
+        assert_eq!((remote.as_str(), refspec.as_str(), set_up), ("origin", "main:refs/heads/custom-release", false));
+        let (remote2, refspec2, set_up2) = push_target_spec(&dir, "main", false, "origin").unwrap();
+        assert_eq!((remote2.as_str(), refspec2.as_str(), set_up2), ("origin", "main:refs/heads/main", true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证配置 push.default=matching 时推送当前分支也不会改动远程 main
+    #[test]
+    fn push_op_only_updates_target_branch_even_with_matching_default() {
+        let dir = test_repo("push_isolate");
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "base.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.join("bare.git");
+        repo::git(&dir, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+        creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        execute_op(&dir, Op::Push {
+            branch: "main".into(), has_upstream: false, remote: "origin".into(), force: false,
+        })
+        .unwrap();
+        let base_sha = repo::git(&dir, &["rev-parse", "main"]).unwrap().trim().to_string();
+        std::fs::write(dir.join("main_only.txt"), "local\n").unwrap();
+        repo::git(&dir, &["add", "main_only.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "local main extra"]).unwrap();
+        repo::git(&dir, &["checkout", "-q", "-b", "work"]).unwrap();
+        std::fs::write(dir.join("work.txt"), "work\n").unwrap();
+        repo::git(&dir, &["add", "work.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "work commit"]).unwrap();
+        repo::git(&dir, &["config", "push.default", "matching"]).unwrap();
+        execute_op(&dir, Op::Push {
+            branch: "work".into(), has_upstream: false, remote: "origin".into(), force: false,
+        })
+        .unwrap();
+        let bare_work = repo::git(&dir, &["ls-remote", "--heads", bare.to_str().unwrap(), "work"]).unwrap();
+        let bare_main = repo::git(&dir, &["ls-remote", "--heads", bare.to_str().unwrap(), "main"]).unwrap();
+        let work_sha = repo::git(&dir, &["rev-parse", "work"]).unwrap().trim().to_string();
+        assert!(bare_work.starts_with(&work_sha), "远程 work 应为本地 work 提交：{bare_work}");
+        assert!(bare_main.starts_with(&base_sha), "远程 main 不应被 matching 顺带推送：{bare_main}");
+        assert_eq!(creds::get_identity(&dir, "branch.work.merge"), "refs/heads/work");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证只获取指定远程时不抓取其他远程的新分支，获取全部时才补齐
+    #[test]
+    fn fetch_remote_op_fetches_only_selected_remote() {
+        let dir = test_repo("fetch_one_remote");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare_a = dir.join("bare_a.git");
+        let bare_b = dir.join("bare_b.git");
+        for bare in [&bare_a, &bare_b] {
+            repo::git(&dir, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+            repo::git(&dir, &["push", "-q", bare.to_str().unwrap(), "main"]).unwrap();
+        }
+        repo::git(&bare_b, &["branch", "extra", "main"]).unwrap();
+        creds::add_remote(&dir, "alpha", bare_a.to_str().unwrap()).unwrap();
+        creds::add_remote(&dir, "beta", bare_b.to_str().unwrap()).unwrap();
+        execute_op(&dir, Op::FetchRemote("alpha".into())).unwrap();
+        assert!(repo::git(&dir, &["rev-parse", "--verify", "refs/remotes/alpha/main"]).is_ok());
+        assert!(repo::git(&dir, &["rev-parse", "--verify", "refs/remotes/beta/extra"]).is_err());
+        let roundtrip = RetryableOp::from_op(&Op::FetchRemote("alpha".into())).unwrap().to_op();
+        assert!(matches!(roundtrip, Op::FetchRemote(name) if name == "alpha"));
+        execute_op(&dir, Op::Fetch).unwrap();
+        assert!(repo::git(&dir, &["rev-parse", "--verify", "refs/remotes/beta/extra"]).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证拉取无共同祖先的远程分支被拦截且当前分支与上游配置不变
+    #[test]
+    fn pull_from_blocks_unrelated_root_and_preserves_branch() {
+        let dir = test_repo("pull_unrelated_guard");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.join("bare.git");
+        repo::git(&dir, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+        creds::add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        execute_op(&dir, Op::Push {
+            branch: "main".into(), has_upstream: false, remote: "origin".into(), force: false,
+        })
+        .unwrap();
+        repo::git(&dir, &["fetch", "-q", "origin"]).unwrap();
+        let tree = repo::git(&dir, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let orphan_sha = repo::git(&dir, &["commit-tree", tree.trim(), "-m", "independent root"]).unwrap();
+        let orphan_sha = orphan_sha.trim().to_string();
+        repo::git(&dir, &["update-ref", "refs/remotes/origin/unrelated", &orphan_sha]).unwrap();
+        let head_before = repo::git(&dir, &["rev-parse", "HEAD"]).unwrap();
+        let err = execute_op(&dir, Op::PullFrom {
+            remote: "origin".into(), branch: "unrelated".into(), rebase: false,
+        })
+        .unwrap_err();
+        assert!(err.contains("没有共同祖先"), "{err}");
+        assert_eq!(repo::git(&dir, &["rev-parse", "HEAD"]).unwrap(), head_before);
+        assert_eq!(creds::get_identity(&dir, "branch.main.merge"), "refs/heads/main");
+        assert!(pull_from_unrelated_block(&dir, "origin", "main").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证仅本次拉取参数组装与上游拉取参数组装互不混淆
+    #[test]
+    fn pull_command_args_covers_upstream_and_once_modes() {
+        assert_eq!(pull_command_args("", "", false), vec!["pull"]);
+        assert_eq!(pull_command_args("", "", true), vec!["pull", "--rebase"]);
+        assert_eq!(
+            pull_command_args("upstream", "topic/x", true),
+            vec!["pull", "--rebase", "upstream", "topic/x"]
+        );
+    }
+
+    /// 验证无上游仓库可通过指定远程分支拉取到新提交且不写入跟踪配置
+    #[test]
+    fn pull_from_once_fetches_branch_without_writing_upstream() {
+        let dir = test_repo("pull_from_once");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.with_extension("git");
+        std::fs::create_dir_all(&bare).unwrap();
+        repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap().to_string();
+        repo::git(&dir, &["remote", "add", "origin", &bare_str]).unwrap();
+        repo::git(&dir, &["push", "-u", "origin", "main"]).unwrap();
+
+        let other = test_repo("pull_from_clone");
+        repo::git(&other, &["remote", "add", "origin", &bare_str]).unwrap();
+        repo::git(&other, &["fetch", "-q", "origin"]).unwrap();
+        repo::git(&other, &["reset", "-q", "--hard", "origin/main"]).unwrap();
+        std::fs::write(other.join("b.txt"), "new\n").unwrap();
+        repo::git(&other, &["add", "b.txt"]).unwrap();
+        repo::git(&other, &["commit", "-q", "-m", "add b"]).unwrap();
+        repo::git(&other, &["push", "-q", "origin", "main"]).unwrap();
+
+        repo::git(&dir, &["branch", "--unset-upstream"]).unwrap();
+        let msg = execute_op(
+            &dir,
+            Op::PullFrom { remote: "origin".into(), branch: "main".into(), rebase: false },
+        )
+        .unwrap();
+        assert!(msg.contains("origin/main"), "{msg}");
+        assert!(dir.join("b.txt").exists());
+        assert!(repo::git(&dir, &["config", "branch.main.remote"]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// 验证可重试操作快照在还原后保留全部参数
+    #[test]
+    fn retryable_op_roundtrip_preserves_fields() {
+        let source = Op::Push { branch: "main".into(), has_upstream: false, remote: "upstream".into(), force: true };
+        let snap = RetryableOp::from_op(&source).expect("推送应支持重试");
+        match snap.to_op() {
+            Op::Push { branch, has_upstream, remote, force } => {
+                assert_eq!(branch, "main");
+                assert!(!has_upstream);
+                assert_eq!(remote, "upstream");
+                assert!(force);
+            }
+            _ => panic!("还原后应仍为推送操作"),
+        }
+        assert!(RetryableOp::from_op(&Op::CheckoutBranch("x".into())).is_none());
+    }
+
+    /// 验证身份、网络与 SSH 认证失败跳到对应设置页且不自动发起网络重试
+    #[test]
+    fn job_failure_routes_identity_network_and_ssh_to_settings() {
+        let dir = test_repo("recovery_settings_route");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let session = RepoSession::open(&dir).unwrap();
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("Author identity unknown\n*** Please tell me who you are.".to_string())).unwrap();
+        workspace.busy = Some(Job {
+            label: "提交".to_string(),
+            rx,
+            select_head: false,
+            clear_message: true,
+            open_path: None,
+            retry_op: Some(RetryableOp::Commit { message: "feat: x".into(), amend: false }),
+        });
+        workspace.poll_job(&egui::Context::default());
+        assert_eq!(workspace.cred_ui.as_ref().map(|s| s.section), Some(CredSection::Identity));
+        assert!(workspace.cred_recovery.as_ref().map(|r| r.kind) == Some(recovery::SettingsRecoveryKind::Identity));
+        assert!(workspace.busy.is_none(), "弹出身份页后不应自动执行提交");
+        assert_eq!(repo::git(&dir, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "1");
+
+        workspace.handle_job_failure(
+            "拉取",
+            "fatal: Recv failure: Connection was reset",
+            Some(RetryableOp::Pull { rebase: false }),
+        );
+        assert_eq!(workspace.cred_ui.as_ref().map(|s| s.section), Some(CredSection::Proxy));
+        assert!(workspace.busy.is_none());
+
+        repo::git(&dir, &["remote", "add", "origin", "ssh://git@ssh.example.com:2222/team/repo.git"]).unwrap();
+        workspace.handle_job_failure(
+            "推送",
+            "git@ssh.example.com: Permission denied (publickey).",
+            Some(RetryableOp::Push {
+                branch: "main".into(), has_upstream: false, remote: "origin".into(), force: false,
+            }),
+        );
+        let state = workspace.cred_ui.as_ref().unwrap();
+        assert_eq!(state.section, CredSection::Ssh);
+        assert_eq!(state.host, "ssh.example.com");
+        assert!(workspace.busy.is_none());
+        assert_eq!(workspace.session.as_ref().and_then(|s| s.branch_head.as_deref()), Some("main"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证拉取缺上游的后台失败会弹出上游处理窗且仅保存绑定不启动网络任务
+    #[test]
+    fn poll_job_upstream_failure_opens_prompt_and_saves_binding() {
+        let dir = test_repo("pull_no_upstream_ui");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.with_extension("git");
+        std::fs::create_dir_all(&bare).unwrap();
+        repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        repo::git(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        repo::git(&dir, &["push", "-q", "origin", "main"]).unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        assert!(session.upstream.is_none());
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err(
+            "There is no tracking information for the current branch.\n\
+             \x20   git branch --set-upstream-to=origin/main main".to_string(),
+        ))
+        .unwrap();
+        workspace.busy = Some(Job {
+            label: "拉取".to_string(),
+            rx,
+            select_head: false,
+            clear_message: false,
+            open_path: None,
+            retry_op: Some(RetryableOp::Pull { rebase: true }),
+        });
+        let ctx = egui::Context::default();
+        workspace.poll_job(&ctx);
+
+        let prompt = workspace.upstream_pull.take().expect("应弹出上游处理窗口");
+        assert_eq!(prompt.branch, "main");
+        assert_eq!(prompt.selected_remote, "origin");
+        assert!(prompt.rebase);
+        workspace.apply_upstream_prompt_action(
+            prompt,
+            UpstreamPromptAction::SaveBindingOnly,
+            &ctx,
+        );
+        assert!(workspace.busy.is_none(), "仅保存绑定不应启动拉取任务");
+        assert!(workspace.upstream_pull.is_none());
+        assert_eq!(workspace.session.as_ref().and_then(|s| s.upstream.as_deref()), Some("origin/main"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// 无上游且存在多个远程时推送先弹目标确认，确认后绑定指定远程与目标分支
+    #[test]
+    fn push_without_upstream_and_multiple_remotes_confirms_target() {
+        let dir = test_repo("push_target_prompt");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let first = dir.with_extension("first.git");
+        let second = dir.with_extension("second.git");
+        for bare in [&first, &second] {
+            std::fs::create_dir_all(bare).unwrap();
+            repo::git(bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        }
+        repo::git(&dir, &["remote", "add", "origin", first.to_str().unwrap()]).unwrap();
+        repo::git(&dir, &["remote", "add", "backup", second.to_str().unwrap()]).unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        assert!(session.upstream.is_none());
+        assert_eq!(session.remotes.len(), 2);
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+        let ctx = egui::Context::default();
+        workspace.apply_bar_action(BarAction::Push, &ctx);
+        let mut prompt = workspace.push_target.take().expect("多远程推送应先弹出目标确认");
+        assert_eq!(prompt.branch, "main");
+        assert_eq!(prompt.selected_remote, "origin");
+        assert_eq!(prompt.target_branch, "main");
+
+        prompt.selected_remote = "backup".to_string();
+        prompt.target_branch = "release".to_string();
+        workspace.apply_push_target_prompt(prompt, &ctx);
+        assert!(workspace.push_target.is_none());
+        assert_eq!(creds::get_identity(&dir, "branch.main.remote"), "backup");
+        assert_eq!(creds::get_identity(&dir, "branch.main.merge"), "refs/heads/release");
+        for _ in 0..600 {
+            if workspace.busy.is_none() {
+                break;
+            }
+            workspace.poll_job(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(workspace.busy.is_none(), "推送任务应在超时前完成");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
+    /// 拉取因分叉失败时弹出合并或变基重试窗口并带上当前分支与上游
+    #[test]
+    fn pull_diverged_failure_opens_retry_prompt() {
+        let dir = test_repo("pull_diverged_prompt");
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        repo::git(&dir, &["add", "a.txt"]).unwrap();
+        repo::git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+        let bare = dir.with_extension("git");
+        std::fs::create_dir_all(&bare).unwrap();
+        repo::git(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        repo::git(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        repo::git(&dir, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        let session = RepoSession::open(&dir).unwrap();
+        assert_eq!(session.upstream.as_deref(), Some("origin/main"));
+        let mut workspace = Workspace::from_shared(1, Vec::new(), true, true, false, None, None);
+        workspace.session = Some(session);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("fatal: Not possible to fast-forward, aborting.".to_string())).unwrap();
+        workspace.busy = Some(Job {
+            label: "拉取".to_string(),
+            rx,
+            select_head: false,
+            clear_message: false,
+            open_path: None,
+            retry_op: Some(RetryableOp::Pull { rebase: false }),
+        });
+        let ctx = egui::Context::default();
+        workspace.poll_job(&ctx);
+        let prompt = workspace.pull_diverged.take().expect("分叉失败应弹出重试窗口");
+        assert_eq!(prompt.branch, "main");
+        assert_eq!(prompt.upstream, "origin/main");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
     /// 其它分支提交比 main 更新时，检出完成后选中 HEAD 而非列表第 0 行
     #[test]
     fn poll_job_checkout_selects_head_not_first_row() {
@@ -13349,6 +16984,7 @@ mod tests {
             select_head: true,
             clear_message: false,
             open_path: None,
+            retry_op: None,
         });
         workspace.poll_job(&egui::Context::default());
 
@@ -13421,5 +17057,26 @@ mod tests {
         );
         assert!(!saved.repo_ssh_keys.contains_key(&repo_config_key(&root_b)));
         assert!(saved.ssh_key.is_none());
+    }
+
+    /// 宽窗口下搜索框按窗口中心居中且不超过最大宽度
+    #[test]
+    fn toolbar_search_rect_centers_in_window() {
+        let row = Rect::from_min_size(Pos2::new(10.0, 0.0), Vec2::new(1180.0, 32.0));
+        let rect = toolbar_search_rect(row, 360.0, 900.0).unwrap();
+        assert!((rect.center().x - row.center().x).abs() < 0.01);
+        assert!(rect.left() > 360.0 && rect.right() < 900.0);
+        assert!(rect.width() <= 420.0);
+    }
+
+    /// 窄窗口下搜索框收缩并夹在左右按钮组之间，空间不足时隐藏
+    #[test]
+    fn toolbar_search_rect_clamps_between_groups() {
+        let row = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(900.0, 32.0));
+        let rect = toolbar_search_rect(row, 420.0, 760.0).unwrap();
+        assert!(rect.width() <= 760.0 - 420.0 - 24.0 + 0.01);
+        assert!(rect.left() >= 420.0 + 12.0 - 0.01);
+        assert!(rect.right() <= 760.0 - 12.0 + 0.01);
+        assert!(toolbar_search_rect(row, 420.0, 520.0).is_none());
     }
 }

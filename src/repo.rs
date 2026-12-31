@@ -134,6 +134,10 @@ pub struct RepoSession {
     pub branch_refs: Vec<(String, String)>,
     pub branch_head: Option<String>,
     pub upstream: Option<String>,
+    /// 当前分支相对上游领先的提交数，未设置上游或上游引用失效时为 0
+    pub ahead: usize,
+    /// 当前分支相对上游落后的提交数，未设置上游或上游引用失效时为 0
+    pub behind: usize,
     pub tags: Vec<String>,
     /// (标签名, 解引用后的提交哈希)
     pub tag_refs: Vec<(String, String)>,
@@ -188,6 +192,8 @@ impl RepoSession {
             branch_refs: Vec::new(),
             branch_head: None,
             upstream: None,
+            ahead: 0,
+            behind: 0,
             tags: Vec::new(),
             tag_refs: Vec::new(),
             remote_branches: Vec::new(),
@@ -243,12 +249,13 @@ impl RepoSession {
     /// 成功返回 Ok，读取提交失败返回错误
     pub fn reload(&mut self) -> Result<(), String> {
         // 各查询互不依赖且只读，并行发起可把多次进程启动开销重叠起来
-        let (status, refs, configured_out, stashes, head_out, upstream_out) =
+        let (status, refs, configured_out, stashes, head_out, upstream_out, divergence) =
             std::thread::scope(|s| {
                 let status = s.spawn(|| self.read_status());
                 let refs = s.spawn(|| self.read_refs());
                 let remotes = s.spawn(|| git(&self.root, &["remote"]));
                 let stashes = s.spawn(|| self.read_stashes());
+                let divergence = s.spawn(|| self.read_divergence());
                 let head = s.spawn(|| {
                     git(&self.root, &["rev-parse", "--verify", "--quiet", "HEAD"])
                 });
@@ -270,6 +277,7 @@ impl RepoSession {
                     stashes.join().ok().and_then(|r| r.ok()).unwrap_or_default(),
                     head.join().ok().and_then(|r| r.ok()),
                     upstream.join().ok().and_then(|r| r.ok()),
+                    divergence.join().unwrap_or((0, 0)),
                 )
             });
         self.status = status;
@@ -301,10 +309,29 @@ impl RepoSession {
         self.upstream = upstream_out
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        (self.behind, self.ahead) = divergence;
 
         self.commits = self.read_commits(&refs)?;
         self.rebuild_layout();
         Ok(())
+    }
+
+    /// 统计当前分支相对上游的落后与领先提交数
+    ///
+    /// # 返回值
+    /// (落后数, 领先数)，未设置上游或上游引用失效时返回 (0, 0)
+    fn read_divergence(&self) -> (usize, usize) {
+        let out = match git(
+            &self.root,
+            &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+        ) {
+            Ok(out) => out,
+            Err(_) => return (0, 0),
+        };
+        let mut parts = out.split_whitespace();
+        let behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        (behind, ahead)
     }
 
     /// 按当前提交列表与视图开关重建泳道布局
@@ -1107,6 +1134,8 @@ pub fn git_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Stri
     for (key, value) in envs {
         command.env(key, value);
     }
+    // 内部解析与提示匹配统一使用英文输出，中文展示由界面层负责
+    command.env("LC_ALL", "C");
     run_git(&mut command, args.first().unwrap_or(&""))
 }
 
@@ -1134,6 +1163,7 @@ pub fn git_clone(url: &str, dir: &Path, envs: &[(&str, &str)]) -> Result<String,
     for (key, value) in envs {
         command.env(key, value);
     }
+    command.env("LC_ALL", "C");
     run_git(&mut command, "clone")
 }
 

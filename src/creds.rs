@@ -865,11 +865,12 @@ impl BranchTrack {
 /// # 返回值
 /// 分支跟踪信息列表
 pub fn list_branch_tracking(root: &Path) -> Vec<BranchTrack> {
+    // 不用 %(refname:short)：当本地分支名与远程名同名时 git 消歧会返回 heads/<name>
     let out = crate::repo::git(
         root,
         &[
             "for-each-ref",
-            "--format=%(refname:short)%09%(upstream:short)%09%(upstream:remotename)%09%(upstream:remoteref)%09%(HEAD)",
+            "--format=%(refname)%09%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)%09%(HEAD)",
             "refs/heads",
         ],
     )
@@ -877,11 +878,17 @@ pub fn list_branch_tracking(root: &Path) -> Vec<BranchTrack> {
     let mut branches = Vec::new();
     for line in out.lines() {
         let mut parts = line.split('\t');
-        let name = parts.next().unwrap_or("").trim();
+        let full_name = parts.next().unwrap_or("").trim();
+        let name = full_name.strip_prefix("refs/heads/").unwrap_or(full_name);
         if name.is_empty() {
             continue;
         }
-        let upstream = parts.next().unwrap_or("").trim().to_string();
+        let full_upstream = parts.next().unwrap_or("").trim();
+        let upstream = full_upstream
+            .strip_prefix("refs/remotes/")
+            .or_else(|| full_upstream.strip_prefix("refs/heads/"))
+            .unwrap_or(full_upstream)
+            .to_string();
         let remote = parts.next().unwrap_or("").trim().to_string();
         let merge = parts.next().unwrap_or("").trim().to_string();
         let head = parts.next().unwrap_or("").trim();
@@ -906,18 +913,37 @@ pub fn list_branch_tracking(root: &Path) -> Vec<BranchTrack> {
 pub fn list_remote_branches(root: &Path) -> Vec<String> {
     let out = crate::repo::git(
         root,
-        &["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
     )
     .unwrap_or_default();
     let mut branches: Vec<String> = out
         .lines()
-        .map(str::trim)
+        .filter_map(|line| line.trim().strip_prefix("refs/remotes/"))
         .filter(|name| !name.is_empty() && !name.ends_with("/HEAD") && *name != "HEAD")
         .map(str::to_string)
         .collect();
     branches.sort();
     branches.dedup();
     branches
+}
+
+/// 读取指定远程 `HEAD` 符号引用指向的默认远程分支短名（如 `main`）
+///
+/// # 参数
+/// - `root`：仓库目录
+/// - `remote`：远程名
+///
+/// # 返回值
+/// 远程默认分支短名，未记录 `refs/remotes/<remote>/HEAD` 时返回空字符串
+pub fn remote_head_branch(root: &Path, remote: &str) -> String {
+    if remote.trim().is_empty() {
+        return String::new();
+    }
+    let target = crate::repo::git(root, &["symbolic-ref", &format!("refs/remotes/{remote}/HEAD")])
+        .unwrap_or_default();
+    let full = target.trim();
+    let prefix = format!("refs/remotes/{remote}/");
+    full.strip_prefix(&prefix).unwrap_or("").to_string()
 }
 
 /// 校验传给 `set_branch_upstream` 的远程分支名
@@ -965,15 +991,21 @@ pub fn set_branch_upstream(
     let branch = branch.trim();
     let remote = remote.trim();
     let remote_branch = remote_branch.trim();
-    if branch.is_empty() {
-        return Err("本地分支名不能为空".to_string());
+    if branch.is_empty() || branch.starts_with('-') {
+        return Err("本地分支名不合法".to_string());
     }
+    crate::repo::git(root, &["check-ref-format", &format!("refs/heads/{branch}")])
+        .map_err(|_| format!("本地分支名不合法：{branch}"))?;
     if remote.is_empty() {
         return Err("请选择远程（remote）；如果还没有远程，请先在「远程地址」中添加".to_string());
     }
-    let branches = crate::repo::git(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+    let branches = crate::repo::git(root, &["for-each-ref", "--format=%(refname)", "refs/heads"])
         .unwrap_or_default();
-    if !branches.lines().any(|name| name.trim() == branch) {
+    if !branches
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
+        .any(|name| name == branch)
+    {
         return Err(format!("本地分支 {branch} 不存在"));
     }
     let remotes = list_remotes(root);
@@ -1147,6 +1179,58 @@ mod tests {
         remove_remote(&dir, "upstream").unwrap();
         assert_eq!(list_remotes(&dir).len(), 1);
         assert!(remove_remote(&dir, "upstream").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验证本地分支名与远程名相同时分支列表与上游配置仍写真实分支名
+    #[test]
+    fn branch_name_same_as_remote_still_uses_unambiguous_refname() {
+        let dir = std::env::temp_dir().join(format!(
+            "ggs_same_name_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::repo::git(&dir, &["init", "-q", "-b", "master"]).unwrap();
+        crate::repo::git(
+            &dir,
+            &["-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"],
+        )
+        .unwrap();
+        add_remote(&dir, "web", "https://example.com/owner/monitor.git").unwrap();
+        crate::repo::git(&dir, &["branch", "-m", "master", "web"]).unwrap();
+
+        crate::repo::git(&dir, &["update-ref", "refs/remotes/web/main", "HEAD"]).unwrap();
+        crate::repo::git(&dir, &["symbolic-ref", "refs/remotes/web/HEAD", "refs/remotes/web/main"]).unwrap();
+
+        // 确认测试前提成立：git 的 refname:short 在此场景确实返回 heads/web
+        let short = crate::repo::git(
+            &dir,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        )
+        .unwrap();
+        assert_eq!(short.trim(), "heads/web");
+
+        set_branch_upstream(&dir, "web", "web", "main").unwrap();
+        assert_eq!(
+            crate::repo::git(&dir, &["config", "--local", "--get", "branch.web.remote"]).unwrap().trim(),
+            "web"
+        );
+        assert_eq!(
+            crate::repo::git(&dir, &["config", "--local", "--get", "branch.web.merge"]).unwrap().trim(),
+            "refs/heads/main"
+        );
+        assert!(crate::repo::git(&dir, &["config", "--local", "--get", "branch.heads/web.remote"]).is_err());
+
+        let tracks = list_branch_tracking(&dir);
+        let track = tracks.iter().find(|item| item.name == "web").expect("应存在名为 web 的分支");
+        assert_eq!(track.display_upstream(), "web/main");
+        assert!(!tracks.iter().any(|item| item.name == "heads/web"));
+        assert_eq!(list_remote_branches(&dir), vec!["web/main".to_string()]);
+        assert!(set_branch_upstream(&dir, "heads/web", "web", "main").is_err());
+        assert!(set_branch_upstream(&dir, "bad name", "web", "main").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

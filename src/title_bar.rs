@@ -208,51 +208,87 @@ fn paint_button(painter: &egui::Painter, rect: Rect, button: WindowAction, hover
     } else {
         theme::fg_secondary()
     };
-    let stroke = Stroke::new(1.2, colour);
+    let stroke = Stroke::new(1.0, colour);
+    let centre = Pos2::new(
+        snap_half_pixel(painter, rect.center().x),
+        snap_half_pixel(painter, rect.center().y),
+    );
+    paint_glyph(painter, centre, button, stroke);
+}
+
+/// 将坐标对齐到物理像素半格，避免 1px 描边被抗锯齿糊成两像素
+///
+/// # 参数
+/// - `painter`：画笔，提供当前缩放比
+/// - `value`：逻辑坐标
+///
+/// # 返回值
+/// 对齐后的逻辑坐标
+fn snap_half_pixel(painter: &egui::Painter, value: f32) -> f32 {
+    let scale = painter.pixels_per_point();
+    ((value * scale).floor() + 0.5) / scale
+}
+
+/// 在给定中心点绘制窗口控制图标
+///
+/// # 参数
+/// - `painter`：画笔
+/// - `c`：图标中心点，已对齐像素半格
+/// - `button`：按钮种类
+/// - `stroke`：统一描边
+fn paint_glyph(painter: &egui::Painter, c: Pos2, button: WindowAction, stroke: Stroke) {
     let kind = egui::StrokeKind::Middle;
-    let c = rect.center();
     match button {
         WindowAction::Minimize => {
             painter.line_segment(
-                [Pos2::new(c.x - 5.0, c.y + 4.0), Pos2::new(c.x + 5.0, c.y + 4.0)],
+                [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)],
                 stroke,
             );
         }
         WindowAction::Maximize => {
             painter.rect_stroke(
-                Rect::from_center_size(c, Vec2::new(10.0, 10.0)),
+                Rect::from_center_size(c, Vec2::splat(10.0)),
                 CornerRadius::ZERO,
                 stroke,
                 kind,
             );
         }
         WindowAction::Restore => {
-            painter.rect_stroke(
-                Rect::from_center_size(c - Vec2::new(2.5, 2.5), Vec2::new(9.0, 9.0)),
-                CornerRadius::ZERO,
-                stroke,
-                kind,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + 2.5, c.y - 6.5), Pos2::new(c.x + 6.5, c.y - 6.5)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + 6.5, c.y - 6.5), Pos2::new(c.x + 6.5, c.y - 1.5)],
-                stroke,
-            );
+            let (front, back) = restore_rects(c);
+            painter.rect_stroke(front, CornerRadius::ZERO, stroke, kind);
+            painter.line_segment([back.left_top(), back.right_top()], stroke);
+            painter.line_segment([back.right_top(), back.right_bottom()], stroke);
         }
         WindowAction::Close => {
             painter.line_segment(
-                [Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)],
+                [Pos2::new(c.x - 5.0, c.y - 5.0), Pos2::new(c.x + 5.0, c.y + 5.0)],
                 stroke,
             );
             painter.line_segment(
-                [Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)],
+                [Pos2::new(c.x + 5.0, c.y - 5.0), Pos2::new(c.x - 5.0, c.y + 5.0)],
                 stroke,
             );
         }
     }
+}
+
+/// 计算还原图标的前框与后框矩形
+///
+/// # 参数
+/// - `c`：图标中心点
+///
+/// # 返回值
+/// (前框, 后框)，后框只绘制露在前框外的上边与右边
+fn restore_rects(c: Pos2) -> (Rect, Rect) {
+    let front = Rect::from_min_max(
+        Pos2::new(c.x - 6.0, c.y - 2.0),
+        Pos2::new(c.x + 2.0, c.y + 6.0),
+    );
+    let back = Rect::from_min_max(
+        Pos2::new(c.x - 2.0, c.y - 6.0),
+        Pos2::new(c.x + 6.0, c.y + 2.0),
+    );
+    (front, back)
 }
 
 #[cfg(test)]
@@ -468,6 +504,18 @@ mod tests {
                 WindowAction::Close
             ]
         );
+    }
+
+    /// 还原图标的前后框间隙清晰且整体居中
+    #[test]
+    fn restore_glyph_keeps_clear_gap() {
+        let c = Pos2::new(100.5, 50.5);
+        let (front, back) = restore_rects(c);
+        assert!(front.top() - back.top() >= 3.0);
+        assert!(back.right() - front.right() >= 3.0);
+        assert_eq!(front.size(), back.size());
+        assert_eq!((front.left() + back.right()) * 0.5, c.x);
+        assert_eq!((front.top() + back.bottom()) * 0.5, c.y);
     }
 
     /// 左侧内容占满剩余宽度时，窗口控制按钮仍固定在右端且不触发拖动

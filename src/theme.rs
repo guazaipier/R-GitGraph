@@ -297,11 +297,12 @@ fn apply_style(ctx: &egui::Context, kind: egui::Theme) {
         (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
     ]
     .into();
-    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
-    style.spacing.button_padding = egui::vec2(8.0, 3.0);
+    style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.window_margin = egui::Margin::same(16);
     style.spacing.scroll.bar_width = 8.0;
     style.spacing.scroll.floating = true;
-    style.spacing.interact_size.y = 22.0;
+    style.spacing.interact_size.y = 28.0;
     style.animation_time = 0.0;
     ctx.set_style_of(kind, style);
 }
