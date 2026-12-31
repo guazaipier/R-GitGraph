@@ -5934,12 +5934,11 @@ impl Workspace {
         ui.separator();
         let idle = self.busy.is_none();
         let remotes = &session.remotes;
-        split_toolbar_menu(
+        toolbar_dropdown_menu(
             ui,
             "获取",
             idle,
             "下载远程仓库的最新提交和分支快照，不改动当前分支与工作区文件（获取不会合并）",
-            BarAction::Fetch,
             action,
             |ui, slot| draw_fetch_menu(ui, remotes, slot),
         );
@@ -5948,12 +5947,11 @@ impl Workspace {
             Some(up) => format!("从上游 {up} 下载更新并合并进当前分支「{branch}」，会改动工作区文件"),
             None => format!("当前分支「{branch}」尚未设置上游，点击后会引导你选择远程分支并拉取"),
         };
-        split_toolbar_menu(
+        toolbar_dropdown_menu(
             ui,
             "拉取",
             idle,
             &pull_tip,
-            BarAction::Pull,
             action,
             |ui, slot| draw_pull_menu(ui, slot),
         );
@@ -9596,37 +9594,28 @@ fn push_toolbar_button(
     }
 }
 
-/// 绘制一体式分隔按钮：左侧点击执行默认动作，右侧 `▾` 展开更多选项
+/// 绘制工具栏下拉菜单按钮：整块按钮点击后展开菜单，悬停显示说明
 ///
 /// # 参数
 /// - `ui`：当前界面
-/// - `label`：主按钮文字
+/// - `label`：按钮文字
 /// - `enabled`：是否可点击
-/// - `tooltip`：主按钮悬停说明
-/// - `act`：主按钮点击后写入的动作
+/// - `tooltip`：悬停说明
 /// - `slot`：动作槽位
 /// - `menu`：绘制下拉菜单内容的闭包，接收菜单界面与动作槽位
-fn split_toolbar_menu(
+fn toolbar_dropdown_menu(
     ui: &mut Ui,
     label: &str,
     enabled: bool,
     tooltip: &str,
-    act: BarAction,
     slot: &mut Option<BarAction>,
     menu: impl FnOnce(&mut Ui, &mut Option<BarAction>),
 ) {
-    let gap = ui.spacing().item_spacing.x;
-    ui.spacing_mut().item_spacing.x = 0.0;
-    let main = ui.add_enabled(enabled, egui::Button::new(label));
-    if main.on_hover_text(tooltip).clicked() {
-        *slot = Some(act);
-    }
     ui.add_enabled_ui(enabled, |ui| {
-        ui.menu_button("▾", |ui| menu(ui, slot))
+        ui.menu_button(label, |ui| menu(ui, slot))
             .response
-            .on_hover_text("展开更多选项");
+            .on_hover_text(tooltip);
     });
-    ui.spacing_mut().item_spacing.x = gap;
 }
 
 /// 绘制「获取」按钮的下拉菜单：获取全部远程或只获取指定远程
